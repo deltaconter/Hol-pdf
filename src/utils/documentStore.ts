@@ -1,4 +1,4 @@
-import { get, set, del, keys, UseStore } from 'idb-keyval';
+import { get, set, del, keys, clear, UseStore } from 'idb-keyval';
 import { DocumentItem } from '../types';
 
 const DB_NAME = 'holpdf-storage-v2';
@@ -175,6 +175,29 @@ export const deleteDocument = async (id: string): Promise<void> => {
     }
   } catch (e) {
     console.warn('Error cleaning up page images from IndexedDB:', e);
+  }
+};
+
+/**
+ * Clear all documents and page images from IndexedDB
+ */
+export const clearAllDocuments = async (): Promise<void> => {
+  try {
+    await clear(docStore);
+  } catch (e) {
+    console.warn('Error clearing documents from IndexedDB:', e);
+  }
+  try {
+    await clear(imageStore);
+  } catch (e) {
+    console.warn('Error clearing page images from IndexedDB:', e);
+  }
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      localStorage.removeItem('holpdf_documents_cache');
+    } catch {
+      // Ignore
+    }
   }
 };
 

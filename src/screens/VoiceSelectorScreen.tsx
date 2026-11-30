@@ -1,10 +1,8 @@
 import React, { useState, useRef } from 'react';
-import { ChevronLeft, Play, Volume2, Sparkles, Headphones, Crown, Cpu } from 'lucide-react';
-import { voiceList } from '../utils/audioSpeech';
+import { ChevronLeft, Play, Volume2, Headphones, Crown } from 'lucide-react';
+import { voiceList, speechController } from '../utils/audioSpeech';
 import { VoiceOption, UserProfile } from '../types';
-import { speechController } from '../utils/audioSpeech';
-import { geminiService } from '../utils/geminiService';
-import { synthesize } from '../utils/piperEngine';
+import { PREMIUM_ENABLED } from '../config';
 
 interface VoiceSelectorScreenProps {
   selectedVoice: VoiceOption;
@@ -23,50 +21,24 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
 }) => {
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
   const [playingVoiceId, setPlayingVoiceId] = useState<string | null>(null);
-  const [filter, setFilter] = useState<'all' | 'piper' | 'standard'>('all');
-  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [filter, setFilter] = useState<'all' | 'standard'>('all');
   const previewGenRef = useRef<number>(0);
 
   // Stop audio on unmount or screen change
   React.useEffect(() => {
     return () => {
       previewGenRef.current++;
-      if (previewAudioRef.current) {
-        previewAudioRef.current.onended = null;
-        previewAudioRef.current.onerror = null;
-        try {
-          previewAudioRef.current.pause();
-          previewAudioRef.current.src = '';
-        } catch {
-          // ignore
-        }
-        previewAudioRef.current = null;
-      }
-      geminiService.stopAudio();
       speechController.stop();
     };
   }, []);
 
   const filteredVoices = voiceList.filter((v) => {
-    if (filter === 'piper') return v.engine === 'piper';
     if (filter === 'standard') return v.engine === 'browser';
     return true;
   });
 
   const stopAllAudio = () => {
     previewGenRef.current++;
-    if (previewAudioRef.current) {
-      previewAudioRef.current.onended = null;
-      previewAudioRef.current.onerror = null;
-      try {
-        previewAudioRef.current.pause();
-        previewAudioRef.current.src = '';
-      } catch {
-        // ignore
-      }
-      previewAudioRef.current = null;
-    }
-    geminiService.stopAudio();
     speechController.stop();
     setIsPlayingPreview(false);
     setPlayingVoiceId(null);
@@ -84,85 +56,19 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
     setIsPlayingPreview(true);
     setPlayingVoiceId(voice.id);
 
-    if (voice.engine === 'piper') {
-      const sampleText = `Bonjour ! Je suis ${voice.name.split(' ')[0]}, voix neuronale Piper haute définition. Avec HolPdf, profitez d'une lecture fluide, naturelle et totalement gratuite.`;
-      try {
-        const blob = await synthesize(sampleText, voice.id);
-        if (currentGen !== previewGenRef.current) {
-          return;
-        }
-        const url = URL.createObjectURL(blob);
-        const audio = new Audio(url);
-        previewAudioRef.current = audio;
-
-        audio.onended = () => {
-          URL.revokeObjectURL(url);
-          if (currentGen === previewGenRef.current) {
-            setIsPlayingPreview(false);
-            setPlayingVoiceId(null);
-          }
-        };
-
-        audio.onerror = () => {
-          URL.revokeObjectURL(url);
-          if (currentGen === previewGenRef.current) {
-            setIsPlayingPreview(false);
-            setPlayingVoiceId(null);
-          }
-        };
-
-        try {
-          await audio.play();
-        } catch (playErr: any) {
-          if (
-            playErr?.name === 'AbortError' ||
-            playErr?.message?.includes('interrupted') ||
-            playErr?.message?.includes('pause')
-          ) {
-            // Normal benign abort when user quickly changes voice or stops
-            return;
-          }
-          console.warn('Note: lecture preview interrompue:', playErr);
-        }
-      } catch (err: any) {
-        if (
-          err?.name === 'AbortError' ||
-          err?.message?.includes('interrupted') ||
-          err?.message?.includes('pause')
-        ) {
-          return;
-        }
-        console.warn('Note: pré-écoute Piper:', err);
-      } finally {
-        if (currentGen === previewGenRef.current && !previewAudioRef.current) {
-          setIsPlayingPreview(false);
-          setPlayingVoiceId(null);
-        }
-      }
-    } else if (voice.engine === 'gemini') {
-      const sampleText = `Bonjour ! Je suis ${voice.name.split(' ')[0]}, synthèse ultra-réaliste générée par Gemini.`;
-      const geminiVoiceCode = voice.name.split(' ')[0] || 'Kore';
-      geminiService.playAudio(sampleText, geminiVoiceCode, () => {
+    const samplePhrase = `Bonjour ! Je suis ${voice.name.split(' ')[0]}. Avec HolPdf, découvrez le plaisir d'écouter vos documents et vos livres en toute simplicité.`;
+    speechController.speakText(
+      samplePhrase,
+      voice,
+      voice.rate,
+      0.9,
+      () => {
         if (currentGen === previewGenRef.current) {
           setIsPlayingPreview(false);
           setPlayingVoiceId(null);
         }
-      });
-    } else {
-      const samplePhrase = `Bonjour ! Je suis ${voice.name.split(' ')[0]}. Avec HolPdf, découvrez le plaisir d'écouter vos documents et vos livres en toute simplicité.`;
-      speechController.speakText(
-        samplePhrase,
-        voice,
-        voice.rate,
-        0.9,
-        () => {
-          if (currentGen === previewGenRef.current) {
-            setIsPlayingPreview(false);
-            setPlayingVoiceId(null);
-          }
-        }
-      );
-    }
+      }
+    );
   };
 
   const handleVoiceClick = (voice: VoiceOption) => {
@@ -206,17 +112,6 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
           Toutes ({voiceList.length})
         </button>
         <button
-          onClick={() => setFilter('piper')}
-          className={`px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 cursor-pointer ${
-            filter === 'piper'
-              ? 'bg-gradient-to-r from-emerald-500 to-teal-600 text-white shadow-xs'
-              : 'text-emerald-400 hover:text-emerald-300 hover:bg-slate-800'
-          }`}
-        >
-          <Sparkles size={13} />
-          <span>Voix HD gratuite (Piper) ({voiceList.filter((v) => v.engine === 'piper').length})</span>
-        </button>
-        <button
           onClick={() => setFilter('standard')}
           className={`px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
             filter === 'standard'
@@ -232,7 +127,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
       <div className="flex-1 overflow-y-auto px-4 py-4 space-y-2.5 no-scrollbar z-10">
         <div className="max-w-2xl mx-auto space-y-2.5">
           {/* Quota Information Banner */}
-          {userProfile && (
+          {PREMIUM_ENABLED && userProfile && (
             <div className="p-3 rounded-2xl bg-gradient-to-r from-purple-950/60 to-slate-900 border border-purple-500/30 flex items-center justify-between text-xs shadow-xs mb-1">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-8 h-8 rounded-xl bg-purple-500/20 text-purple-300 flex items-center justify-center flex-shrink-0">
@@ -270,7 +165,6 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
 
           {filteredVoices.map((voice) => {
             const isSelected = voice.id === selectedVoice.id;
-            const isPiper = voice.engine === 'piper';
 
             return (
               <div
@@ -278,28 +172,20 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
                 onClick={() => handleVoiceClick(voice)}
                 className={`p-3 rounded-2xl border transition-all cursor-pointer flex items-center justify-between gap-3 ${
                   isSelected
-                    ? isPiper
-                      ? 'bg-emerald-950/40 border-emerald-500 shadow-[0_0_15px_rgba(16,185,129,0.25)] ring-1 ring-emerald-500/40'
-                      : 'bg-purple-950/40 border-purple-500 shadow-[0_0_15px_rgba(147,51,234,0.25)] ring-1 ring-purple-500/40'
+                    ? 'bg-purple-950/40 border-purple-500 shadow-[0_0_15px_rgba(147,51,234,0.25)] ring-1 ring-purple-500/40'
                     : 'bg-[#0e1322]/80 border-slate-800/80 hover:border-slate-700/80'
                 }`}
               >
                 {/* Left Avatar & Info */}
                 <div className="flex items-center gap-3 min-w-0 flex-1">
-                  <div
-                    className={`relative w-11 h-11 rounded-full p-[1.5px] flex-shrink-0 ${
-                      isPiper
-                        ? 'bg-gradient-to-tr from-emerald-400 via-teal-400 to-cyan-400 shadow-[0_0_10px_rgba(16,185,129,0.3)]'
-                        : 'bg-gradient-to-tr from-purple-500 to-cyan-400'
-                    }`}
-                  >
+                  <div className="relative w-11 h-11 rounded-full p-[1.5px] flex-shrink-0 bg-gradient-to-tr from-purple-500 to-cyan-400">
                     <img
                       src={voice.avatarUrl}
                       alt={voice.name}
                       className="w-full h-full rounded-full object-cover"
                     />
                     {isSelected && (
-                      <span className={`absolute -bottom-0.5 -right-0.5 w-4 h-4 ${isPiper ? 'bg-emerald-500' : 'bg-purple-500'} rounded-full border-2 border-[#040612] flex items-center justify-center`}>
+                      <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 bg-purple-500 rounded-full border-2 border-[#040612] flex items-center justify-center">
                         <span className="w-1.5 h-1.5 bg-white rounded-full"></span>
                       </span>
                     )}
@@ -310,17 +196,9 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
                       <h3 className="text-xs font-semibold text-slate-100 truncate">
                         {voice.name}
                       </h3>
-                      {isPiper && (
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-bold text-[9px] flex items-center gap-1">
-                          <Cpu size={10} />
-                          VOIX HD GRATUITE (PIPER)
-                        </span>
-                      )}
-                      {!isPiper && (
-                        <span className="px-1.5 py-0.5 rounded bg-slate-700/60 border border-slate-600/50 text-slate-300 font-medium text-[9px]">
-                          NAVIGATEUR
-                        </span>
-                      )}
+                      <span className="px-1.5 py-0.5 rounded bg-slate-700/60 border border-slate-600/50 text-slate-300 font-medium text-[9px]">
+                        NAVIGATEUR
+                      </span>
                     </div>
                     <p className="text-[10px] text-slate-400 mt-0.5">
                       {voice.language} • {voice.tone}
@@ -344,9 +222,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
                   <div
                     className={`w-5 h-5 rounded-full border flex items-center justify-center transition-all ${
                       isSelected
-                        ? isPiper
-                          ? 'border-emerald-500 bg-emerald-600 shadow-[0_0_8px_#10b981]'
-                          : 'border-purple-500 bg-purple-600 shadow-[0_0_8px_#a855f7]'
+                        ? 'border-purple-500 bg-purple-600 shadow-[0_0_8px_#a855f7]'
                         : 'border-slate-600 bg-transparent'
                     }`}
                   >

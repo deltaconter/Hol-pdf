@@ -184,6 +184,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   };
 
   const handleDemoImport = () => {
+    if (!import.meta.env.DEV) return;
     setIsProcessing(true);
     setProgressStatus('Génération du document de démonstration multi-pages...');
     setProgressPercent(50);
@@ -455,8 +456,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           </div>
         )}
 
-        {/* Quick Demo Import Button */}
-        {!isProcessing && (
+        {/* Quick Demo Import Button (Dev only) */}
+        {import.meta.env.DEV && !isProcessing && (
           <div className="mt-4 pt-3 border-t border-slate-800 flex items-center justify-between">
             <span className="text-[11px] text-slate-400">Pas de PDF sous la main ?</span>
             <button

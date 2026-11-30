@@ -5,6 +5,7 @@ import { Navigation } from '../components/Navigation';
 import { PwaInstallBanner } from '../components/pwa/PwaInstallBanner';
 import { AdSenseBanner } from '../components/ads/AdSenseBanner';
 import { DocumentItem, AppScreen, UserProfile } from '../types';
+import { PREMIUM_ENABLED } from '../config';
 
 interface HomeScreenProps {
   documents: DocumentItem[];
@@ -403,7 +404,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <AdSenseBanner
             slot="home-bottom"
             userProfile={userProfile}
-            onOpenPremium={() => onNavigate('profile')}
+            onOpenPremium={PREMIUM_ENABLED ? () => onNavigate('profile') : undefined}
           />
         </div>
         </div>

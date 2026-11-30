@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { geminiService, AskBookResult } from '../utils/geminiService';
 import { DocumentItem, UserProfile } from '../types';
+import { PREMIUM_ENABLED } from '../config';
 
 interface MessageItem {
   id: string;
@@ -58,6 +59,9 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
+  const [quotaLimit, setQuotaLimit] = useState<number>(5);
+  const [remainingQuestions, setRemainingQuestions] = useState<number | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   // Suggested prompt pills
@@ -145,16 +149,7 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
 
   const handleSend = async (questionText?: string) => {
     const q = (questionText || inputValue).trim();
-    if (!q || isLoading) return;
-
-    // Check free trial limitation
-    const isFree = !userProfile?.isPremium;
-    if (isFree && messages.filter((m) => m.sender === 'user').length >= 3) {
-      if (onOpenPremium) {
-        onOpenPremium();
-        return;
-      }
-    }
+    if (!q || isLoading || quotaExceeded) return;
 
     const userMsg: MessageItem = {
       id: `user-${Date.now()}`,
@@ -187,6 +182,12 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
       });
 
       if (result.success && result.answer) {
+        if (typeof result.limit === 'number') {
+          setQuotaLimit(result.limit);
+        }
+        if (typeof result.remaining === 'number') {
+          setRemainingQuestions(result.remaining);
+        }
         const aiMsg: MessageItem = {
           id: `ai-${Date.now()}`,
           sender: 'ai',
@@ -196,6 +197,21 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
           isGemini: true,
         };
         setMessages((prev) => [...prev, aiMsg]);
+      } else if (result.quotaExceeded || result.code === 'QUOTA_EXCEEDED') {
+        const lim = typeof result.limit === 'number' ? result.limit : quotaLimit;
+        setQuotaLimit(lim);
+        setRemainingQuestions(0);
+        setQuotaExceeded(true);
+      } else if (result.rateLimited || result.code === 'RATE_LIMITED') {
+        const errorMsg: MessageItem = {
+          id: `error-${Date.now()}`,
+          sender: 'ai',
+          text: 'Trop de requêtes, réessaie dans un instant',
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          isError: true,
+          retryQuestion: q,
+        };
+        setMessages((prev) => [...prev, errorMsg]);
       } else {
         const errorMsg: MessageItem = {
           id: `error-${Date.now()}`,
@@ -306,7 +322,7 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {!userProfile?.isPremium && onOpenPremium && (
+            {PREMIUM_ENABLED && !userProfile?.isPremium && onOpenPremium && (
               <button
                 type="button"
                 onClick={onOpenPremium}
@@ -487,8 +503,8 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
               key={idx}
               type="button"
               onClick={() => handleSend(preset)}
-              disabled={isLoading}
-              className="px-2.5 py-1 rounded-full bg-slate-900/90 border border-purple-500/30 hover:border-purple-400 text-slate-300 hover:text-white text-[10px] whitespace-nowrap transition-all cursor-pointer shadow-2xs flex-shrink-0"
+              disabled={isLoading || quotaExceeded}
+              className="px-2.5 py-1 rounded-full bg-slate-900/90 border border-purple-500/30 hover:border-purple-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-300 hover:text-white text-[10px] whitespace-nowrap transition-all cursor-pointer shadow-2xs flex-shrink-0"
             >
               {preset}
             </button>
@@ -496,7 +512,15 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
         </div>
 
         {/* Input Bar */}
-        <div className="p-3 bg-[#080d1a] border-t border-slate-800">
+        <div className="p-3 bg-[#080d1a] border-t border-slate-800 space-y-2">
+          {quotaExceeded && (
+            <div className="px-3 py-2 rounded-xl bg-amber-950/60 border border-amber-500/40 text-amber-200 text-[11px] font-medium flex items-center gap-2">
+              <AlertCircle size={14} className="text-amber-400 shrink-0" />
+              <span>
+                Tu as utilisé tes {quotaLimit} questions du jour. Elles reviennent demain, à minuit (heure de Kinshasa).
+              </span>
+            </div>
+          )}
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -509,19 +533,24 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
               placeholder="Posez votre question au livre..."
-              disabled={isLoading}
-              className="flex-1 px-3.5 py-2.5 bg-slate-900/90 border border-slate-700/80 rounded-2xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-all shadow-inner"
+              disabled={isLoading || quotaExceeded}
+              className="flex-1 px-3.5 py-2.5 bg-slate-900/90 border border-slate-700/80 rounded-2xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-inner"
             />
 
             <button
               type="submit"
-              disabled={!inputValue.trim() || isLoading}
+              disabled={!inputValue.trim() || isLoading || quotaExceeded}
               className="p-2.5 rounded-2xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-white shadow-md transition-all cursor-pointer flex-shrink-0"
               aria-label="Envoyer"
             >
               <Send size={15} />
             </button>
           </form>
+          {!quotaExceeded && remainingQuestions !== null && (
+            <p className="text-[10px] text-slate-400 text-center">
+              Questions restantes aujourd'hui : {remainingQuestions}/{quotaLimit}
+            </p>
+          )}
         </div>
       </div>
     </div>

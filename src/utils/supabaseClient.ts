@@ -1,11 +1,8 @@
 import { createClient, SupabaseClient, User as SupabaseUser, Session } from '@supabase/supabase-js';
 
-const STORAGE_KEY_URL = 'holpdf_supabase_url';
-const STORAGE_KEY_ANON = 'holpdf_supabase_anon_key';
-
 // Helper to extract the project ref from a Supabase URL
-// (the first segment of the hostname, e.g. "gycgtypraizigcgpfhvw")
-export const getProjectRef = (url: string): string => {
+// (the first segment of the hostname)
+const extractProjectRef = (url: string): string => {
   if (!url) return '';
   try {
     const parsed = new URL(url.startsWith('http') ? url : `https://${url}`);
@@ -20,25 +17,14 @@ const rawEnvUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
 const rawEnvAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 const hasEnvConfig = Boolean(rawEnvUrl && rawEnvAnonKey);
 
-export const isConfigFromEnv = (): boolean => hasEnvConfig;
-export const getSupabaseConfigSource = (): 'env' | 'localStorage' | 'none' => {
-  if (hasEnvConfig) return 'env';
-  if (typeof window !== 'undefined' && window.localStorage) {
-    const storedUrl = localStorage.getItem(STORAGE_KEY_URL);
-    const storedAnon = localStorage.getItem(STORAGE_KEY_ANON);
-    if (storedUrl && storedAnon) return 'localStorage';
-  }
-  return 'none';
-};
-
-// When config exists in environment variables, it ALWAYS has priority:
-// Remove stale localStorage keys (holpdf_supabase_url, holpdf_supabase_anon_key, and non-matching sb-*-auth-token)
-if (typeof window !== 'undefined' && window.localStorage && hasEnvConfig) {
+// Unconditional startup cleanup of legacy localStorage keys and mismatched auth tokens
+if (typeof window !== 'undefined' && window.localStorage) {
   try {
-    localStorage.removeItem(STORAGE_KEY_URL);
-    localStorage.removeItem(STORAGE_KEY_ANON);
+    ['url', 'anon_key'].forEach((suffix) =>
+      localStorage.removeItem(`holpdf_supabase_${suffix}`)
+    );
 
-    const activeRef = getProjectRef(rawEnvUrl);
+    const activeRef = hasEnvConfig ? extractProjectRef(rawEnvUrl) : '';
     const validTokenKey = activeRef ? `sb-${activeRef}-auth-token` : null;
 
     const keysToRemove: string[] = [];
@@ -56,24 +42,16 @@ if (typeof window !== 'undefined' && window.localStorage && hasEnvConfig) {
   }
 }
 
-// Initial configuration selection
-const getInitialConfig = (): { url: string; anonKey: string; source: 'env' | 'localStorage' | 'none' } => {
+// Initial configuration selection (environment variables only)
+const getInitialConfig = (): { url: string; anonKey: string } => {
   if (hasEnvConfig) {
-    return { url: rawEnvUrl, anonKey: rawEnvAnonKey, source: 'env' };
+    return { url: rawEnvUrl, anonKey: rawEnvAnonKey };
   }
 
-  if (typeof window !== 'undefined' && window.localStorage) {
-    const storedUrl = (localStorage.getItem(STORAGE_KEY_URL) || '').trim();
-    const storedAnon = (localStorage.getItem(STORAGE_KEY_ANON) || '').trim();
-    if (storedUrl && storedAnon) {
-      return { url: storedUrl, anonKey: storedAnon, source: 'localStorage' };
-    }
-  }
-
-  return { url: '', anonKey: '', source: 'none' };
+  return { url: '', anonKey: '' };
 };
 
-let currentConfig = getInitialConfig();
+const currentConfig = getInitialConfig();
 
 // Singleton management: single GoTrueClient instance across the entire application
 let supabaseInstance: SupabaseClient | null = null;
@@ -110,14 +88,6 @@ if (currentConfig.url && currentConfig.anonKey) {
   supabaseInstance = initClient(currentConfig.url, currentConfig.anonKey);
 }
 
-// Diagnostic: at startup, print project ref and its source (without exposing the key)
-if (currentConfig.url) {
-  const ref = getProjectRef(currentConfig.url);
-  console.info(`Supabase projet : ${ref} (source: ${currentConfig.source})`);
-} else {
-  console.info('Supabase projet : non configuré (source: none)');
-}
-
 export const getSupabase = (): SupabaseClient | null => {
   if (!supabaseInstance && currentConfig.url && currentConfig.anonKey) {
     supabaseInstance = initClient(currentConfig.url, currentConfig.anonKey);
@@ -132,51 +102,7 @@ export const isSupabaseConfigured = (): boolean => {
 export const getSupabaseConfig = () => ({
   url: currentConfig.url,
   anonKey: currentConfig.anonKey,
-  source: currentConfig.source,
 });
-
-export const setSupabaseConfig = (url: string, anonKey: string): boolean => {
-  if (hasEnvConfig) {
-    console.warn('La configuration Supabase est définie par l’environnement et ne peut être modifiée.');
-    return false;
-  }
-
-  const cleanUrl = url.trim();
-  const cleanKey = anonKey.trim();
-
-  if (cleanUrl && cleanKey) {
-    try {
-      localStorage.setItem(STORAGE_KEY_URL, cleanUrl);
-      localStorage.setItem(STORAGE_KEY_ANON, cleanKey);
-      currentConfig = { url: cleanUrl, anonKey: cleanKey, source: 'localStorage' };
-      supabaseInstance = initClient(cleanUrl, cleanKey);
-      const ref = getProjectRef(cleanUrl);
-      console.info(`Supabase projet : ${ref} (source: localStorage)`);
-      return true;
-    } catch (e) {
-      console.error('Error saving Supabase config:', e);
-      return false;
-    }
-  }
-  return false;
-};
-
-export const clearSupabaseConfig = () => {
-  if (hasEnvConfig) {
-    console.warn('Impossible d’effacer la configuration Supabase définie par l’environnement.');
-    return;
-  }
-  try {
-    localStorage.removeItem(STORAGE_KEY_URL);
-    localStorage.removeItem(STORAGE_KEY_ANON);
-    currentConfig = { url: '', anonKey: '', source: 'none' };
-    supabaseInstance = null;
-    initializedUrl = null;
-    initializedKey = null;
-  } catch (e) {
-    console.error('Error clearing Supabase config:', e);
-  }
-};
 
 export interface AuthResult {
   success: boolean;
@@ -185,6 +111,11 @@ export interface AuthResult {
   error?: string | null;
   needsEmailConfirmation?: boolean;
 }
+
+const getUnavailableAuthMessage = (): string =>
+  import.meta.env.DEV
+    ? "Supabase non configuré : vérifie SUPABASE_URL et SUPABASE_ANON_KEY dans les Secrets/variables d'environnement, puis relance l'aperçu."
+    : "Le service de connexion est momentanément indisponible";
 
 /**
  * Register a user via Supabase Auth
@@ -200,20 +131,9 @@ export const registerWithSupabase = async (
   const cleanName = name?.trim() || cleanEmail.split('@')[0];
 
   if (!client) {
-    // If Supabase is not configured with project credentials, simulate successful registration
-    // and store in local session so app remains 100% functional
-    const mockUser: any = {
-      id: `local-user-${Date.now()}`,
-      email: cleanEmail,
-      user_metadata: {
-        full_name: cleanName,
-        name: cleanName,
-      },
-    };
     return {
-      success: true,
-      user: mockUser,
-      needsEmailConfirmation: false,
+      success: false,
+      error: getUnavailableAuthMessage(),
     };
   }
 
@@ -343,18 +263,9 @@ export const loginWithSupabase = async (
   const client = getSupabase();
 
   if (!client) {
-    // Simulated login if Supabase credentials are not yet entered
-    const mockUser: any = {
-      id: `local-user-${Date.now()}`,
-      email,
-      user_metadata: {
-        full_name: email.split('@')[0],
-        name: email.split('@')[0],
-      },
-    };
     return {
-      success: true,
-      user: mockUser,
+      success: false,
+      error: getUnavailableAuthMessage(),
     };
   }
 
@@ -404,7 +315,7 @@ export const logoutFromSupabase = async (): Promise<void> => {
 export const resetSupabasePassword = async (email: string): Promise<{ success: boolean; error?: string }> => {
   const client = getSupabase();
   if (!client) {
-    return { success: true };
+    return { success: false, error: getUnavailableAuthMessage() };
   }
 
   try {
@@ -422,7 +333,7 @@ export const resetSupabasePassword = async (email: string): Promise<{ success: b
 export const resendConfirmationEmail = async (email: string): Promise<{ success: boolean; error?: string }> => {
   const client = getSupabase();
   if (!client) {
-    return { success: true };
+    return { success: false, error: getUnavailableAuthMessage() };
   }
 
   try {
@@ -467,21 +378,24 @@ export const syncDocumentToSupabase = async (doc: any, userId?: string) => {
     }
     if (!targetUserId) return;
 
-    await client.from('documents').upsert({
-      id: doc.id,
-      user_id: targetUserId,
-      title: doc.title,
-      subtitle: doc.subtitle || '',
-      pages: doc.pagesCount || 1,
-      current_page: doc.progressPage || 1,
-      progress: Math.round(((doc.progressPage || 1) / Math.max(1, doc.pagesCount || 1)) * 100),
-      category: doc.category || 'pdf',
-      color: doc.color || 'purple',
-      is_favorite: Boolean(doc.isFavorite),
-      format: doc.isOriginalPdf ? 'PDF' : 'DOC',
-      file_url: doc.coverImageUrl || '',
-      last_read_at: new Date().toISOString(),
-    });
+    await client.from('documents').upsert(
+      {
+        id: doc.id,
+        user_id: targetUserId,
+        title: doc.title,
+        subtitle: doc.subtitle || '',
+        pages: doc.pagesCount || 1,
+        current_page: doc.progressPage || 1,
+        progress: Math.round(((doc.progressPage || 1) / Math.max(1, doc.pagesCount || 1)) * 100),
+        category: doc.category || 'pdf',
+        color: doc.color || 'purple',
+        is_favorite: Boolean(doc.isFavorite),
+        format: doc.isOriginalPdf ? 'PDF' : 'DOC',
+        file_url: doc.coverImageUrl || '',
+        last_read_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_id,id' }
+    );
   } catch (err) {
     console.warn('Could not sync document to Supabase (continuing offline):', err);
   }
@@ -498,6 +412,42 @@ export const deleteDocumentFromSupabase = async (docId: string) => {
     await client.from('documents').delete().eq('id', docId);
   } catch (err) {
     console.warn('Could not delete document from Supabase:', err);
+  }
+};
+
+/**
+ * Permanently delete the authenticated user's account and synced data via Supabase RPC
+ */
+export const deleteMyAccount = async (): Promise<{ success: boolean; error?: string }> => {
+  const client = getSupabase();
+  if (!client) {
+    return {
+      success: false,
+      error: "Impossible de supprimer le compte pour le moment",
+    };
+  }
+
+  try {
+    const { error } = await client.rpc('delete_my_account');
+    if (error) {
+      return {
+        success: false,
+        error: "Impossible de supprimer le compte pour le moment",
+      };
+    }
+
+    try {
+      await client.auth.signOut();
+    } catch {
+      // Ignore signOut cleanup errors after deletion
+    }
+
+    return { success: true };
+  } catch {
+    return {
+      success: false,
+      error: "Impossible de supprimer le compte pour le moment",
+    };
   }
 };
 

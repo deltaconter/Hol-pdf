@@ -14,8 +14,8 @@ import {
   FileText,
   Send,
   Check,
-  Copy,
 } from 'lucide-react';
+import { PREMIUM_ENABLED } from '../../config';
 
 interface HelpSupportViewProps {
   onBack: () => void;
@@ -26,10 +26,6 @@ export const HelpSupportView: React.FC<HelpSupportViewProps> = ({ onBack }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFaq, setActiveFaq] = useState<string | null>(null);
   const [copiedEmail, setCopiedEmail] = useState(false);
-  const [showContactModal, setShowContactModal] = useState(false);
-  const [userMessage, setUserMessage] = useState('');
-  const [userEmail, setUserEmail] = useState('');
-  const [messageSent, setMessageSent] = useState(false);
 
   const faqItems = [
     {
@@ -76,23 +72,12 @@ export const HelpSupportView: React.FC<HelpSupportViewProps> = ({ onBack }) => {
     setTimeout(() => setCopiedEmail(false), 2200);
   };
 
-  const handleSendMessage = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!userMessage.trim()) return;
-    setMessageSent(true);
-    setTimeout(() => {
-      setMessageSent(false);
-      setShowContactModal(false);
-      setUserMessage('');
-      setUserEmail('');
-    }, 2500);
-  };
-
   const filteredFaqs = faqItems.filter(
     (item) =>
-      item.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      item.subtitle.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      item.answer.toLowerCase().includes(searchQuery.toLowerCase())
+      (PREMIUM_ENABLED || item.id !== 'premium') &&
+      (item.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        item.subtitle.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        item.answer.toLowerCase().includes(searchQuery.toLowerCase()))
   );
 
   // VIEW 2: Contacter le support (Aide & support suite.png)
@@ -137,7 +122,7 @@ export const HelpSupportView: React.FC<HelpSupportViewProps> = ({ onBack }) => {
             <div className="space-y-1.5 pt-1">
               <h1 className="text-xl font-extrabold text-white">Contacter le support</h1>
               <p className="text-xs text-slate-300 leading-relaxed">
-                Notre équipe est disponible pour vous aider. Remplissez le formulaire ci-dessous ou envoyez-nous un e-mail.
+                Notre équipe est disponible pour vous aider par e-mail.
               </p>
             </div>
 
@@ -200,85 +185,18 @@ export const HelpSupportView: React.FC<HelpSupportViewProps> = ({ onBack }) => {
               </div>
             </div>
 
-            {/* Bottom Button: Envoyer un message */}
+            {/* Bottom Button: Écrire au support */}
             <div className="pt-2 pb-6">
-              <button
-                type="button"
-                onClick={() => setShowContactModal(true)}
+              <a
+                href="mailto:support@holpdf.com?subject=Support%20HolPdf"
                 className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-[0_4px_20px_rgba(147,51,234,0.35)] transition-all cursor-pointer"
               >
                 <Send size={15} />
-                <span>Envoyer un message</span>
-              </button>
+                <span>Écrire au support</span>
+              </a>
             </div>
           </div>
         </div>
-
-        {/* Modal: Formulaire d'envoi rapide */}
-        {showContactModal && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setShowContactModal(false);
-            }}
-          >
-            <div className="w-full max-w-sm rounded-2xl bg-[#0d1428] border border-purple-800/60 p-4 text-xs space-y-3 shadow-2xl">
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-                <h3 className="font-bold text-white text-sm">Écrire au support</h3>
-                <button
-                  onClick={() => setShowContactModal(false)}
-                  className="text-slate-400 hover:text-white text-base"
-                >
-                  ✕
-                </button>
-              </div>
-
-              <form onSubmit={handleSendMessage} className="space-y-3">
-                <div>
-                  <label className="block text-[10px] text-slate-400 uppercase font-bold mb-1">
-                    Votre e-mail
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={userEmail}
-                    onChange={(e) => setUserEmail(e.target.value)}
-                    placeholder="votre.email@exemple.com"
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:border-purple-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[10px] text-slate-400 uppercase font-bold mb-1">
-                    Description du problème
-                  </label>
-                  <textarea
-                    rows={4}
-                    required
-                    value={userMessage}
-                    onChange={(e) => setUserMessage(e.target.value)}
-                    placeholder="Décrivez votre question ou le souci rencontré..."
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:border-purple-500 resize-none"
-                  />
-                </div>
-
-                {messageSent && (
-                  <div className="p-2.5 rounded-xl bg-emerald-950/80 border border-emerald-500/50 text-emerald-300 text-center flex items-center justify-center gap-1.5">
-                    <Check size={14} />
-                    <span>Message transmis à support@holpdf.com !</span>
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  className="w-full py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 font-bold text-white text-xs cursor-pointer shadow-md"
-                >
-                  Confirmer et envoyer
-                </button>
-              </form>
-            </div>
-          </div>
-        )}
       </div>
     );
   }

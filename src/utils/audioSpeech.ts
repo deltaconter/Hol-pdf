@@ -296,51 +296,7 @@ class SpeechController {
 
 export const speechController = new SpeechController();
 
-import { voiceList as mockVoiceList } from '../data/mockData';
-
 export const voiceList: VoiceOption[] = [
-  {
-    id: 'fr_FR-siwis-medium',
-    name: 'Siwis (Voix HD gratuite - Piper)',
-    gender: 'Femme',
-    language: 'Français',
-    tone: 'Naturelle & Fluide',
-    avatarUrl: 'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?w=150&auto=format&fit=crop&q=80',
-    rate: 1.0,
-    pitch: 1.0,
-    voiceGenderStyle: 'Synthèse neuronale locale Piper ultra-naturelle, 100% gratuite et hors-ligne.',
-    engine: 'piper',
-    isPremiumOnly: false,
-    isGeminiHd: false,
-  },
-  {
-    id: 'fr_FR-upmc-medium',
-    name: 'UPMC (Voix HD gratuite - Piper)',
-    gender: 'Femme',
-    language: 'Français',
-    tone: 'Clair & Pédagogique',
-    avatarUrl: 'https://images.unsplash.com/photo-1580489944761-15a19d654956?w=150&auto=format&fit=crop&q=80',
-    rate: 1.0,
-    pitch: 1.0,
-    voiceGenderStyle: "Voix neuronale Piper haute précision, idéale pour l'apprentissage et les manuels.",
-    engine: 'piper',
-    isPremiumOnly: false,
-    isGeminiHd: false,
-  },
-  {
-    id: 'fr_FR-tom-medium',
-    name: 'Tom (Voix HD gratuite - Piper)',
-    gender: 'Homme',
-    language: 'Français',
-    tone: 'Dynamique & Expressif',
-    avatarUrl: 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=150&auto=format&fit=crop&q=80',
-    rate: 1.0,
-    pitch: 1.0,
-    voiceGenderStyle: 'Voix neuronale masculine Piper, fluide et agréable.',
-    engine: 'piper',
-    isPremiumOnly: false,
-    isGeminiHd: false,
-  },
   {
     id: 'lucie',
     name: 'Lucie (Voix Navigateur)',
@@ -398,10 +354,4 @@ export const voiceList: VoiceOption[] = [
     isGeminiHd: false,
   },
 ];
-
-// Synchronize in-place so all app imports of voiceList receive the exact updated list
-if (Array.isArray(mockVoiceList)) {
-  mockVoiceList.length = 0;
-  mockVoiceList.push(...voiceList);
-}
 

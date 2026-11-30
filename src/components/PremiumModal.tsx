@@ -1,16 +1,9 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   Crown,
-  Sparkles,
-  Headphones,
-  Zap,
-  Volume2,
-  Check,
-  ShieldCheck,
-  Ban,
-  MessageSquare,
 } from 'lucide-react';
 import { UserProfile } from '../types';
+import { PREMIUM_ENABLED } from '../config';
 
 interface PremiumModalProps {
   isOpen: boolean;
@@ -25,43 +18,10 @@ export const PremiumModal: React.FC<PremiumModalProps> = ({
   isOpen,
   onClose,
   userProfile,
-  onUpdateUserProfile,
   customTitle,
   customDescription,
 }) => {
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [showSuccessToast, setShowSuccessToast] = useState(false);
-
-  if (!isOpen) return null;
-
-  const handleStartPremium = () => {
-    if (userProfile.isPremium) {
-      // Revert to free
-      onUpdateUserProfile({
-        isPremium: false,
-        studioHdMinutesTotal: 30,
-      });
-      onClose();
-      return;
-    }
-
-    setIsProcessing(true);
-    setTimeout(() => {
-      onUpdateUserProfile({
-        isPremium: true,
-        studioHdMinutesTotal: 1200, // 20 Hours of Studio HD
-        billingCycleRenewsAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-          .toISOString()
-          .split('T')[0],
-      });
-      setIsProcessing(false);
-      setShowSuccessToast(true);
-      setTimeout(() => {
-        setShowSuccessToast(false);
-        onClose();
-      }, 900);
-    }, 600);
-  };
+  if (!PREMIUM_ENABLED || !isOpen) return null;
 
   return (
     <div
@@ -269,56 +229,17 @@ export const PremiumModal: React.FC<PremiumModalProps> = ({
           </div>
         </div>
 
-        {/* CTA Button */}
-        <button
-          type="button"
-          onClick={handleStartPremium}
-          disabled={isProcessing}
-          className="w-full mt-4 rounded-xl p-3.5 text-white font-extrabold text-sm sm:text-[15px] transition-all duration-200 cursor-pointer shadow-lg active:scale-[0.98] flex items-center justify-center gap-2"
-          style={{
-            background: 'linear-gradient(135deg, #9b5cff, #7434d4)',
-            boxShadow: '0 10px 30px rgba(155, 92, 255, 0.25)',
-          }}
+        {/* CTA Status: Bientôt disponible */}
+        <div
+          className="w-full mt-4 rounded-xl p-3.5 text-slate-300 font-bold text-sm sm:text-[15px] text-center border border-purple-500/30 bg-slate-900/80"
         >
-          {isProcessing ? (
-            <span className="flex items-center gap-2 text-white">
-              <Sparkles size={16} className="animate-spin text-purple-200" />
-              Activation en cours...
-            </span>
-          ) : userProfile.isPremium ? (
-            <span>Passer au compte standard</span>
-          ) : (
-            <span>
-              Passer à Premium — $2.99 / mois
-            </span>
-          )}
-        </button>
+          Bientôt disponible
+        </div>
 
         {/* Secure Checkout Note */}
         <div className="text-center mt-3 text-[10px] text-[#666]">
           🔒 Paiement sécurisé • Annulable à tout moment • HolPdf
         </div>
-
-        {/* Success toast if activated */}
-        {showSuccessToast && (
-          <div
-            className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center animate-fadeIn z-30"
-            style={{
-              background: 'rgba(10, 10, 10, 0.95)',
-              backdropFilter: 'blur(10px)',
-            }}
-          >
-            <div className="w-16 h-16 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 flex items-center justify-center mb-3">
-              <Check size={32} />
-            </div>
-            <h3 className="text-lg font-bold text-white mb-1">
-              Félicitations !
-            </h3>
-            <p className="text-xs text-slate-300 max-w-xs">
-              Votre formule HolPdf Premium ($2.99/mois) est maintenant active avec 20h de voix Studio HD et Ask the Book illimité.
-            </p>
-          </div>
-        )}
       </div>
     </div>
   );

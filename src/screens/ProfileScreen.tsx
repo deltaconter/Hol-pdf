@@ -4,9 +4,7 @@ import {
   Moon,
   Sun,
   Volume2,
-  Bell,
   HardDrive,
-  Globe,
   HelpCircle,
   FileText,
   Shield,
@@ -23,6 +21,8 @@ import {
   Database,
   Smartphone,
   Download,
+  Trash2,
+  AlertTriangle,
 } from 'lucide-react';
 import { Navigation } from '../components/Navigation';
 import { PremiumModal } from '../components/PremiumModal';
@@ -32,33 +32,48 @@ import { PrivacyPolicyView } from '../components/about/PrivacyPolicyView';
 import { AboutHolPdfView } from '../components/about/AboutHolPdfView';
 import { usePwaInstall } from '../hooks/usePwaInstall';
 import { UserProfile, VoiceOption, AppScreen } from '../types';
-import { logoutFromSupabase, isSupabaseConfigured } from '../utils/supabaseClient';
+import { logoutFromSupabase, isSupabaseConfigured, deleteMyAccount } from '../utils/supabaseClient';
+import { clearAllDocuments } from '../utils/documentStore';
+import { PREMIUM_ENABLED } from '../config';
 
 interface ProfileScreenProps {
   userProfile: UserProfile;
   currentVoice: VoiceOption;
+  isAuthenticated?: boolean;
   onNavigate: (screen: AppScreen) => void;
   onOpenUpload: () => void;
   onOpenVoiceSelector: () => void;
   onUpdateUserProfile: (updates: Partial<UserProfile>) => void;
+  onAccountDeleted?: () => void;
 }
 
 export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   userProfile,
   currentVoice,
+  isAuthenticated,
   onNavigate,
   onOpenUpload,
   onOpenVoiceSelector,
   onUpdateUserProfile,
+  onAccountDeleted,
 }) => {
   const [isDarkMode, setIsDarkMode] = useState(userProfile.darkMode);
-  const [notificationsOn, setNotificationsOn] = useState(true);
   const [isEditing, setIsEditing] = useState(false);
   const [editName, setEditName] = useState(userProfile.name || '');
   const [editEmail, setEditEmail] = useState(userProfile.email || '');
   const [showPremiumModal, setShowPremiumModal] = useState(false);
   const [activeSubView, setActiveSubView] = useState<'help' | 'terms' | 'privacy' | 'about' | null>(null);
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const { isInstalled, promptInstall } = usePwaInstall();
+
+  const isUserConnected = Boolean(
+    isAuthenticated !== undefined
+      ? isAuthenticated
+      : userProfile.email && userProfile.email.trim() !== ''
+  );
 
   useEffect(() => {
     setIsDarkMode(userProfile.darkMode);
@@ -103,6 +118,42 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       isPremium: false,
     });
     onNavigate('login');
+  };
+
+  const handleConfirmDeleteAccount = async () => {
+    if (deleteConfirmText.trim() !== 'SUPPRIMER' || isDeletingAccount) return;
+    setIsDeletingAccount(true);
+    setDeleteError(null);
+
+    const res = await deleteMyAccount();
+    if (!res.success) {
+      setIsDeletingAccount(false);
+      setDeleteError(res.error || 'Impossible de supprimer le compte pour le moment');
+      return;
+    }
+
+    await clearAllDocuments();
+    try {
+      localStorage.removeItem('holpdf_user_profile_cache');
+    } catch {
+      // Ignore storage error
+    }
+
+    setIsDeletingAccount(false);
+    setShowDeleteModal(false);
+    setDeleteConfirmText('');
+
+    if (onAccountDeleted) {
+      onAccountDeleted();
+    } else {
+      onUpdateUserProfile({
+        name: 'Utilisateur',
+        email: '',
+        avatarUrl: '',
+        isPremium: false,
+      });
+      onNavigate('login');
+    }
   };
 
   const storagePercentage = Math.round(
@@ -194,7 +245,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                   {userProfile.email || 'Aucune adresse e-mail'}
                 </p>
-                {userProfile.isPremium ? (
+                {PREMIUM_ENABLED && userProfile.isPremium ? (
                   <span className="inline-block mt-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/40">
                     Membre Premium
                   </span>
@@ -284,6 +335,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
         </div>
 
         {/* Section Abonnement & Quotas Studio HD */}
+        {PREMIUM_ENABLED && (
         <div className="p-4 rounded-2xl bg-gradient-to-br from-white via-slate-50 to-purple-50/40 dark:from-[#0e1322] dark:via-[#0f172a] dark:to-purple-950/20 border border-purple-200/80 dark:border-purple-800/40 shadow-xs space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">
@@ -369,6 +421,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             </div>
           </div>
         </div>
+        )}
 
         {/* Section Préférences */}
         <div className="space-y-1.5">
@@ -445,28 +498,6 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
               <ChevronRight size={16} className="text-slate-400 dark:text-slate-500" />
             </div>
 
-            {/* Notifications */}
-            <div
-              onClick={() => setNotificationsOn(!notificationsOn)}
-              className="p-3 flex items-center justify-between hover:bg-slate-50 dark:hover:bg-slate-850 cursor-pointer transition-colors"
-            >
-              <div className="flex items-center gap-3">
-                <div className="p-1.5 rounded-lg bg-cyan-100 dark:bg-cyan-950/60 text-cyan-600 dark:text-cyan-400">
-                  <Bell size={16} />
-                </div>
-                <div>
-                  <div className="font-medium text-slate-900 dark:text-slate-200">Notifications</div>
-                  <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                    {notificationsOn ? 'Activées' : 'Désactivées'}
-                  </div>
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className={`w-2 h-2 rounded-full ${notificationsOn ? 'bg-emerald-500' : 'bg-slate-400'}`}></span>
-                <ChevronRight size={16} className="text-slate-400 dark:text-slate-500" />
-              </div>
-            </div>
-
             {/* Stockage */}
             <div className="p-3 space-y-2">
               <div className="flex items-center justify-between">
@@ -490,23 +521,6 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                   className="h-full bg-gradient-to-r from-cyan-500 via-indigo-500 to-purple-600 rounded-full shadow-xs"
                   style={{ width: `${storagePercentage}%` }}
                 ></div>
-              </div>
-            </div>
-
-            {/* Langue */}
-            <div className="p-3 flex items-center justify-between hover:bg-slate-50 dark:hover:bg-slate-850 cursor-pointer transition-colors">
-              <div className="flex items-center gap-3">
-                <div className="p-1.5 rounded-lg bg-blue-100 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400">
-                  <Globe size={16} />
-                </div>
-                <div>
-                  <div className="font-medium text-slate-900 dark:text-slate-200">Langue</div>
-                  <div className="text-[10px] text-slate-500 dark:text-slate-400">Français</div>
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="text-base">🇫🇷</span>
-                <ChevronRight size={16} className="text-slate-400 dark:text-slate-500" />
               </div>
             </div>
 
@@ -625,6 +639,22 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             <LogOut size={14} />
             <span>Se déconnecter</span>
           </button>
+
+          {/* Supprimer mon compte (visible uniquement si connecté) */}
+          {isUserConnected && (
+            <button
+              type="button"
+              onClick={() => {
+                setDeleteConfirmText('');
+                setDeleteError(null);
+                setShowDeleteModal(true);
+              }}
+              className="w-full mt-2 py-2 px-4 rounded-xl text-red-600 dark:text-red-400 hover:bg-red-50/60 dark:hover:bg-red-950/20 font-medium text-[11px] flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+            >
+              <Trash2 size={13} />
+              <span>Supprimer mon compte</span>
+            </button>
+          )}
         </div>
         </div>
       </div>
@@ -637,12 +667,86 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       />
 
       {/* HolPdf Premium Modal */}
-      <PremiumModal
-        isOpen={showPremiumModal}
-        onClose={() => setShowPremiumModal(false)}
-        userProfile={userProfile}
-        onUpdateUserProfile={onUpdateUserProfile}
-      />
+      {PREMIUM_ENABLED && (
+        <PremiumModal
+          isOpen={showPremiumModal}
+          onClose={() => setShowPremiumModal(false)}
+          userProfile={userProfile}
+          onUpdateUserProfile={onUpdateUserProfile}
+        />
+      )}
+
+      {/* Confirmation Modal: Supprimer mon compte */}
+      {showDeleteModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isDeletingAccount) {
+              setShowDeleteModal(false);
+            }
+          }}
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#0d1428] border border-red-200 dark:border-red-900/60 p-4 text-xs space-y-3 shadow-2xl text-slate-900 dark:text-white">
+            <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2 text-red-600 dark:text-red-400 font-bold text-sm">
+                <AlertTriangle size={16} />
+                <span>Supprimer mon compte</span>
+              </div>
+              <button
+                type="button"
+                disabled={isDeletingAccount}
+                onClick={() => setShowDeleteModal(false)}
+                className="text-slate-400 hover:text-slate-600 dark:hover:text-white p-0.5 cursor-pointer disabled:opacity-40"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+              Cette action est définitive. Ton compte, tes documents synchronisés et tes données seront supprimés. Les documents enregistrés sur cet appareil seront aussi effacés.
+            </p>
+
+            <div className="space-y-1.5">
+              <label className="block text-[10px] font-semibold uppercase text-slate-500 dark:text-slate-400">
+                Tape SUPPRIMER pour confirmer
+              </label>
+              <input
+                type="text"
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                disabled={isDeletingAccount}
+                placeholder="SUPPRIMER"
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500"
+              />
+            </div>
+
+            {deleteError && (
+              <div className="p-2.5 rounded-xl bg-red-50 dark:bg-red-950/70 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-300 text-[11px]">
+                {deleteError}
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isDeletingAccount}
+                onClick={() => setShowDeleteModal(false)}
+                className="flex-1 py-2 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-40"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                disabled={deleteConfirmText.trim() !== 'SUPPRIMER' || isDeletingAccount}
+                onClick={handleConfirmDeleteAccount}
+                className="flex-1 py-2 px-3 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-xs transition-colors cursor-pointer shadow-xs"
+              >
+                {isDeletingAccount ? 'Suppression...' : 'Supprimer définitivement'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

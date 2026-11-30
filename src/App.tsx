@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { initialDocuments, voiceList, initialUserProfile } from './data/mockData';
+import { initialDocuments, initialUserProfile } from './data/mockData';
 import { DocumentItem, VoiceOption, UserProfile, AppScreen, SearchResult } from './types';
 import { SplashScreen } from './screens/SplashScreen';
 import { LoginScreen } from './screens/LoginScreen';
@@ -15,7 +15,8 @@ import { ImportModal } from './components/ImportModal';
 import { PremiumModal } from './components/PremiumModal';
 import { AskTheBookModal } from './components/AskTheBookModal';
 import { getDocumentFullContext } from './utils/documentPages';
-import { speechController } from './utils/audioSpeech';
+import { speechController, voiceList } from './utils/audioSpeech';
+import { PREMIUM_ENABLED } from './config';
 import {
   getSupabase,
   syncDocumentToSupabase,
@@ -56,12 +57,16 @@ export default function App() {
   const [activeDocument, setActiveDocument] = useState<DocumentItem | null>(() => {
     return initialDocuments.length > 0 ? stripPageImages(initialDocuments[0]) : null;
   });
-  const [currentVoice, setCurrentVoice] = useState<VoiceOption>(voiceList[0]);
+  const [currentVoice, setCurrentVoice] = useState<VoiceOption>(
+    () => voiceList.find((v) => v.id === 'lucie') || voiceList[0]
+  );
   const [userProfile, setUserProfile] = useState<UserProfile>(getInitialProfile);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [isPremiumModalOpen, setIsPremiumModalOpen] = useState(false);
   const [askTheBookDoc, setAskTheBookDoc] = useState<DocumentItem | null>(null);
   const [storageErrorToast, setStorageErrorToast] = useState<string | null>(null);
+  const [hasValidSession, setHasValidSession] = useState(false);
+  const skipNextProfileCacheRef = React.useRef(false);
 
   const saveDebounceTimers = React.useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
@@ -141,6 +146,10 @@ export default function App() {
 
   // Save profile to local cache (lightweight)
   React.useEffect(() => {
+    if (skipNextProfileCacheRef.current) {
+      skipNextProfileCacheRef.current = false;
+      return;
+    }
     try {
       localStorage.setItem(STORAGE_PROFILE_KEY, JSON.stringify(userProfile));
     } catch (e) {
@@ -151,7 +160,14 @@ export default function App() {
   // Check Supabase session on startup and subscribe to auth changes
   React.useEffect(() => {
     const client = getSupabase();
-    if (!client) return;
+    if (!client) {
+      setHasValidSession(false);
+      setUserProfile((prev) => ({
+        ...prev,
+        email: '',
+      }));
+      return;
+    }
 
     client.auth.getSession().then(({ data }) => {
       if (data?.session?.user) {
@@ -161,10 +177,17 @@ export default function App() {
           u.user_metadata?.name ||
           u.email?.split('@')[0] ||
           'Utilisateur';
+        setHasValidSession(true);
         setUserProfile((prev) => ({
           ...prev,
           email: u.email || '',
           name: uName,
+        }));
+      } else {
+        setHasValidSession(false);
+        setUserProfile((prev) => ({
+          ...prev,
+          email: '',
         }));
       }
     });
@@ -177,12 +200,14 @@ export default function App() {
           u.user_metadata?.name ||
           u.email?.split('@')[0] ||
           'Utilisateur';
+        setHasValidSession(true);
         setUserProfile((prev) => ({
           ...prev,
           email: u.email || '',
           name: uName,
         }));
       } else if (event === 'SIGNED_OUT') {
+        setHasValidSession(false);
         setUserProfile((prev) => ({
           ...prev,
           email: '',
@@ -347,7 +372,7 @@ export default function App() {
         return (
           <SplashScreen
             onFinish={() => {
-              if (userProfile.email && userProfile.email.trim() !== '') {
+              if (hasValidSession && userProfile.email && userProfile.email.trim() !== '') {
                 setCurrentScreen('home');
               } else {
                 setCurrentScreen('login');
@@ -360,6 +385,7 @@ export default function App() {
           <LoginScreen
             userProfile={userProfile}
             onLoginSuccess={(email, name) => {
+              setHasValidSession(true);
               setUserProfile((p) => ({
                 ...p,
                 ...(email ? { email } : {}),
@@ -422,7 +448,7 @@ export default function App() {
             }}
             onBack={() => setCurrentScreen('audio')}
             userProfile={userProfile}
-            onOpenPremium={() => setIsPremiumModalOpen(true)}
+            onOpenPremium={PREMIUM_ENABLED ? () => setIsPremiumModalOpen(true) : undefined}
           />
         );
       case 'library':
@@ -463,12 +489,26 @@ export default function App() {
           <ProfileScreen
             userProfile={userProfile}
             currentVoice={currentVoice}
+            isAuthenticated={hasValidSession}
             onNavigate={setCurrentScreen}
             onOpenUpload={() => setIsImportModalOpen(true)}
             onOpenVoiceSelector={() => setCurrentScreen('voices')}
             onUpdateUserProfile={(updated) =>
               setUserProfile((prev) => ({ ...prev, ...updated }))
             }
+            onAccountDeleted={() => {
+              skipNextProfileCacheRef.current = true;
+              try {
+                localStorage.removeItem(STORAGE_PROFILE_KEY);
+              } catch {
+                // Ignore
+              }
+              setDocuments([]);
+              setActiveDocument(null);
+              setHasValidSession(false);
+              setUserProfile(initialUserProfile);
+              setCurrentScreen('login');
+            }}
           />
         );
       default:
@@ -518,14 +558,16 @@ export default function App() {
         />
 
         {/* Global Premium Modal */}
-        <PremiumModal
-          isOpen={isPremiumModalOpen}
-          onClose={() => setIsPremiumModalOpen(false)}
-          userProfile={userProfile}
-          onUpdateUserProfile={(updated) =>
-            setUserProfile((prev) => ({ ...prev, ...updated }))
-          }
-        />
+        {PREMIUM_ENABLED && (
+          <PremiumModal
+            isOpen={isPremiumModalOpen}
+            onClose={() => setIsPremiumModalOpen(false)}
+            userProfile={userProfile}
+            onUpdateUserProfile={(updated) =>
+              setUserProfile((prev) => ({ ...prev, ...updated }))
+            }
+          />
+        )}
 
         {/* Global Ask the Book Conversational AI Modal */}
         {askTheBookDoc && (
@@ -540,7 +582,7 @@ export default function App() {
               handleSelectDocument({ ...askTheBookDoc, progressPage: page });
               setAskTheBookDoc(null);
             }}
-            onOpenPremium={() => setIsPremiumModalOpen(true)}
+            onOpenPremium={PREMIUM_ENABLED ? () => setIsPremiumModalOpen(true) : undefined}
           />
         )}
       </div>

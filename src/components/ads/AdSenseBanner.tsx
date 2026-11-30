@@ -1,6 +1,7 @@
 import React from 'react';
-import { Sparkles, Crown, ExternalLink } from 'lucide-react';
+import { Crown, ExternalLink } from 'lucide-react';
 import { UserProfile } from '../../types';
+import { ADS_ENABLED } from '../../config';
 
 interface AdSenseBannerProps {
   slot: 'home-bottom' | 'import-modal' | 'audio-player' | 'reader-break';
@@ -17,8 +18,7 @@ export const AdSenseBanner: React.FC<AdSenseBannerProps> = ({
   onOpenPremium,
   className = '',
 }) => {
-  // CRITICAL REQUIREMENT: Automatic suppression for Premium members!
-  if (userProfile?.isPremium) {
+  if (!ADS_ENABLED || userProfile?.isPremium) {
     return null;
   }
 

@@ -41,7 +41,8 @@ import { soundscapeEngine, SoundscapeType, SOUNDSCAPE_OPTIONS } from '../utils/s
 import { SoundscapeModal } from '../components/SoundscapeModal';
 import { AskTheBookModal } from '../components/AskTheBookModal';
 import { PremiumModal } from '../components/PremiumModal';
-import { voiceList } from '../data/mockData';
+import { voiceList } from '../utils/audioSpeech';
+import { PREMIUM_ENABLED } from '../config';
 
 interface ReaderScreenProps {
   document?: DocumentItem | null;
@@ -878,18 +879,20 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
           setCurrentPage(p);
           onUpdateProgressPage?.(p);
         }}
-        onOpenPremium={() => setShowPremiumModal(true)}
+        onOpenPremium={PREMIUM_ENABLED ? () => setShowPremiumModal(true) : undefined}
       />
 
       {/* Premium Paywall Modal */}
-      <PremiumModal
-        isOpen={showPremiumModal}
-        onClose={() => setShowPremiumModal(false)}
-        userProfile={userProfile || ({ isPremium: false } as any)}
-        onUpdateUserProfile={onUpdateUserProfile || (() => {})}
-        customTitle="Ask the Book illimité"
-        customDescription="Dialoguez sans limite avec votre livre, obtenez des citations textuelles directes et des explications personnalisées."
-      />
+      {PREMIUM_ENABLED && (
+        <PremiumModal
+          isOpen={showPremiumModal}
+          onClose={() => setShowPremiumModal(false)}
+          userProfile={userProfile || ({ isPremium: false } as any)}
+          onUpdateUserProfile={onUpdateUserProfile || (() => {})}
+          customTitle="Ask the Book illimité"
+          customDescription="Dialoguez sans limite avec votre livre, obtenez des citations textuelles directes et des explications personnalisées."
+        />
+      )}
     </div>
   );
 };

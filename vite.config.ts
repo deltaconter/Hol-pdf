@@ -53,7 +53,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          globIgnores: ['**/onnx/**'],
+          navigateFallbackDenylist: [/^\/api\//],
           maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
           runtimeCaching: [
             {
@@ -100,6 +100,7 @@ export default defineConfig(() => {
     server: {
       hmr: false,
       watch: null,
+      allowedHosts: true as const,
     },
   };
 });

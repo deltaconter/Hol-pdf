@@ -223,7 +223,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
             <div className="space-y-2 flex-1 min-w-0">
               <h2 className="text-xs font-bold text-white">Vos droits</h2>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Vous pouvez demander l'accès, la correction, la suppression de vos données ou certaines informations sur leur utilisation.
+                Vous pouvez demander l'accès, la correction, la suppression de vos données ou certaines informations sur leur utilisation. Tu peux supprimer ton compte et toutes tes données à tout moment depuis Profil → Supprimer mon compte.
               </p>
 
               {/* Action row with "Exercer mes droits" and "privacy@holpdf.com" */}

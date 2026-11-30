@@ -2,18 +2,6 @@
 // Sends current Supabase authorization token and eliminates all fake responses
 import { getCurrentSupabaseSession } from './supabaseClient';
 
-export interface SummarizeParams {
-  documentTitle: string;
-  chapters: string[];
-  content?: string;
-}
-
-export interface ExplainParams {
-  text: string;
-  documentTitle?: string;
-  customQuestion?: string;
-}
-
 export interface AskBookParams {
   question: string;
   documentTitle: string;
@@ -38,6 +26,11 @@ export interface AskBookResult {
   }[];
   source?: 'gemini' | 'fallback';
   error?: string;
+  code?: string;
+  quotaExceeded?: boolean;
+  rateLimited?: boolean;
+  remaining?: number;
+  limit?: number;
 }
 
 export interface TTSResult {
@@ -79,77 +72,7 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
 }
 
 export const geminiService = {
-  // 1. Résumé express de chapitres
-  async generateExpressSummary(params: SummarizeParams): Promise<{ success: boolean; summary?: string; error?: string }> {
-    try {
-      const headers = await getAuthHeaders();
-      const response = await fetch('/api/gemini/summarize', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(params),
-      });
-
-      const data = await response.json().catch(() => null);
-
-      if (response.ok && data?.success && data?.summary) {
-        return { success: true, summary: data.summary };
-      }
-
-      const errorMessage = data?.error || (
-        response.status === 401
-          ? 'Connexion requise'
-          : response.status === 429
-          ? 'Trop de requêtes, réessaie dans un instant'
-          : 'Le service IA est momentanément indisponible'
-      );
-
-      console.error('Erreur API summarize:', errorMessage);
-      return { success: false, error: errorMessage };
-    } catch (err: any) {
-      console.error('Erreur réseau /api/gemini/summarize:', err?.message || err);
-      return {
-        success: false,
-        error: 'Le service IA est momentanément indisponible',
-      };
-    }
-  },
-
-  // 2. Explication de concept / Ask the Book
-  async explainConcept(params: ExplainParams): Promise<{ success: boolean; explanation?: string; error?: string }> {
-    try {
-      const headers = await getAuthHeaders();
-      const response = await fetch('/api/gemini/explain', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(params),
-      });
-
-      const data = await response.json().catch(() => null);
-
-      if (response.ok && data?.success && data?.explanation) {
-        return { success: true, explanation: data.explanation };
-      }
-
-      const errorMessage = data?.error || (
-        response.status === 401
-          ? 'Connexion requise'
-          : response.status === 429
-          ? 'Trop de requêtes, réessaie dans un instant'
-          : 'Le service IA est momentanément indisponible'
-      );
-
-      console.error('Erreur API explain:', errorMessage);
-      return { success: false, error: errorMessage };
-    } catch (err: any) {
-      console.error('Erreur réseau /api/gemini/explain:', err?.message || err);
-      return {
-        success: false,
-        error: 'Le service IA est momentanément indisponible',
-      };
-    }
-  },
-
-  // 3. IA Conversationnelle « Ask the Book »
+  // IA Conversationnelle « Ask the Book »
   async askTheBook(params: AskBookParams): Promise<AskBookResult> {
     try {
       const headers = await getAuthHeaders();
@@ -167,14 +90,40 @@ export const geminiService = {
           answer: data.answer,
           sources: Array.isArray(data.sources) ? data.sources : [],
           source: 'gemini',
+          ...(typeof data.limit === 'number' ? { limit: data.limit } : {}),
+          ...(typeof data.remaining === 'number' ? { remaining: data.remaining } : {}),
+        };
+      }
+
+      if (data?.code === 'QUOTA_EXCEEDED') {
+        const limitVal = typeof data.limit === 'number' ? data.limit : 5;
+        return {
+          success: false,
+          answer: '',
+          sources: [],
+          code: 'QUOTA_EXCEEDED',
+          quotaExceeded: true,
+          limit: limitVal,
+          remaining: 0,
+          error: data.error || 'Limite quotidienne atteinte',
+        };
+      }
+
+      if (data?.code === 'RATE_LIMITED' || response.status === 429) {
+        const errorMessage = data?.error || 'Trop de requêtes, réessaie dans un instant';
+        return {
+          success: false,
+          answer: '',
+          sources: [],
+          code: 'RATE_LIMITED',
+          rateLimited: true,
+          error: errorMessage,
         };
       }
 
       const errorMessage = data?.error || (
         response.status === 401
           ? 'Connexion requise'
-          : response.status === 429
-          ? 'Trop de requêtes, réessaie dans un instant'
           : 'Le service IA est momentanément indisponible'
       );
 
