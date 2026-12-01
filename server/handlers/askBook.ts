@@ -1,8 +1,8 @@
-import { ApiRequest, ApiResponse } from "../http";
-import { requireUser } from "../auth";
-import { checkRateLimit } from "../rateLimit";
-import { consumeQuota } from "../quota";
-import { getGeminiClient, generateWithFallback } from "../gemini";
+import type { ApiRequest, ApiResponse } from "../http.js";
+import { requireUser } from "../auth.js";
+import { checkRateLimit } from "../rateLimit.js";
+import { consumeQuota } from "../quota.js";
+import { getGeminiClient, generateWithFallback } from "../gemini.js";
 
 export async function askBookHandler(req: ApiRequest, res: ApiResponse): Promise<void> {
   try {

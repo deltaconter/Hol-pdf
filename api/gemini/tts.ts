@@ -1,4 +1,4 @@
-import { ttsHandler } from "../../server/handlers/tts";
+import { ttsHandler } from "../../server/handlers/tts.js";
 
 export default async function handler(req: any, res: any) {
   if (req.method !== "POST") {

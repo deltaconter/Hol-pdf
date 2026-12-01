@@ -3,10 +3,10 @@ import http from "http";
 import path from "path";
 import dotenv from "dotenv";
 import { createServer as createViteServer } from "vite";
-import { healthHandler } from "./server/handlers/health";
-import { askBookHandler } from "./server/handlers/askBook";
-import { ttsHandler } from "./server/handlers/tts";
-import { candidateModels, ttsModel } from "./server/gemini";
+import { healthHandler } from "./server/handlers/health.js";
+import { askBookHandler } from "./server/handlers/askBook.js";
+import { ttsHandler } from "./server/handlers/tts.js";
+import { candidateModels, ttsModel } from "./server/gemini.js";
 
 dotenv.config();
 

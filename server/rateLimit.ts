@@ -1,4 +1,4 @@
-import { ApiResponse } from "./http";
+import type { ApiResponse } from "./http.js";
 
 interface RateLimitRecord {
   count: number;

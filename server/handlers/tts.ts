@@ -1,8 +1,8 @@
 import { Modality } from "@google/genai";
-import { ApiRequest, ApiResponse } from "../http";
-import { requireUser } from "../auth";
-import { checkRateLimit } from "../rateLimit";
-import { getGeminiClient, ttsModel } from "../gemini";
+import type { ApiRequest, ApiResponse } from "../http.js";
+import { requireUser } from "../auth.js";
+import { checkRateLimit } from "../rateLimit.js";
+import { getGeminiClient, ttsModel } from "../gemini.js";
 
 export async function ttsHandler(req: ApiRequest, res: ApiResponse): Promise<void> {
   if (process.env.GEMINI_TTS_ENABLED !== "true") {

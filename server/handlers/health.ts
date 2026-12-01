@@ -1,5 +1,5 @@
-import { ApiRequest, ApiResponse } from "../http";
-import { isSupabaseServerConfigured } from "../auth";
+import type { ApiRequest, ApiResponse } from "../http.js";
+import { isSupabaseServerConfigured } from "../auth.js";
 
 export async function healthHandler(_req: ApiRequest, res: ApiResponse): Promise<void> {
   res.json({

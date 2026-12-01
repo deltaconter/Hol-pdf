@@ -1,5 +1,5 @@
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
-import { ApiRequest, ApiResponse } from "./http";
+import type { ApiRequest, ApiResponse } from "./http.js";
 
 let supabaseServerClient: SupabaseClient | null = null;
 let initializedUrl = "";

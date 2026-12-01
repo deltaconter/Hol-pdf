@@ -1,4 +1,4 @@
-import { askBookHandler } from "../../server/handlers/askBook";
+import { askBookHandler } from "../../server/handlers/askBook.js";
 
 export default async function handler(req: any, res: any) {
   if (req.method !== "POST") {

@@ -1,4 +1,4 @@
-import { healthHandler } from "../server/handlers/health";
+import { healthHandler } from "../server/handlers/health.js";
 
 export default async function handler(req: any, res: any) {
   if (req.method && req.method !== "GET") {
