@@ -10,8 +10,9 @@ import {
   ChevronDown,
   Mail,
   Check,
-  Copy,
+  MessageSquare,
 } from 'lucide-react';
+import { PREMIUM_ENABLED, PRIVACY_EMAIL } from '../../config';
 
 interface PrivacyPolicyViewProps {
   onBack: () => void;
@@ -30,7 +31,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
       icon: User,
       iconColor: 'bg-blue-600',
       details:
-        "Utilisées pour sécuriser votre accès et sauvegarder vos livres dans votre espace privé. Vous pouvez les modifier à tout moment depuis vos Paramètres.",
+        "Adresse e-mail, nom et mot de passe, utilisés pour créer et sécuriser votre compte. Votre mot de passe est géré par notre service d'authentification et n'est pas stocké en clair.",
     },
     {
       id: 'usage',
@@ -39,7 +40,16 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
       icon: Layers,
       iconColor: 'bg-blue-600',
       details:
-        "Permet de mémoriser la page active où vous vous êtes arrêté, vos marque-pages et surlignages, ainsi que votre temps de lecture pour vos statistiques personnelles.",
+        "Pour chaque document : titre, nombre de pages, page de lecture, progression, favori et date de dernière lecture, enregistrés dans votre espace privé. Le contenu de vos PDF (pages et texte) reste enregistré sur votre appareil et n'est pas envoyé à nos serveurs, sauf pour la fonction « Ask the Book » décrite ci-dessous. Nous comptons aussi le nombre de questions posées chaque jour à « Ask the Book » afin d'appliquer la limite quotidienne.",
+    },
+    {
+      id: 'ask_book',
+      title: 'Questions à « Ask the Book »',
+      subtitle: 'Envoyées à Google Gemini pour générer la réponse',
+      icon: MessageSquare,
+      iconColor: 'bg-purple-600',
+      details:
+        "Lorsque vous posez une question, celle-ci et des extraits du document nécessaires pour répondre sont envoyés à notre serveur, puis à l'API Gemini de Google qui génère la réponse. HolPdf n'enregistre ni vos questions ni ces extraits dans sa base de données. Google traite ces données selon ses propres conditions.",
     },
     {
       id: 'tech',
@@ -48,21 +58,25 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
       icon: Cpu,
       iconColor: 'bg-emerald-500',
       details:
-        "Utilisées pour adapter l'affichage (mode sombre, taille d'écran) et optimiser la synthèse vocale selon les capacités audio de votre appareil.",
+        "Utilisées pour adapter l'affichage (mode sombre, taille d'écran). Les voix de lecture sont celles fournies par votre appareil et votre navigateur.",
     },
-    {
-      id: 'payment',
-      title: 'Informations de paiement',
-      subtitle: 'Traitées par nos prestataires de paiement.',
-      icon: CreditCard,
-      iconColor: 'bg-amber-500',
-      details:
-        "HolPDF ne stocke jamais vos numéros complets de carte bancaire. Les transactions sont gérées par des prestataires de paiement certifiés conformes PCI-DSS.",
-    },
+    ...(PREMIUM_ENABLED
+      ? [
+          {
+            id: 'payment',
+            title: 'Informations de paiement',
+            subtitle: 'Traitées par nos prestataires de paiement.',
+            icon: CreditCard,
+            iconColor: 'bg-amber-500',
+            details:
+              "HolPDF ne stocke jamais vos numéros complets de carte bancaire. Les transactions sont gérées par des prestataires de paiement certifiés conformes PCI-DSS.",
+          },
+        ]
+      : []),
   ];
 
   const handleCopyEmail = () => {
-    navigator.clipboard.writeText('privacy@holpdf.com');
+    navigator.clipboard.writeText(PRIVACY_EMAIL);
     setCopiedPrivacyEmail(true);
     setTimeout(() => setCopiedPrivacyEmail(false), 2200);
   };
@@ -94,7 +108,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
                 Politique de confidentialité
               </h1>
               <p className="text-[11px] text-slate-400 mt-0.5">
-                Dernière mise à jour : 2 octobre 2026
+                Dernière mise à jour : 2 décembre 2026
               </p>
             </div>
           </div>
@@ -171,7 +185,9 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
                 Pourquoi utilisons-nous ces informations ?
               </h2>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Pour fournir les fonctionnalités, améliorer le service, assurer la sécurité et traiter les paiements.
+                {PREMIUM_ENABLED
+                  ? 'Pour fournir les fonctionnalités (compte, bibliothèque, lecture, Ask the Book), assurer la sécurité du service, limiter les abus et traiter les paiements.'
+                  : 'Pour fournir les fonctionnalités (compte, bibliothèque, lecture, Ask the Book), assurer la sécurité du service et limiter les abus.'}
               </p>
             </div>
           </div>
@@ -184,7 +200,9 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
             <div className="space-y-1">
               <h2 className="text-xs font-bold text-white">Partage des informations</h2>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Nous ne vendons pas vos informations personnelles. Certaines peuvent être partagées avec nos prestataires (hébergement, authentification, stockage, paiement...) uniquement pour le bon fonctionnement du service.
+                Nous ne vendons pas vos informations personnelles. Pour faire fonctionner le service, nous faisons appel à : Supabase (comptes et base de données), Vercel (hébergement du site et du serveur) et Google (Gemini, uniquement pour répondre à vos questions dans « Ask the Book »)
+                {PREMIUM_ENABLED ? ', ainsi qu’à des prestataires de paiement.' : '.'}{' '}
+                Certains de ces prestataires peuvent traiter des données hors de votre pays.
               </p>
             </div>
           </div>
@@ -210,7 +228,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
             <div className="space-y-1">
               <h2 className="text-xs font-bold text-white">Conservation des données</h2>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Les informations sont conservées aussi longtemps que nécessaire au fonctionnement du service ou pour respecter les obligations légales.
+                Votre compte et vos données enregistrées sont conservés jusqu'à la suppression de votre compte. Vous pouvez la faire à tout moment depuis Profil → Supprimer mon compte : le compte, les documents enregistrés et les compteurs sont alors effacés, ainsi que les documents stockés sur l'appareil utilisé pour la suppression.
               </p>
             </div>
           </div>
@@ -223,10 +241,10 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
             <div className="space-y-2 flex-1 min-w-0">
               <h2 className="text-xs font-bold text-white">Vos droits</h2>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Vous pouvez demander l'accès, la correction, la suppression de vos données ou certaines informations sur leur utilisation. Tu peux supprimer ton compte et toutes tes données à tout moment depuis Profil → Supprimer mon compte.
+                Vous pouvez demander l'accès, la correction ou la suppression de vos données. La suppression du compte est disponible directement dans l'app (Profil → Supprimer mon compte). Pour toute autre demande, contactez-nous.
               </p>
 
-              {/* Action row with "Exercer mes droits" and "privacy@holpdf.com" */}
+              {/* Action row with "Exercer mes droits" and privacy contact */}
               <div className="flex items-center gap-2 pt-1">
                 <button
                   type="button"
@@ -246,22 +264,22 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
                       <Check size={12} /> E-mail copié !
                     </span>
                   ) : (
-                    <span>privacy@holpdf.com</span>
+                    <span>{PRIVACY_EMAIL}</span>
                   )}
                 </button>
               </div>
             </div>
           </div>
 
-          {/* Section 7: Cookies et technologies similaires */}
+          {/* Section 7: Stockage sur votre appareil */}
           <div className="flex items-start gap-3">
             <div className="w-6 h-6 rounded-full bg-purple-600 text-white font-bold flex items-center justify-center text-[11px] flex-shrink-0 mt-0.5 shadow-sm">
               7
             </div>
             <div className="space-y-1">
-              <h2 className="text-xs font-bold text-white">Cookies et technologies similaires</h2>
+              <h2 className="text-xs font-bold text-white">Stockage sur votre appareil</h2>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Nous utilisons des cookies nécessaires au fonctionnement, à la sécurité et à l'analyse de l'utilisation du service.
+                HolPdf utilise le stockage de votre navigateur pour garder votre session, vos documents et vos préférences, séparément pour chaque compte. À ce jour, HolPdf n'affiche pas de publicité et n'utilise pas d'outil de suivi publicitaire.
               </p>
             </div>
           </div>
@@ -291,7 +309,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
         >
           <div className="w-full max-w-sm rounded-2xl bg-[#0d1428] border border-purple-800/60 p-4 text-xs space-y-3 shadow-2xl">
             <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-              <h3 className="font-bold text-white text-sm">Exercer vos droits (RGPD)</h3>
+              <h3 className="font-bold text-white text-sm">Exercer vos droits</h3>
               <button
                 onClick={() => setShowRightsModal(false)}
                 className="text-slate-400 hover:text-white text-base"
@@ -301,15 +319,15 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
             </div>
 
             <p className="text-[11px] text-slate-300 leading-relaxed">
-              Pour demander l'exportation ou la suppression totale de vos données et de votre compte, adressez directement votre demande à notre DPO à :
+              Pour demander l'exportation ou la suppression de vos données, écrivez-nous à :
             </p>
 
             <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 font-mono text-xs text-purple-300 text-center select-all">
-              privacy@holpdf.com
+              {PRIVACY_EMAIL}
             </div>
 
-            <p className="text-[10px] text-slate-400">
-              Nous traiterons votre requête dans un délai maximum de 48 heures ouvrées conformément à la législation en vigueur.
+            <p className="text-[10px] text-slate-400 leading-relaxed">
+              Vous pouvez aussi supprimer votre compte directement depuis Profil → Supprimer mon compte. Nous répondrons dans les meilleurs délais.
             </p>
 
             <button

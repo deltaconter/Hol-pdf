@@ -15,7 +15,7 @@ import {
   Send,
   Check,
 } from 'lucide-react';
-import { PREMIUM_ENABLED } from '../../config';
+import { PREMIUM_ENABLED, SUPPORT_EMAIL } from '../../config';
 
 interface HelpSupportViewProps {
   onBack: () => void;
@@ -67,7 +67,7 @@ export const HelpSupportView: React.FC<HelpSupportViewProps> = ({ onBack }) => {
   ];
 
   const handleCopyEmail = () => {
-    navigator.clipboard.writeText('support@holpdf.com');
+    navigator.clipboard.writeText(SUPPORT_EMAIL);
     setCopiedEmail(true);
     setTimeout(() => setCopiedEmail(false), 2200);
   };
@@ -137,7 +137,7 @@ export const HelpSupportView: React.FC<HelpSupportViewProps> = ({ onBack }) => {
                 </div>
                 <div>
                   <h3 className="text-xs font-bold text-white">E-mail</h3>
-                  <p className="text-xs text-slate-300 font-mono mt-0.5">support@holpdf.com</p>
+                  <p className="text-xs text-slate-300 font-mono mt-0.5">{SUPPORT_EMAIL}</p>
                   <p className="text-[10px] text-purple-400 mt-0.5 font-medium">Réponse sous 24h</p>
                 </div>
               </div>
@@ -188,7 +188,7 @@ export const HelpSupportView: React.FC<HelpSupportViewProps> = ({ onBack }) => {
             {/* Bottom Button: Écrire au support */}
             <div className="pt-2 pb-6">
               <a
-                href="mailto:support@holpdf.com?subject=Support%20HolPdf"
+                href={`mailto:${SUPPORT_EMAIL}?subject=Support%20HolPdf`}
                 className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-[0_4px_20px_rgba(147,51,234,0.35)] transition-all cursor-pointer"
               >
                 <Send size={15} />

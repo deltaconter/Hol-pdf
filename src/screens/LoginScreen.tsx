@@ -19,7 +19,6 @@ import { UserProfile } from '../types';
 import {
   registerWithSupabase,
   loginWithSupabase,
-  isSupabaseConfigured,
   resendConfirmationEmail,
 } from '../utils/supabaseClient';
 
@@ -51,8 +50,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [isResendingEmail, setIsResendingEmail] = useState(false);
   const [resendStatus, setResendStatus] = useState<string | null>(null);
   const [showSupabaseHelp, setShowSupabaseHelp] = useState(false);
-
-  const hasSupabaseKeys = isSupabaseConfigured();
 
   // Synchronize with userProfile without wiping user typing
   React.useEffect(() => {
@@ -176,16 +173,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       {/* Top Header */}
       <div className="flex items-center justify-between z-10">
         <HolPdfLogo size="sm" showSubtitle={false} />
-
-        {hasSupabaseKeys && (
-          <div
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-900 border border-red-500/40 text-red-300 shadow-[0_0_10px_rgba(239,68,68,0.2)] select-none"
-          >
-            <Database size={12} className="text-red-400" />
-            <span>Supabase Actif</span>
-            <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse shadow-[0_0_6px_rgba(239,68,68,0.8)]" />
-          </div>
-        )}
       </div>
 
       {/* Main Card */}

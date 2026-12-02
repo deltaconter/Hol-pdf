@@ -33,7 +33,8 @@ import { AboutHolPdfView } from '../components/about/AboutHolPdfView';
 import { usePwaInstall } from '../hooks/usePwaInstall';
 import { UserProfile, VoiceOption, AppScreen } from '../types';
 import { logoutFromSupabase, isSupabaseConfigured, deleteMyAccount } from '../utils/supabaseClient';
-import { clearAllDocuments } from '../utils/documentStore';
+import { getStorageUserId, deleteUserStorage } from '../utils/documentStore';
+import { removeStoredProfile } from '../utils/profileStorage';
 import { PREMIUM_ENABLED } from '../config';
 
 interface ProfileScreenProps {
@@ -44,7 +45,7 @@ interface ProfileScreenProps {
   onOpenUpload: () => void;
   onOpenVoiceSelector: () => void;
   onUpdateUserProfile: (updates: Partial<UserProfile>) => void;
-  onAccountDeleted?: () => void;
+  onAccountDeleted?: (deletedUserId?: string | null) => void;
 }
 
 export const ProfileScreen: React.FC<ProfileScreenProps> = ({
@@ -125,6 +126,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
     setIsDeletingAccount(true);
     setDeleteError(null);
 
+    const targetUserId = getStorageUserId();
     const res = await deleteMyAccount();
     if (!res.success) {
       setIsDeletingAccount(false);
@@ -132,11 +134,9 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       return;
     }
 
-    await clearAllDocuments();
-    try {
-      localStorage.removeItem('holpdf_user_profile_cache');
-    } catch {
-      // Ignore storage error
+    if (targetUserId) {
+      await deleteUserStorage(targetUserId);
+      removeStoredProfile(targetUserId);
     }
 
     setIsDeletingAccount(false);
@@ -144,7 +144,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
     setDeleteConfirmText('');
 
     if (onAccountDeleted) {
-      onAccountDeleted();
+      onAccountDeleted(targetUserId);
     } else {
       onUpdateUserProfile({
         name: 'Utilisateur',

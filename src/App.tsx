@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { initialDocuments, initialUserProfile } from './data/mockData';
+import type { User as SupabaseUser } from '@supabase/supabase-js';
+import { initialUserProfile } from './data/mockData';
 import { DocumentItem, VoiceOption, UserProfile, AppScreen, SearchResult } from './types';
 import { SplashScreen } from './screens/SplashScreen';
 import { LoginScreen } from './screens/LoginScreen';
@@ -16,6 +17,7 @@ import { PremiumModal } from './components/PremiumModal';
 import { AskTheBookModal } from './components/AskTheBookModal';
 import { getDocumentFullContext } from './utils/documentPages';
 import { speechController, voiceList } from './utils/audioSpeech';
+import { continuousPlayback } from './utils/continuousPlayback';
 import { PREMIUM_ENABLED } from './config';
 import {
   getSupabase,
@@ -26,54 +28,71 @@ import {
   saveDocument,
   loadAllDocuments,
   deleteDocument,
-  migrateFromLocalStorage,
   requestStoragePersistence,
   stripPageImages,
+  setStorageUser,
+  deleteUserStorage,
+  adoptLegacyStorageForUser,
 } from './utils/documentStore';
+import {
+  setProfileStorageUser,
+  getProfileStorageUserId,
+  loadStoredProfile,
+  saveStoredProfile,
+  removeStoredProfile,
+} from './utils/profileStorage';
 import { AlertTriangle, X } from 'lucide-react';
 
-const STORAGE_PROFILE_KEY = 'holpdf_user_profile_cache';
-
-const getInitialProfile = (): UserProfile => {
-  try {
-    const saved = localStorage.getItem(STORAGE_PROFILE_KEY);
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      if (parsed && typeof parsed === 'object') {
-        return { ...initialUserProfile, ...parsed };
-      }
-    }
-  } catch (e) {
-    console.error('Error loading stored profile:', e);
-  }
-  return initialUserProfile;
-};
+const getDefaultVoice = (): VoiceOption =>
+  voiceList.find((v) => v.id === 'lucie') || voiceList[0];
 
 export default function App() {
   const [currentScreen, setCurrentScreen] = useState<AppScreen>('splash');
-  const [documents, setDocuments] = useState<DocumentItem[]>(() =>
-    initialDocuments.map(stripPageImages)
-  );
-  const [activeDocument, setActiveDocument] = useState<DocumentItem | null>(() => {
-    return initialDocuments.length > 0 ? stripPageImages(initialDocuments[0]) : null;
-  });
-  const [currentVoice, setCurrentVoice] = useState<VoiceOption>(
-    () => voiceList.find((v) => v.id === 'lucie') || voiceList[0]
-  );
-  const [userProfile, setUserProfile] = useState<UserProfile>(getInitialProfile);
+  const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [activeDocument, setActiveDocument] = useState<DocumentItem | null>(null);
+  const [currentVoice, setCurrentVoice] = useState<VoiceOption>(getDefaultVoice);
+  const [userProfile, setUserProfile] = useState<UserProfile>(initialUserProfile);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [isPremiumModalOpen, setIsPremiumModalOpen] = useState(false);
   const [askTheBookDoc, setAskTheBookDoc] = useState<DocumentItem | null>(null);
   const [storageErrorToast, setStorageErrorToast] = useState<string | null>(null);
   const [hasValidSession, setHasValidSession] = useState(false);
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+
+  const currentUserIdRef = React.useRef<string | null>(null);
+  const lastActiveUserIdRef = React.useRef<string | null>(null);
+  const initializedAuthRef = React.useRef(false);
+  const authTransitionQueueRef = React.useRef<Promise<void>>(Promise.resolve());
   const skipNextProfileCacheRef = React.useRef(false);
 
-  const saveDebounceTimers = React.useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const saveDebounceTimers = React.useRef<
+    Map<string, { timer: ReturnType<typeof setTimeout>; doc: DocumentItem }>
+  >(new Map());
+
+  // Flush any pending debounced document saves into the outgoing user's database
+  const flushPendingDocumentSaves = React.useCallback(async () => {
+    const pendingEntries = Array.from(saveDebounceTimers.current.values());
+    saveDebounceTimers.current.clear();
+
+    for (const entry of pendingEntries) {
+      clearTimeout(entry.timer);
+    }
+
+    await Promise.all(
+      pendingEntries.map(async (entry) => {
+        try {
+          await saveDocument(entry.doc);
+        } catch (err) {
+          console.warn('Error flushing pending document save:', err);
+        }
+      })
+    );
+  }, []);
 
   // Debounced save for individual modified documents (500 ms)
   const queueSaveDocument = React.useCallback((doc: DocumentItem) => {
     const existing = saveDebounceTimers.current.get(doc.id);
-    if (existing) clearTimeout(existing);
+    if (existing) clearTimeout(existing.timer);
 
     const timer = setTimeout(async () => {
       saveDebounceTimers.current.delete(doc.id);
@@ -89,42 +108,7 @@ export default function App() {
       }
     }, 500);
 
-    saveDebounceTimers.current.set(doc.id, timer);
-  }, []);
-
-  // Load documents from IndexedDB on startup (migrates legacy localStorage if present)
-  React.useEffect(() => {
-    async function initStorage() {
-      try {
-        const migrated = await migrateFromLocalStorage();
-        if (migrated && migrated.length > 0) {
-          setDocuments(migrated);
-          setActiveDocument(migrated[0]);
-          return;
-        }
-
-        const storedDocs = await loadAllDocuments();
-        if (storedDocs && storedDocs.length > 0) {
-          setDocuments(storedDocs);
-          setActiveDocument(storedDocs[0]);
-        } else {
-          for (const d of initialDocuments) {
-            try {
-              await saveDocument(d);
-            } catch {
-              // Ignore initial seed warning
-            }
-          }
-        }
-      } catch (err: any) {
-        console.warn('Note: initialisation du stockage IndexedDB avec repli mémoire:', err);
-        if (err?.name === 'QuotaExceededError') {
-          setStorageErrorToast('Espace de stockage saturé. Impossible d’enregistrer.');
-        }
-      }
-    }
-
-    initStorage();
+    saveDebounceTimers.current.set(doc.id, { timer, doc });
   }, []);
 
   const handleOpenAskTheBook = React.useCallback((doc?: DocumentItem | null) => {
@@ -144,84 +128,155 @@ export default function App() {
     }
   }, [userProfile.darkMode]);
 
-  // Save profile to local cache (lightweight)
+  // Save profile to per-user local cache only when a user is authenticated
   React.useEffect(() => {
     if (skipNextProfileCacheRef.current) {
       skipNextProfileCacheRef.current = false;
       return;
     }
-    try {
-      localStorage.setItem(STORAGE_PROFILE_KEY, JSON.stringify(userProfile));
-    } catch (e) {
-      console.warn('Could not cache profile to localStorage:', e);
+    if (!currentUserId || getProfileStorageUserId() !== currentUserId) {
+      return;
     }
-  }, [userProfile]);
+    saveStoredProfile(userProfile);
+  }, [userProfile, currentUserId]);
+
+  const scheduleUserSwitch = React.useCallback(
+    (
+      nextUserId: string | null,
+      sessionUser: SupabaseUser | null,
+      options?: { explicitSignOut?: boolean }
+    ) => {
+      const normalizedNext = nextUserId ? nextUserId.trim() || null : null;
+      if (initializedAuthRef.current && currentUserIdRef.current === normalizedNext) {
+        return;
+      }
+
+      const prevUserId = currentUserIdRef.current;
+      initializedAuthRef.current = true;
+      currentUserIdRef.current = normalizedNext;
+      if (normalizedNext) {
+        lastActiveUserIdRef.current = normalizedNext;
+      }
+
+      const shouldNavigateToLogin =
+        normalizedNext === null && (prevUserId !== null || Boolean(options?.explicitSignOut));
+
+      authTransitionQueueRef.current = authTransitionQueueRef.current.then(async () => {
+        // 2.a Flush outgoing user's debounced saves BEFORE switching databases
+        await flushPendingDocumentSaves();
+
+        // 2.b Stop ongoing audio playback and close open modals
+        continuousPlayback.stop();
+        speechController.stop();
+        setIsImportModalOpen(false);
+        setIsPremiumModalOpen(false);
+        setAskTheBookDoc(null);
+
+        // 2.c Reset React state
+        skipNextProfileCacheRef.current = true;
+        setDocuments([]);
+        setActiveDocument(null);
+        setAskTheBookDoc(null);
+        const defaultVoice = getDefaultVoice();
+        setCurrentVoice(defaultVoice);
+        setUserProfile(initialUserProfile);
+
+        // 2.d Switch to incoming user B
+        if (normalizedNext) {
+          setCurrentUserId(normalizedNext);
+          setHasValidSession(true);
+          setStorageUser(normalizedNext);
+          setProfileStorageUser(normalizedNext);
+
+          try {
+            await adoptLegacyStorageForUser(normalizedNext);
+            if (currentUserIdRef.current !== normalizedNext) return;
+
+            const storedDocs = await loadAllDocuments();
+            if (currentUserIdRef.current !== normalizedNext) return;
+
+            setDocuments(storedDocs);
+            setActiveDocument(storedDocs.length > 0 ? storedDocs[0] : null);
+          } catch (err: any) {
+            console.warn('Erreur lors du chargement du stockage utilisateur:', err);
+            if (err?.name === 'QuotaExceededError') {
+              setStorageErrorToast('Espace de stockage saturé. Impossible d’enregistrer.');
+            }
+          }
+
+          if (currentUserIdRef.current !== normalizedNext) return;
+
+          const cachedProfile = loadStoredProfile();
+          const sessionEmail = sessionUser?.email || '';
+          const sessionName =
+            sessionUser?.user_metadata?.full_name ||
+            sessionUser?.user_metadata?.name ||
+            sessionEmail.split('@')[0] ||
+            'Utilisateur';
+
+          const mergedProfile: UserProfile = {
+            ...initialUserProfile,
+            ...(cachedProfile || {}),
+            email: sessionEmail || cachedProfile?.email || '',
+            name:
+              cachedProfile?.name && cachedProfile.name !== 'Utilisateur'
+                ? cachedProfile.name
+                : sessionName,
+          };
+
+          const restoredVoice =
+            voiceList.find((v) => v.id === mergedProfile.currentVoiceId) || defaultVoice;
+          setCurrentVoice(restoredVoice);
+          setUserProfile(mergedProfile);
+        } else {
+          // 2.e Signed out / no user
+          setCurrentUserId(null);
+          setHasValidSession(false);
+          setStorageUser(null);
+          setProfileStorageUser(null);
+
+          if (shouldNavigateToLogin && currentUserIdRef.current === null) {
+            setCurrentScreen('login');
+          }
+        }
+      });
+    },
+    [flushPendingDocumentSaves]
+  );
 
   // Check Supabase session on startup and subscribe to auth changes
   React.useEffect(() => {
     const client = getSupabase();
     if (!client) {
-      setHasValidSession(false);
-      setUserProfile((prev) => ({
-        ...prev,
-        email: '',
-      }));
+      scheduleUserSwitch(null, null);
       return;
     }
 
     client.auth.getSession().then(({ data }) => {
-      if (data?.session?.user) {
-        const u = data.session.user;
-        const uName =
-          u.user_metadata?.full_name ||
-          u.user_metadata?.name ||
-          u.email?.split('@')[0] ||
-          'Utilisateur';
-        setHasValidSession(true);
-        setUserProfile((prev) => ({
-          ...prev,
-          email: u.email || '',
-          name: uName,
-        }));
-      } else {
-        setHasValidSession(false);
-        setUserProfile((prev) => ({
-          ...prev,
-          email: '',
-        }));
-      }
+      const user = data?.session?.user || null;
+      scheduleUserSwitch(user?.id || null, user);
     });
 
     const { data: authListener } = client.auth.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_IN' && session?.user) {
-        const u = session.user;
-        const uName =
-          u.user_metadata?.full_name ||
-          u.user_metadata?.name ||
-          u.email?.split('@')[0] ||
-          'Utilisateur';
-        setHasValidSession(true);
-        setUserProfile((prev) => ({
-          ...prev,
-          email: u.email || '',
-          name: uName,
-        }));
-      } else if (event === 'SIGNED_OUT') {
-        setHasValidSession(false);
-        setUserProfile((prev) => ({
-          ...prev,
-          email: '',
-          name: 'Utilisateur',
-          avatarUrl: '',
-          isPremium: false,
-        }));
+      if (event === 'TOKEN_REFRESHED') {
+        return;
+      }
+
+      if (event === 'SIGNED_OUT') {
+        scheduleUserSwitch(null, null, { explicitSignOut: true });
+        return;
+      }
+
+      if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
+        const user = session?.user || null;
+        scheduleUserSwitch(user?.id || null, user);
       }
     });
 
     return () => {
       authListener?.subscription?.unsubscribe();
     };
-  }, []);
+  }, [scheduleUserSwitch]);
 
   const handleSelectDocument = (doc: DocumentItem) => {
     setActiveDocument(doc);
@@ -372,7 +427,7 @@ export default function App() {
         return (
           <SplashScreen
             onFinish={() => {
-              if (hasValidSession && userProfile.email && userProfile.email.trim() !== '') {
+              if (hasValidSession && currentUserIdRef.current) {
                 setCurrentScreen('home');
               } else {
                 setCurrentScreen('login');
@@ -384,13 +439,15 @@ export default function App() {
         return (
           <LoginScreen
             userProfile={userProfile}
-            onLoginSuccess={(email, name) => {
+            onLoginSuccess={() => {
               setHasValidSession(true);
-              setUserProfile((p) => ({
-                ...p,
-                ...(email ? { email } : {}),
-                ...(name ? { name } : {}),
-              }));
+              const client = getSupabase();
+              client?.auth.getSession().then(({ data }) => {
+                const user = data?.session?.user || null;
+                if (user) {
+                  scheduleUserSwitch(user.id, user);
+                }
+              });
               setCurrentScreen('home');
             }}
           />
@@ -496,15 +553,35 @@ export default function App() {
             onUpdateUserProfile={(updated) =>
               setUserProfile((prev) => ({ ...prev, ...updated }))
             }
-            onAccountDeleted={() => {
-              skipNextProfileCacheRef.current = true;
-              try {
-                localStorage.removeItem(STORAGE_PROFILE_KEY);
-              } catch {
-                // Ignore
+            onAccountDeleted={(deletedUserId) => {
+              const targetId =
+                deletedUserId || lastActiveUserIdRef.current || currentUserIdRef.current;
+
+              for (const entry of saveDebounceTimers.current.values()) {
+                clearTimeout(entry.timer);
               }
+              saveDebounceTimers.current.clear();
+
+              continuousPlayback.stop();
+              speechController.stop();
+
+              if (targetId) {
+                void deleteUserStorage(targetId);
+                removeStoredProfile(targetId);
+              }
+              lastActiveUserIdRef.current = null;
+              currentUserIdRef.current = null;
+
+              skipNextProfileCacheRef.current = true;
+              setStorageUser(null);
+              setProfileStorageUser(null);
+              setCurrentUserId(null);
               setDocuments([]);
               setActiveDocument(null);
+              setAskTheBookDoc(null);
+              setIsImportModalOpen(false);
+              setIsPremiumModalOpen(false);
+              setCurrentVoice(getDefaultVoice());
               setHasValidSession(false);
               setUserProfile(initialUserProfile);
               setCurrentScreen('login');

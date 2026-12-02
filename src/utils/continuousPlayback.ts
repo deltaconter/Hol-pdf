@@ -1,6 +1,7 @@
 import { VoiceOption, DocumentItem } from '../types';
 import { getDocumentPageContent } from './documentPages';
 import { voiceList } from './audioSpeech';
+import { loadStoredProfile } from './profileStorage';
 
 export interface ContinuousPlaybackState {
   isPlaying: boolean;
@@ -117,16 +118,12 @@ class ContinuousPlaybackEngine {
    * Synchronizes active voice with user profile if it was updated in the selector
    */
   private syncVoiceFromProfile() {
-    if (typeof window === 'undefined' || !window.localStorage) return;
     try {
-      const raw = localStorage.getItem('holpdf_user_profile');
-      if (raw) {
-        const profile = JSON.parse(raw);
-        if (profile?.currentVoiceId && (!this.voice || this.voice.id !== profile.currentVoiceId)) {
-          const matched = voiceList.find((v) => v.id === profile.currentVoiceId);
-          if (matched) {
-            this.voice = matched;
-          }
+      const profile = loadStoredProfile();
+      if (profile?.currentVoiceId && (!this.voice || this.voice.id !== profile.currentVoiceId)) {
+        const matched = voiceList.find((v) => v.id === profile.currentVoiceId);
+        if (matched) {
+          this.voice = matched;
         }
       }
     } catch {

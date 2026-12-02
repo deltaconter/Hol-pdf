@@ -6,7 +6,7 @@
 
 Créez un fichier `.env` à partir de `.env.example` et renseignez les variables suivantes :
 
-- `GEMINI_API_KEY` : Clé API Google Gemini utilisée côté serveur pour *Ask the Book* et la synthèse vocale HD.
+- `GEMINI_API_KEY` : Clé API Google Gemini utilisée côté serveur pour *Ask the Book*. La synthèse vocale HD Gemini reste désactivée tant que `GEMINI_TTS_ENABLED` n'est pas défini à "true".
 - `APP_URL` : URL publique de l'application (autorisée par CORS en production).
 - `SUPABASE_URL` : URL de votre projet Supabase (utilisée par le serveur et le client).
 - `SUPABASE_ANON_KEY` : Clé publique anonyme Supabase (utilisée par le serveur et le client).
