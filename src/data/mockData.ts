@@ -15,7 +15,7 @@ export const initialUserProfile: UserProfile = {
   studioHdMinutesTotal: 30, // 30 min d'essai Studio HD offert
   billingCycleRenewsAt: '2026-10-30',
   darkMode: true,
-  currentVoiceId: 'lucie',
+  currentVoiceId: '',
   language: 'Français',
   stats: {
     totalReadingMinutes: 0,

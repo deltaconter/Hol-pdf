@@ -1,4 +1,6 @@
 import { VoiceOption } from '../types';
+import { getDefaultVoiceOption } from './browserVoices';
+import { speakChunked, SpeechChunkHandle } from './speechText';
 
 export interface SpeechState {
   isPlaying: boolean;
@@ -8,7 +10,7 @@ export interface SpeechState {
 }
 
 class SpeechController {
-  private utterance: SpeechSynthesisUtterance | null = null;
+  private activeSpeechHandle: SpeechChunkHandle | null = null;
   private isSpeaking = false;
   private isPaused = false;
   private listeners: ((state: SpeechState) => void)[] = [];
@@ -20,7 +22,7 @@ class SpeechController {
   private currentParagraphs: string[] = [];
   private currentParagraphIndex = 0;
   private currentVoice: VoiceOption | null = null;
-  private currentSpeed = 1.0;
+  private currentSpeed = 1.15;
   private currentVolume = 0.8;
   private onParagraphChangeCallback?: (index: number) => void;
   private onPageEndCallback?: () => void;
@@ -51,14 +53,21 @@ class SpeechController {
     }
   }
 
+  private cancelActiveSpeech() {
+    if (this.activeSpeechHandle) {
+      this.activeSpeechHandle.cancel();
+      this.activeSpeechHandle = null;
+    }
+  }
+
   /**
    * Speak an entire page paragraph-by-paragraph with zero pause between pages.
-   * When the last paragraph of the page is done, onPageEnd is called immediately!
+   * When the last paragraph of the page is done, onPageEnd is called immediately.
    */
   public speakPageParagraphs(
     paragraphs: string[],
     voice: VoiceOption,
-    speed: number = 1.0,
+    speed: number = 1.15,
     volume: number = 0.8,
     startIndex: number = 0,
     onParagraphChange?: (index: number) => void,
@@ -88,16 +97,14 @@ class SpeechController {
 
   private speakCurrentParagraph() {
     this.clearFallbackTimer();
+    this.cancelActiveSpeech();
 
     if (
       this.currentParagraphIndex < 0 ||
       this.currentParagraphIndex >= this.currentParagraphs.length
     ) {
-      // Reached end of current page's paragraphs!
-      // Immediately trigger next page continuation without pause
       if (this.onPageEndCallback) {
         const nextCallback = this.onPageEndCallback;
-        // Don't stop speaking state so UI doesn't flicker pause
         nextCallback();
       } else {
         this.stop();
@@ -111,84 +118,41 @@ class SpeechController {
     }
     this.notify();
 
-    // Check browser speech synthesis support
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = 'fr-FR';
-      const voice = this.currentVoice;
-      utterance.rate = (voice ? voice.rate : 1.0) * this.currentSpeed;
-      utterance.pitch = voice ? voice.pitch : 1.0;
-      utterance.volume = this.currentVolume;
-
-      // Select French voice if available
-      try {
-        const browserVoices = window.speechSynthesis.getVoices();
-        const frenchVoices = browserVoices.filter((v) => v.lang.startsWith('fr'));
-        if (frenchVoices.length > 0 && voice) {
-          if (voice.gender === 'Femme') {
-            const female = frenchVoices.find((v) =>
-              /female|femme|amelie|audrey|marie|claire|hortense|celine/i.test(v.name)
-            );
-            utterance.voice = female || frenchVoices[0];
-          } else {
-            const male = frenchVoices.find((v) =>
-              /male|homme|thomas|nicolas|antoine|mathieu|paul/i.test(v.name)
-            );
-            utterance.voice = male || frenchVoices[0];
-          }
-        }
-      } catch {
-        // fallback to default voice
+    const advanceToNext = () => {
+      this.clearFallbackTimer();
+      this.activeSpeechHandle = null;
+      if (this.isSpeaking && !this.isPaused) {
+        this.currentParagraphIndex += 1;
+        this.speakCurrentParagraph();
       }
+    };
 
-      let advanceTriggered = false;
-      const advanceToNext = () => {
-        if (advanceTriggered) return;
-        advanceTriggered = true;
-        this.clearFallbackTimer();
-
-        if (this.isSpeaking && !this.isPaused) {
-          this.currentParagraphIndex += 1;
-          this.speakCurrentParagraph();
-        }
-      };
-
-      utterance.onstart = () => {
-        this.isSpeaking = true;
-        this.isPaused = false;
-        this.notify();
-      };
-
-      utterance.onend = () => {
-        advanceToNext();
-      };
-
-      utterance.onerror = () => {
-        advanceToNext();
-      };
-
-      // Fallback timer: word count estimate in case utterance.onend doesn't fire
+    const startTimedSimulation = () => {
       const wordsCount = text.split(/\s+/).filter(Boolean).length || 10;
-      // ~130 words per min at 1.0x -> ~2.1 words per sec
-      const estimatedSec = Math.max(3, (wordsCount / (2.2 * this.currentSpeed)) + 1.2);
+      const estimatedSec = Math.max(2.5, wordsCount / (2.2 * this.currentSpeed) + 0.8);
       this.fallbackTimer = window.setTimeout(() => {
         advanceToNext();
       }, estimatedSec * 1000);
+    };
 
-      this.utterance = utterance;
-      window.speechSynthesis.speak(utterance);
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      this.activeSpeechHandle = speakChunked({
+        text,
+        voice: this.currentVoice || getDefaultVoiceOption(),
+        speed: this.currentSpeed,
+        volume: this.currentVolume,
+        onEnd: () => {
+          advanceToNext();
+        },
+        onError: () => {
+          this.activeSpeechHandle = null;
+          if (this.isSpeaking && !this.isPaused) {
+            startTimedSimulation();
+          }
+        },
+      });
     } else {
-      // Simulation mode if SpeechSynthesis is completely absent
-      const wordsCount = text.split(/\s+/).filter(Boolean).length || 10;
-      const estimatedSec = Math.max(2.5, (wordsCount / (2.2 * this.currentSpeed)) + 0.8);
-      this.fallbackTimer = setTimeout(() => {
-        if (this.isSpeaking && !this.isPaused) {
-          this.currentParagraphIndex += 1;
-          this.speakCurrentParagraph();
-        }
-      }, estimatedSec * 1000) as unknown as number;
+      startTimedSimulation();
     }
   }
 
@@ -209,7 +173,7 @@ class SpeechController {
   public speakText(
     text: string,
     voice: VoiceOption,
-    speed: number = 1.0,
+    speed: number = 1.15,
     volume: number = 0.8,
     onEnd?: () => void
   ) {
@@ -219,7 +183,7 @@ class SpeechController {
   public playAudioBook(
     text: string,
     voice: VoiceOption,
-    speed: number = 1.0,
+    speed: number = 1.15,
     volume: number = 0.8
   ) {
     if (this.isPaused) {
@@ -242,11 +206,14 @@ class SpeechController {
     if (this.isPaused) {
       this.isPaused = false;
       this.isSpeaking = true;
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis.paused) {
+      if (
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window &&
+        window.speechSynthesis.paused
+      ) {
         window.speechSynthesis.resume();
         this.notify();
       } else {
-        // Re-trigger current paragraph
         this.speakCurrentParagraph();
       }
     }
@@ -254,9 +221,7 @@ class SpeechController {
 
   public stop(notifyListeners = true) {
     this.clearFallbackTimer();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
+    this.cancelActiveSpeech();
     this.isSpeaking = false;
     this.isPaused = false;
     this.stopProgressTracker();
@@ -295,63 +260,3 @@ class SpeechController {
 }
 
 export const speechController = new SpeechController();
-
-export const voiceList: VoiceOption[] = [
-  {
-    id: 'lucie',
-    name: 'Lucie (Voix Navigateur)',
-    gender: 'Femme',
-    language: 'Français',
-    tone: 'Naturelle',
-    avatarUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
-    rate: 1.0,
-    pitch: 1.05,
-    voiceGenderStyle: 'Voix douce du navigateur pour les récits.',
-    engine: 'browser',
-    isPremiumOnly: false,
-    isGeminiHd: false,
-  },
-  {
-    id: 'thomas',
-    name: 'Thomas (Voix Navigateur)',
-    gender: 'Homme',
-    language: 'Français',
-    tone: 'Clair & Posé',
-    avatarUrl: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
-    rate: 1.0,
-    pitch: 0.95,
-    voiceGenderStyle: 'Voix masculine claire du navigateur, idéale pour les rapports.',
-    engine: 'browser',
-    isPremiumOnly: false,
-    isGeminiHd: false,
-  },
-  {
-    id: 'julie',
-    name: 'Julie (Voix Navigateur)',
-    gender: 'Femme',
-    language: 'Français',
-    tone: 'Chaleureuse',
-    avatarUrl: 'https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150&auto=format&fit=crop&q=80',
-    rate: 0.95,
-    pitch: 1.1,
-    voiceGenderStyle: 'Voix souriante et captivante du navigateur.',
-    engine: 'browser',
-    isPremiumOnly: false,
-    isGeminiHd: false,
-  },
-  {
-    id: 'antoine',
-    name: 'Antoine (Voix Navigateur)',
-    gender: 'Homme',
-    language: 'Français',
-    tone: 'Grave & Posé',
-    avatarUrl: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=150&auto=format&fit=crop&q=80',
-    rate: 0.95,
-    pitch: 0.85,
-    voiceGenderStyle: 'Timbre chaleureux et profond du navigateur.',
-    engine: 'browser',
-    isPremiumOnly: false,
-    isGeminiHd: false,
-  },
-];
-

@@ -16,7 +16,13 @@ import { ImportModal } from './components/ImportModal';
 import { PremiumModal } from './components/PremiumModal';
 import { AskTheBookModal } from './components/AskTheBookModal';
 import { getDocumentFullContext } from './utils/documentPages';
-import { speechController, voiceList } from './utils/audioSpeech';
+import { speechController } from './utils/audioSpeech';
+import {
+  getVoiceOptions,
+  getDefaultVoiceOption,
+  ensureVoicesLoaded,
+  subscribeToVoices,
+} from './utils/browserVoices';
 import { continuousPlayback } from './utils/continuousPlayback';
 import { PREMIUM_ENABLED } from './config';
 import {
@@ -43,8 +49,7 @@ import {
 } from './utils/profileStorage';
 import { AlertTriangle, X } from 'lucide-react';
 
-const getDefaultVoice = (): VoiceOption =>
-  voiceList.find((v) => v.id === 'lucie') || voiceList[0];
+const getDefaultVoice = (): VoiceOption => getDefaultVoiceOption();
 
 export default function App() {
   const [currentScreen, setCurrentScreen] = useState<AppScreen>('splash');
@@ -64,6 +69,33 @@ export default function App() {
   const initializedAuthRef = React.useRef(false);
   const authTransitionQueueRef = React.useRef<Promise<void>>(Promise.resolve());
   const skipNextProfileCacheRef = React.useRef(false);
+  const currentVoiceIdPrefRef = React.useRef<string>(userProfile.currentVoiceId || '');
+
+  React.useEffect(() => {
+    currentVoiceIdPrefRef.current = userProfile.currentVoiceId || '';
+  }, [userProfile.currentVoiceId]);
+
+  React.useEffect(() => {
+    const syncLoadedVoices = () => {
+      const options = getVoiceOptions();
+      if (options.length === 0) return;
+
+      const prefId = currentVoiceIdPrefRef.current;
+      setCurrentVoice((prev) => {
+        if (prefId) {
+          const matched = options.find((v) => v.id === prefId);
+          if (matched) return matched;
+        }
+        if (!prev || prev.id === 'default' || !options.some((v) => v.id === prev.id)) {
+          return getDefaultVoiceOption();
+        }
+        return prev;
+      });
+    };
+
+    void ensureVoicesLoaded().then(syncLoadedVoices);
+    return subscribeToVoices(syncLoadedVoices);
+  }, []);
 
   const saveDebounceTimers = React.useRef<
     Map<string, { timer: ReturnType<typeof setTimeout>; doc: DocumentItem }>
@@ -224,8 +256,11 @@ export default function App() {
                 : sessionName,
           };
 
+          const options = getVoiceOptions();
           const restoredVoice =
-            voiceList.find((v) => v.id === mergedProfile.currentVoiceId) || defaultVoice;
+            (mergedProfile.currentVoiceId
+              ? options.find((v) => v.id === mergedProfile.currentVoiceId)
+              : undefined) || getDefaultVoiceOption();
           setCurrentVoice(restoredVoice);
           setUserProfile(mergedProfile);
         } else {

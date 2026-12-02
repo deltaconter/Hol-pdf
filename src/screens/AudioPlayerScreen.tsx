@@ -92,7 +92,7 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentParagraphIndex, setCurrentParagraphIndex] = useState(0);
-  const [speed, setSpeed] = useState(1.0);
+  const [speed, setSpeed] = useState(1.15);
   const [volume, setVolume] = useState(85);
   const [activeTab, setActiveTab] = useState<'audio' | 'page'>('audio');
   const [transitionMessage, setTransitionMessage] = useState<string | null>(null);
@@ -516,13 +516,13 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
                   <Gauge size={14} className="text-amber-400" />
                   <span>Vitesse de lecture</span>
                 </div>
-                <span className="text-red-300 font-mono font-medium">{speed.toFixed(1)}x</span>
+                <span className="text-red-300 font-mono font-medium">{Number(speed.toFixed(2))}x</span>
               </div>
               <input
                 type="range"
-                min={0.7}
+                min={0.75}
                 max={2.0}
-                step={0.1}
+                step={0.05}
                 value={speed}
                 onChange={(e) => handleSpeedChange(Number(e.target.value))}
                 className="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-red-500"

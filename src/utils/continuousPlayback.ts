@@ -1,6 +1,7 @@
 import { VoiceOption, DocumentItem } from '../types';
 import { getDocumentPageContent } from './documentPages';
-import { voiceList } from './audioSpeech';
+import { getVoiceOptions, getDefaultVoiceOption } from './browserVoices';
+import { speakChunked, SpeechChunkHandle } from './speechText';
 import { loadStoredProfile } from './profileStorage';
 
 export interface ContinuousPlaybackState {
@@ -22,12 +23,12 @@ class ContinuousPlaybackEngine {
   private currentPage = 1;
   private currentParagraphIndex = 0;
   private voice: VoiceOption | null = null;
-  private speed = 1.0;
+  private speed = 1.15;
   private volume = 0.85;
 
   private isPlaying = false;
   private isPaused = false;
-  private currentUtterance: SpeechSynthesisUtterance | null = null;
+  private activeSpeechHandle: SpeechChunkHandle | null = null;
 
   private listeners: PlaybackListener[] = [];
   private fallbackTimer: number | null = null;
@@ -35,8 +36,6 @@ class ContinuousPlaybackEngine {
   private speechCheckInterval: number | null = null;
   private onPageChangedExternal?: (page: number) => void;
 
-  // Anti-cascade safeguard: record timestamp when current paragraph started
-  private paragraphStartTime = 0;
   private isAdvancing = false;
 
   public subscribe(fn: PlaybackListener) {
@@ -99,11 +98,10 @@ class ContinuousPlaybackEngine {
   }
 
   private cancelSpeechSynthesisSafely() {
-    if (this.currentUtterance) {
-      this.currentUtterance.onstart = null;
-      this.currentUtterance.onend = null;
-      this.currentUtterance.onerror = null;
-      this.currentUtterance = null;
+    if (this.activeSpeechHandle) {
+      this.activeSpeechHandle.cancel();
+      this.activeSpeechHandle = null;
+      return;
     }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -120,14 +118,19 @@ class ContinuousPlaybackEngine {
   private syncVoiceFromProfile() {
     try {
       const profile = loadStoredProfile();
-      if (profile?.currentVoiceId && (!this.voice || this.voice.id !== profile.currentVoiceId)) {
-        const matched = voiceList.find((v) => v.id === profile.currentVoiceId);
-        if (matched) {
-          this.voice = matched;
+      const options = getVoiceOptions();
+      if (profile?.currentVoiceId) {
+        if (!this.voice || this.voice.id !== profile.currentVoiceId) {
+          const matched = options.find((v) => v.id === profile.currentVoiceId);
+          this.voice = matched || getDefaultVoiceOption();
         }
+      } else if (!this.voice || this.voice.id === 'default') {
+        this.voice = getDefaultVoiceOption();
       }
     } catch {
-      // Ignore profile parsing error
+      if (!this.voice) {
+        this.voice = getDefaultVoiceOption();
+      }
     }
   }
 
@@ -150,7 +153,7 @@ class ContinuousPlaybackEngine {
     voice: VoiceOption,
     page: number = 1,
     paragraphIdx: number = 0,
-    speed: number = 1.0,
+    speed: number = 1.15,
     volume: number = 0.85
   ) {
     this.clearTimers();
@@ -190,9 +193,6 @@ class ContinuousPlaybackEngine {
 
   public setVolume(newVolume: number) {
     this.volume = Math.max(0, Math.min(1, newVolume));
-    if (this.currentUtterance) {
-      this.currentUtterance.volume = this.volume;
-    }
     this.notify();
   }
 
@@ -235,11 +235,8 @@ class ContinuousPlaybackEngine {
           }
         }, 50);
       } else {
-        if (this.voice) {
-          this.start(this.document, this.voice, this.currentPage, idx, this.speed, this.volume);
-        } else {
-          this.notify();
-        }
+        const activeVoice = this.voice || getDefaultVoiceOption();
+        this.start(this.document, activeVoice, this.currentPage, idx, this.speed, this.volume);
       }
     }
   }
@@ -271,10 +268,10 @@ class ContinuousPlaybackEngine {
       } else {
         this.pause();
       }
-    } else if (this.document && this.voice) {
+    } else if (this.document) {
       this.start(
         this.document,
-        this.voice,
+        this.voice || getDefaultVoiceOption(),
         this.currentPage,
         this.currentParagraphIndex,
         this.speed,
@@ -329,7 +326,7 @@ class ContinuousPlaybackEngine {
   }
 
   /**
-   * Safe paragraph advance routine with delay and anti-cascade guards,
+   * Safe paragraph advance routine with anti-cascade guards,
    * automatically skipping empty pages and pages marked with hasNoText.
    */
   private advanceToNextParagraph() {
@@ -393,97 +390,6 @@ class ContinuousPlaybackEngine {
   }
 
   /**
-   * Browser SpeechSynthesis playback routine
-   */
-  private speakWithSpeechSynthesis(textToSpeak: string, expectedSec: number) {
-    const hasSpeech =
-      typeof window !== 'undefined' &&
-      'speechSynthesis' in window &&
-      typeof SpeechSynthesisUtterance !== 'undefined';
-
-    if (!hasSpeech) {
-      this.fallbackToTimedSimulation(expectedSec);
-      return;
-    }
-
-    try {
-      const utterance = new SpeechSynthesisUtterance(textToSpeak);
-      utterance.lang = 'fr-FR';
-      const voice = this.voice;
-      utterance.rate = (voice ? voice.rate : 1.0) * this.speed;
-      utterance.pitch = voice ? voice.pitch : 1.0;
-      utterance.volume = this.volume;
-
-      try {
-        const browserVoices = window.speechSynthesis.getVoices();
-        const frenchVoices = browserVoices.filter((v) => v.lang.startsWith('fr'));
-        if (frenchVoices.length > 0 && voice) {
-          if (voice.gender === 'Femme') {
-            const female = frenchVoices.find((v) =>
-              /female|femme|amelie|audrey|marie|claire|hortense|celine/i.test(v.name)
-            );
-            utterance.voice = female || frenchVoices[0];
-          } else {
-            const male = frenchVoices.find((v) =>
-              /male|homme|thomas|nicolas|antoine|mathieu|paul/i.test(v.name)
-            );
-            utterance.voice = male || frenchVoices[0];
-          }
-        }
-      } catch {
-        // ignore voice lookup failure
-      }
-
-      let isCompleted = false;
-
-      utterance.onstart = () => {
-        this.isPlaying = true;
-        this.isPaused = false;
-        this.notify();
-      };
-
-      utterance.onend = () => {
-        if (isCompleted) return;
-        isCompleted = true;
-
-        const elapsed = Date.now() - this.paragraphStartTime;
-        const minRequiredMs = Math.min(1200, expectedSec * 1000 * 0.4);
-
-        if (elapsed < minRequiredMs) {
-          const remaining = minRequiredMs - elapsed;
-          setTimeout(() => {
-            this.advanceToNextParagraph();
-          }, remaining);
-        } else {
-          this.advanceToNextParagraph();
-        }
-      };
-
-      utterance.onerror = (e) => {
-        if (isCompleted) return;
-        if (e.error === 'canceled' || e.error === 'interrupted') return;
-
-        console.warn('SpeechSynthesis error:', e.error, '- using timed reading simulation');
-        isCompleted = true;
-        this.fallbackToTimedSimulation(expectedSec);
-      };
-
-      this.fallbackTimer = setTimeout(() => {
-        if (!isCompleted && this.isPlaying && !this.isPaused) {
-          isCompleted = true;
-          this.advanceToNextParagraph();
-        }
-      }, (expectedSec + 2.5) * 1000) as unknown as number;
-
-      this.currentUtterance = utterance;
-      window.speechSynthesis.speak(utterance);
-    } catch (err) {
-      console.warn('speechSynthesis.speak threw:', err);
-      this.fallbackToTimedSimulation(expectedSec);
-    }
-  }
-
-  /**
    * Core reading routine: Speaks current page & paragraph safely.
    */
   private async speakCurrent() {
@@ -538,10 +444,9 @@ class ContinuousPlaybackEngine {
       return;
     }
 
-    this.paragraphStartTime = Date.now();
     this.notify();
 
-    // Calculate natural reading duration based on word count
+    // Calculate reading duration estimate for logs / timed fallback
     const wordCount = textToSpeak.split(/\s+/).filter(Boolean).length || 8;
     const expectedSec = Math.max(2.8, wordCount / (2.2 * this.speed) + 0.6);
 
@@ -554,7 +459,22 @@ class ContinuousPlaybackEngine {
       facteur_temps_reel: 0,
     });
 
-    this.speakWithSpeechSynthesis(textToSpeak, expectedSec);
+    const activeVoice = this.voice || getDefaultVoiceOption();
+    this.activeSpeechHandle = speakChunked({
+      text: textToSpeak,
+      voice: activeVoice,
+      speed: this.speed,
+      volume: this.volume,
+      onEnd: () => {
+        this.activeSpeechHandle = null;
+        this.advanceToNextParagraph();
+      },
+      onError: (err) => {
+        this.activeSpeechHandle = null;
+        console.warn('SpeechSynthesis error:', err, '- using timed reading simulation');
+        this.fallbackToTimedSimulation(expectedSec);
+      },
+    });
   }
 
   private startWatchdog() {

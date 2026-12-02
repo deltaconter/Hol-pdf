@@ -41,7 +41,7 @@ import { soundscapeEngine, SoundscapeType, SOUNDSCAPE_OPTIONS } from '../utils/s
 import { SoundscapeModal } from '../components/SoundscapeModal';
 import { AskTheBookModal } from '../components/AskTheBookModal';
 import { PremiumModal } from '../components/PremiumModal';
-import { voiceList } from '../utils/audioSpeech';
+import { getDefaultVoiceOption } from '../utils/browserVoices';
 import { PREMIUM_ENABLED } from '../config';
 
 interface ReaderScreenProps {
@@ -115,12 +115,12 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   const [viewMode, setViewMode] = useState<'text' | 'pdf'>('text');
 
   // Active voice for in-reader reading
-  const activeVoice = currentVoice || voiceList[0];
+  const activeVoice = currentVoice || getDefaultVoiceOption();
 
   // Auto-reading state from centralized engine
   const [isAutoReading, setIsAutoReading] = useState(false);
   const [readingParagraphIndex, setReadingParagraphIndex] = useState<number>(-1);
-  const [readingSpeed, setReadingSpeed] = useState<number>(1.0);
+  const [readingSpeed, setReadingSpeed] = useState<number>(1.15);
   const [pageTransitionToast, setPageTransitionToast] = useState<string | null>(null);
   const [showSoundscapeModal, setShowSoundscapeModal] = useState(false);
   const [showAskTheBook, setShowAskTheBook] = useState(false);
@@ -311,9 +311,12 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   };
 
   const handleSpeedToggle = () => {
-    const speeds = [1.0, 1.25, 1.5, 2.0];
-    const nextIdx = (speeds.indexOf(readingSpeed) + 1) % speeds.length;
-    const nextSpeed = speeds[nextIdx];
+    const speeds = [0.75, 1, 1.25, 1.5, 1.75, 2];
+    const currentIdx = speeds.indexOf(readingSpeed);
+    const nextSpeed =
+      currentIdx >= 0
+        ? speeds[(currentIdx + 1) % speeds.length]
+        : speeds.find((s) => s > readingSpeed) ?? speeds[0];
     setReadingSpeed(nextSpeed);
     continuousPlayback.setSpeed(nextSpeed);
   };

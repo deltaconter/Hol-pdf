@@ -38,13 +38,13 @@ export interface DocumentItem {
 export interface VoiceOption {
   id: string;
   name: string;
-  gender: 'Femme' | 'Homme';
+  gender?: 'Femme' | 'Homme';
   language: string;
   tone: string;
-  avatarUrl: string;
+  avatarUrl?: string;
   rate: number;
   pitch: number;
-  voiceGenderStyle: string;
+  voiceGenderStyle?: string;
   isPremiumOnly?: boolean;
   isGeminiHd?: boolean;
   engine?: 'browser' | 'gemini';
