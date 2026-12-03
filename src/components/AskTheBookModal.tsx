@@ -19,7 +19,11 @@ import {
   RotateCw,
 } from 'lucide-react';
 import { geminiService, AskBookResult } from '../utils/geminiService';
-import { DocumentItem, UserProfile } from '../types';
+import { getVoiceOptions, getDefaultVoiceOption } from '../utils/browserVoices';
+import { speakChunked, SpeechChunkHandle } from '../utils/speechText';
+import { continuousPlayback } from '../utils/continuousPlayback';
+import { loadStoredProfile } from '../utils/profileStorage';
+import { DocumentItem, UserProfile, VoiceOption } from '../types';
 import { PREMIUM_ENABLED } from '../config';
 
 interface MessageItem {
@@ -63,6 +67,7 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
   const [quotaLimit, setQuotaLimit] = useState<number>(5);
   const [remainingQuestions, setRemainingQuestions] = useState<number | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const speechHandleRef = useRef<SpeechChunkHandle | null>(null);
 
   // Suggested prompt pills
   const presetPrompts = [
@@ -94,12 +99,17 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
     }
   }, [messages, isOpen]);
 
-  // Clean audio on close
+  // Clean audio on close / unmount
   useEffect(() => {
     if (!isOpen) {
-      window.speechSynthesis?.cancel();
+      speechHandleRef.current?.cancel();
+      speechHandleRef.current = null;
       setSpeakingMessageId(null);
     }
+    return () => {
+      speechHandleRef.current?.cancel();
+      speechHandleRef.current = null;
+    };
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -244,30 +254,43 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
     setTimeout(() => setCopiedId(null), 2000);
   };
 
+  const getCurrentVoice = (): VoiceOption => {
+    const voiceId = userProfile?.currentVoiceId || loadStoredProfile()?.currentVoiceId;
+    if (voiceId) {
+      const matched = getVoiceOptions().find((v) => v.id === voiceId);
+      if (matched) return matched;
+    }
+    return getDefaultVoiceOption();
+  };
+
   const handleSpeak = (id: string, text: string) => {
     if (speakingMessageId === id) {
-      window.speechSynthesis?.cancel();
+      speechHandleRef.current?.cancel();
+      speechHandleRef.current = null;
       setSpeakingMessageId(null);
       return;
     }
 
-    window.speechSynthesis?.cancel();
+    speechHandleRef.current?.cancel();
+    speechHandleRef.current = null;
     setSpeakingMessageId(id);
 
     // Strip markdown chars for clean voice
     const cleanSpeech = text.replace(/[*_#«»\[\]]/g, ' ');
-    const utterance = new SpeechSynthesisUtterance(cleanSpeech);
-    utterance.lang = 'fr-FR';
-    utterance.rate = 1.0;
 
-    utterance.onend = () => {
-      setSpeakingMessageId(null);
-    };
-    utterance.onerror = () => {
-      setSpeakingMessageId(null);
-    };
-
-    window.speechSynthesis?.speak(utterance);
+    speechHandleRef.current = speakChunked({
+      text: cleanSpeech,
+      voice: getCurrentVoice(),
+      speed: continuousPlayback.getState().speed,
+      onEnd: () => {
+        speechHandleRef.current = null;
+        setSpeakingMessageId(null);
+      },
+      onError: () => {
+        speechHandleRef.current = null;
+        setSpeakingMessageId(null);
+      },
+    });
   };
 
   return (
