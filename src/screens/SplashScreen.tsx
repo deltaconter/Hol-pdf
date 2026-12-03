@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 interface SplashScreenProps {
   onFinish?: () => void;
@@ -7,9 +7,19 @@ interface SplashScreenProps {
 
 export const SplashScreen: React.FC<SplashScreenProps> = ({ onFinish, onStart }) => {
   const handleProceed = onFinish || onStart || (() => {});
-  const TOTAL_DURATION_MS = 10000; // 10 secondes
+  const proceedRef = useRef(handleProceed);
+  proceedRef.current = handleProceed;
+  const doneRef = useRef(false);
+
+  const TOTAL_DURATION_MS = 5000; // 5 secondes
   const INTERVAL_MS = 50;
   const [elapsedMs, setElapsedMs] = useState(0);
+
+  const triggerProceed = () => {
+    if (doneRef.current) return;
+    doneRef.current = true;
+    proceedRef.current();
+  };
 
   useEffect(() => {
     const startTime = Date.now();
@@ -21,12 +31,15 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onFinish, onStart })
 
       if (elapsed >= TOTAL_DURATION_MS) {
         clearInterval(interval);
-        handleProceed();
+        if (!doneRef.current) {
+          doneRef.current = true;
+          proceedRef.current();
+        }
       }
     }, INTERVAL_MS);
 
     return () => clearInterval(interval);
-  }, [handleProceed]);
+  }, []);
 
   const progressPercent = Math.min(100, (elapsedMs / TOTAL_DURATION_MS) * 100);
   const remainingSeconds = Math.max(0, Math.ceil((TOTAL_DURATION_MS - elapsedMs) / 1000));
@@ -40,7 +53,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onFinish, onStart })
       <div className="w-full flex justify-end z-10">
         <button
           type="button"
-          onClick={handleProceed}
+          onClick={triggerProceed}
           className="text-xs text-slate-500 hover:text-slate-300 px-3 py-1 rounded-full transition-colors cursor-pointer"
         >
           Passer ({remainingSeconds}s)
@@ -112,7 +125,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onFinish, onStart })
           <span className="text-red-500">Pdf</span>
         </h1>
 
-        {/* 3. Barre de progression (10 secondes) */}
+        {/* 3. Barre de progression (5 secondes) */}
         <div className="w-64 max-w-xs flex flex-col items-center gap-2.5">
           <div className="w-full h-1.5 bg-slate-800/90 rounded-full overflow-hidden p-[1px] border border-slate-700/60 shadow-inner">
             <div

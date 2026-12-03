@@ -1,8 +1,9 @@
 import * as pdfjsLib from 'pdfjs-dist';
 // Vite bundled worker URL
 import workerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { PageContent, PageParagraph } from '../types';
+import { PageContent } from '../types';
 import { savePageImage } from './documentStore';
+import { reconstructParagraphsFromItems } from './pdfLayout';
 
 // Set up pdf.js worker using Vite's local bundled worker
 if (typeof window !== 'undefined') {
@@ -25,131 +26,6 @@ export interface ExtractedPdfResult {
 
 export interface ExtractProgressCallback {
   (current: number, total: number, status: string): void;
-}
-
-/**
- * Clean and normalize text extracted from PDF tokens
- */
-function cleanText(text: string): string {
-  return text
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
-    .replace(/[\t ]+/g, ' ')
-    .trim();
-}
-
-/**
- * Group raw PDF text items into authentic, coherent paragraphs
- * based on spatial layout.
- * When a page has no usable text, returns [] (empty array).
- */
-function reconstructParagraphsFromItems(
-  items: Array<{ str: string; transform: number[]; width: number; height: number; hasEOL?: boolean }>,
-  pageIndex: number
-): PageParagraph[] {
-  if (!items || items.length === 0) {
-    return [];
-  }
-
-  // Sort items from top to bottom (y desc in PDF space), then left to right (x asc)
-  const sorted = [...items].sort((a, b) => {
-    const yA = a.transform[5];
-    const yB = b.transform[5];
-    const diffY = yB - yA;
-    if (Math.abs(diffY) <= 4) {
-      return a.transform[4] - b.transform[4];
-    }
-    return diffY;
-  });
-
-  interface LineGroup {
-    y: number;
-    text: string;
-    height: number;
-  }
-
-  const lines: LineGroup[] = [];
-  let currentLine: LineGroup | null = null;
-
-  for (const item of sorted) {
-    const str = item.str;
-    if (!str || !str.trim()) continue;
-
-    const y = item.transform[5];
-    const height = Math.abs(item.transform[0] || item.height || 12);
-
-    if (!currentLine) {
-      currentLine = { y, text: str, height };
-    } else if (Math.abs(currentLine.y - y) <= 4) {
-      if (!currentLine.text.endsWith(' ') && !str.startsWith(' ')) {
-        currentLine.text += ' ' + str;
-      } else {
-        currentLine.text += str;
-      }
-      currentLine.height = Math.max(currentLine.height, height);
-    } else {
-      lines.push(currentLine);
-      currentLine = { y, text: str, height };
-    }
-  }
-
-  if (currentLine) {
-    lines.push(currentLine);
-  }
-
-  if (lines.length === 0) {
-    return [];
-  }
-
-  // Assemble lines into coherent paragraphs
-  const paragraphs: PageParagraph[] = [];
-  let currentParaText = '';
-  let lastY = lines[0].y;
-  let lastHeight = lines[0].height;
-  let paraIdx = 1;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const lineText = cleanText(line.text);
-    if (!lineText) continue;
-
-    const yGap = Math.abs(lastY - line.y);
-    const expectedLineGap = Math.max(10, lastHeight * 1.6);
-    const isSignificantGap = yGap > expectedLineGap;
-    const endsWithPeriod = /[.!?:]$/.test(currentParaText.trim());
-
-    if (currentParaText && (isSignificantGap || (endsWithPeriod && yGap > lastHeight * 1.35))) {
-      paragraphs.push({
-        id: `p-${pageIndex}-${paraIdx++}`,
-        text: cleanText(currentParaText),
-        isHighlighted: false,
-      });
-      currentParaText = lineText;
-    } else {
-      if (currentParaText) {
-        if (currentParaText.endsWith('-')) {
-          currentParaText = currentParaText.slice(0, -1) + lineText;
-        } else {
-          currentParaText += ' ' + lineText;
-        }
-      } else {
-        currentParaText = lineText;
-      }
-    }
-
-    lastY = line.y;
-    lastHeight = line.height;
-  }
-
-  if (currentParaText.trim()) {
-    paragraphs.push({
-      id: `p-${pageIndex}-${paraIdx++}`,
-      text: cleanText(currentParaText),
-      isHighlighted: false,
-    });
-  }
-
-  return paragraphs;
 }
 
 /**
