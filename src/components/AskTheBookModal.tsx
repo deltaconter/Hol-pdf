@@ -25,6 +25,8 @@ import { continuousPlayback } from '../utils/continuousPlayback';
 import { loadStoredProfile } from '../utils/profileStorage';
 import { DocumentItem, UserProfile, VoiceOption } from '../types';
 import { PREMIUM_ENABLED } from '../config';
+import { MarkdownMessage } from './MarkdownMessage';
+import { markdownToPlainText } from '../utils/miniMarkdown';
 
 interface MessageItem {
   id: string;
@@ -249,7 +251,7 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
   };
 
   const handleCopy = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
+    navigator.clipboard.writeText(markdownToPlainText(text));
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
   };
@@ -276,7 +278,7 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
     setSpeakingMessageId(id);
 
     // Strip markdown chars for clean voice
-    const cleanSpeech = text.replace(/[*_#«»\[\]]/g, ' ');
+    const cleanSpeech = markdownToPlainText(text, { forSpeech: true }).replace(/[«»]/g, ' ');
 
     speechHandleRef.current = speakChunked({
       text: cleanSpeech,
@@ -410,6 +412,8 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
                         </button>
                       )}
                     </div>
+                  ) : isAi ? (
+                    <MarkdownMessage text={msg.text} />
                   ) : (
                     <div className="whitespace-pre-line text-xs font-sans">
                       {msg.text}

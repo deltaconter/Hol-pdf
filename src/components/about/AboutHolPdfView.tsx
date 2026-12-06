@@ -5,6 +5,7 @@ import {
   Target,
   Landmark,
 } from 'lucide-react';
+import { APP_VERSION } from '../../config';
 
 interface AboutHolPdfViewProps {
   onBack: () => void;
@@ -50,7 +51,7 @@ export const AboutHolPdfView: React.FC<AboutHolPdfViewProps> = ({ onBack }) => {
               <div className="flex items-center gap-2">
                 <h1 className="text-xl font-bold tracking-tight text-purple-400">HolPDF</h1>
                 <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-purple-950/80 text-purple-300 border border-purple-800/50">
-                  v1.0.0
+                  {`v${APP_VERSION}`}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400 mt-0.5">

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { APP_VERSION } from '../config';
 
 interface SplashScreenProps {
   onFinish?: () => void;
@@ -150,7 +151,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onFinish, onStart })
           <span className="text-slate-600">•</span>
           <span>Tous droits réservés.</span>
           <span className="text-slate-600">•</span>
-          <span className="font-mono text-slate-400">v1.0.0</span>
+          <span className="font-mono text-slate-400">{`v${APP_VERSION}`}</span>
         </p>
       </div>
     </div>

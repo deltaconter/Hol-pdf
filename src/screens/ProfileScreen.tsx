@@ -35,7 +35,7 @@ import { UserProfile, VoiceOption, AppScreen } from '../types';
 import { logoutFromSupabase, isSupabaseConfigured, deleteMyAccount } from '../utils/supabaseClient';
 import { getStorageUserId, deleteUserStorage } from '../utils/documentStore';
 import { removeStoredProfile } from '../utils/profileStorage';
-import { PREMIUM_ENABLED } from '../config';
+import { PREMIUM_ENABLED, APP_VERSION } from '../config';
 
 interface ProfileScreenProps {
   userProfile: UserProfile;
@@ -624,7 +624,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 </span>
               </div>
               <div className="flex items-center gap-2">
-                <span className="text-[10px] text-purple-600 dark:text-purple-400 font-mono">v1.0.0</span>
+                <span className="text-[10px] text-purple-600 dark:text-purple-400 font-mono">{`v${APP_VERSION}`}</span>
                 <ChevronRight size={16} className="text-slate-400 dark:text-slate-500" />
               </div>
             </div>

@@ -100,7 +100,7 @@ Page active du lecteur : Page ${currentPage || 1}.`;
 1. Réponds UNIQUEMENT à partir des extraits fournis. Si la réponse n'y figure pas, dis-le clairement. Ne cite que des pages présentes dans les extraits.
 2. CITATIONS DIRECTES : Intègre des citations exactes tirées des extraits entre guillemets français : « ... ».
 3. SOURCES PRÉCISES : Indique clairement la page source pour chaque citation ou idée majeure sous la forme [Page X]. Ne cite aucune page en dehors des extraits fournis.
-4. Fournis une analyse claire, bien aérée avec des paragraphes ou puces si nécessaire.
+4. Mets la réponse en forme avec du Markdown simple : une courte phrase d'introduction, puis des listes à puces (avec « - ») ou numérotées (« 1. ») pour les points, du **gras** pour les termes clés, et un titre court précédé de « ## » seulement si la réponse dépasse 150 mots environ. N'utilise ni tableaux, ni blocs de code, ni HTML, ni émojis. Aère avec des paragraphes courts.
 5. Rédige en français soigné, dynamique et agréable à lire ou à écouter.`;
 
     const responseText = await generateWithFallback(
