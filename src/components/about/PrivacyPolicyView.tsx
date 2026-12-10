@@ -31,7 +31,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
       icon: User,
       iconColor: 'bg-blue-600',
       details:
-        "Adresse e-mail, nom et mot de passe, utilisés pour créer et sécuriser votre compte. Votre mot de passe est géré par notre service d'authentification et n'est pas stocké en clair.",
+        "Adresse e-mail, nom et mot de passe, utilisés pour créer et sécuriser votre compte. Votre mot de passe est géré par notre service d'authentification et n'est pas stocké en clair. Si vous choisissez de vous connecter avec Google, nous recevons votre nom, votre adresse e-mail et votre photo de profil Google. Nous ne recevons pas votre mot de passe Google.",
     },
     {
       id: 'usage',
@@ -108,7 +108,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
                 Politique de confidentialité
               </h1>
               <p className="text-[11px] text-slate-400 mt-0.5">
-                Dernière mise à jour : 2 décembre 2026
+                Dernière mise à jour : 10 décembre 2026
               </p>
             </div>
           </div>
@@ -200,7 +200,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
             <div className="space-y-1">
               <h2 className="text-xs font-bold text-white">Partage des informations</h2>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Nous ne vendons pas vos informations personnelles. Pour faire fonctionner le service, nous faisons appel à : Supabase (comptes et base de données), Vercel (hébergement du site et du serveur) et Google (Gemini, uniquement pour répondre à vos questions dans « Ask the Book »)
+                Nous ne vendons pas vos informations personnelles. Pour faire fonctionner le service, nous faisons appel à : Supabase (comptes et base de données), Vercel (hébergement du site et du serveur) et Google (connexion avec Google si vous la choisissez, et Gemini pour répondre à vos questions dans « Ask the Book »)
                 {PREMIUM_ENABLED ? ', ainsi qu’à des prestataires de paiement.' : '.'}{' '}
                 Certains de ces prestataires peuvent traiter des données hors de votre pays.
               </p>

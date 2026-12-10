@@ -296,6 +296,44 @@ export const loginWithSupabase = async (
 };
 
 /**
+ * Log in a user with Google via Supabase OAuth redirect flow
+ */
+export const loginWithGoogle = async (): Promise<{ success: boolean; error?: string }> => {
+  const client = getSupabase();
+
+  if (!client) {
+    return {
+      success: false,
+      error: getUnavailableAuthMessage(),
+    };
+  }
+
+  try {
+    const { error } = await client.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo: window.location.origin,
+        queryParams: { prompt: 'select_account' },
+      },
+    });
+
+    if (error) {
+      return {
+        success: false,
+        error: 'Connexion avec Google impossible pour le moment',
+      };
+    }
+
+    return { success: true };
+  } catch {
+    return {
+      success: false,
+      error: 'Connexion avec Google impossible pour le moment',
+    };
+  }
+};
+
+/**
  * Log out user from Supabase
  */
 export const logoutFromSupabase = async (): Promise<void> => {

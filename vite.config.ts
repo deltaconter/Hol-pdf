@@ -14,6 +14,13 @@ export default defineConfig(() => {
       'import.meta.env.VITE_SUPABASE_ANON_KEY': JSON.stringify(supabaseAnonKey),
     },
     plugins: [
+      {
+        name: 'strip-dev-only-html',
+        apply: 'build',
+        transformIndexHtml(html) {
+          return html.replace(/<!-- dev-only:start -->[\s\S]*?<!-- dev-only:end -->/g, '');
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({
