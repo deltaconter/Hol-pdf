@@ -24,7 +24,17 @@ import {
   resendConfirmationEmail,
 } from '../utils/supabaseClient';
 
+const isInIframe = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+};
+
 const isEmbeddedBrowser = (): boolean => {
+  if (isInIframe()) return true;
   if (typeof navigator === 'undefined') return false;
   return /FBAN|FBAV|FB_IAB|Instagram|Line\/|; wv\)/i.test(navigator.userAgent);
 };
@@ -210,6 +220,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setInfoMessage(null);
     setIsEmailUnconfirmedError(false);
     setResendStatus(null);
+
+    if (isInIframe()) {
+      setErrorMessage(
+        'La connexion Google ne fonctionne pas dans un cadre intégré. Ouvrez HolPDF directement dans votre navigateur : hol-pdf.vercel.app'
+      );
+      return;
+    }
 
     if (isEmbeddedBrowser()) {
       setErrorMessage(
