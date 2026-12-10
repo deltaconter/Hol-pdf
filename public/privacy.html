@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Politique de confidentialité – HolPDF</title>
+    <meta
+      name="description"
+      content="Politique de confidentialité de HolPDF : quelles informations peuvent être collectées, pourquoi elles sont utilisées, comment elles sont protégées et comment exercer vos droits."
+    />
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background-color: #040612;
+        color: #e2e8f0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        line-height: 1.65;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: #c084fc;
+        text-decoration: underline;
+        text-underline-offset: 3px;
+        word-break: break-word;
+      }
+
+      a:hover {
+        color: #e9d5ff;
+      }
+
+      .page {
+        max-width: 720px;
+        margin: 0 auto;
+        padding: 24px 18px 48px;
+      }
+
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding-bottom: 18px;
+        margin-bottom: 24px;
+        border-bottom: 1px solid rgba(51, 65, 85, 0.55);
+      }
+
+      .brand {
+        font-size: 1.125rem;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+        text-decoration: none;
+        color: #ffffff;
+      }
+
+      .brand-pdf {
+        color: #ef4444;
+      }
+
+      .back-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 14px;
+        border-radius: 9999px;
+        background-color: #090e1f;
+        border: 1px solid rgba(59, 130, 246, 0.25);
+        color: #e2e8f0;
+        font-size: 0.875rem;
+        font-weight: 600;
+        text-decoration: none;
+        transition: border-color 0.15s ease, color 0.15s ease;
+      }
+
+      .back-link:hover {
+        border-color: #9333ea;
+        color: #ffffff;
+      }
+
+      .hero-card {
+        padding: 20px;
+        border-radius: 16px;
+        background-color: #090e1f;
+        border: 1px solid rgba(30, 58, 138, 0.45);
+        margin-bottom: 22px;
+      }
+
+      h1 {
+        margin: 0 0 6px;
+        font-size: 1.5rem;
+        line-height: 1.3;
+        color: #ffffff;
+      }
+
+      .updated {
+        margin: 0;
+        font-size: 0.875rem;
+        color: #94a3b8;
+      }
+
+      .intro {
+        margin: 0 0 28px;
+        font-size: 1rem;
+        color: #cbd5e1;
+      }
+
+      .section {
+        display: flex;
+        align-items: flex-start;
+        gap: 14px;
+        margin-bottom: 26px;
+      }
+
+      .badge {
+        flex-shrink: 0;
+        width: 28px;
+        height: 28px;
+        margin-top: 2px;
+        border-radius: 9999px;
+        background-color: #9333ea;
+        color: #ffffff;
+        font-size: 0.8125rem;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .section-body {
+        flex: 1;
+        min-width: 0;
+      }
+
+      h2 {
+        margin: 0 0 8px;
+        font-size: 1.0625rem;
+        line-height: 1.4;
+        color: #ffffff;
+      }
+
+      p {
+        margin: 0 0 10px;
+        font-size: 0.95rem;
+        color: #cbd5e1;
+      }
+
+      p:last-child {
+        margin-bottom: 0;
+      }
+
+      .subcards {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        margin-top: 12px;
+      }
+
+      .subcard {
+        padding: 14px 16px;
+        border-radius: 14px;
+        background-color: #090e1f;
+        border: 1px solid rgba(30, 58, 138, 0.45);
+      }
+
+      .subcard h3 {
+        margin: 0 0 2px;
+        font-size: 0.95rem;
+        color: #ffffff;
+      }
+
+      .subcard-subtitle {
+        margin: 0 0 8px;
+        font-size: 0.85rem;
+        color: #94a3b8;
+      }
+
+      .subcard-details {
+        margin: 0;
+        font-size: 0.92rem;
+        color: #cbd5e1;
+      }
+
+      .contact-pill {
+        display: inline-block;
+        margin-top: 8px;
+        padding: 8px 14px;
+        border-radius: 12px;
+        background-color: #090e1f;
+        border: 1px solid rgba(30, 58, 138, 0.55);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.9rem;
+        color: #d8b4fe;
+        text-decoration: none;
+      }
+
+      .contact-pill:hover {
+        border-color: #9333ea;
+        color: #f3e8ff;
+      }
+
+      footer {
+        margin-top: 36px;
+        padding-top: 20px;
+        border-top: 1px solid rgba(51, 65, 85, 0.55);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 0.875rem;
+        color: #94a3b8;
+      }
+
+      @media (max-width: 480px) {
+        .page {
+          padding: 18px 14px 40px;
+        }
+
+        h1 {
+          font-size: 1.3rem;
+        }
+
+        .section {
+          gap: 12px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <header class="topbar">
+        <a class="brand" href="/">Hol<span class="brand-pdf">Pdf</span></a>
+        <a class="back-link" href="/">Retour à HolPDF</a>
+      </header>
+
+      <section class="hero-card">
+        <h1>Politique de confidentialité de HolPDF</h1>
+        <p class="updated">Dernière mise à jour : 2 décembre 2026</p>
+      </section>
+
+      <p class="intro">
+        La confidentialité de nos utilisateurs est importante pour nous. Cette politique explique quelles informations HolPDF peut collecter, pourquoi elles sont utilisées et comment elles sont protégées.
+      </p>
+
+      <section class="section">
+        <div class="badge" aria-hidden="true">1</div>
+        <div class="section-body">
+          <h2>Informations que nous pouvons collecter</h2>
+          <p>Selon votre utilisation de HolPDF, nous pouvons collecter :</p>
+
+          <div class="subcards">
+            <article class="subcard">
+              <h3>Informations de compte</h3>
+              <p class="subcard-subtitle">Nom, e-mail, photo de profil...</p>
+              <p class="subcard-details">
+                Adresse e-mail, nom et mot de passe, utilisés pour créer et sécuriser votre compte. Votre mot de passe est géré par notre service d'authentification et n'est pas stocké en clair.
+              </p>
+            </article>
+
+            <article class="subcard">
+              <h3>Informations d'utilisation</h3>
+              <p class="subcard-subtitle">Documents consultés, progression...</p>
+              <p class="subcard-details">
+                Pour chaque document : titre, nombre de pages, page de lecture, progression, favori et date de dernière lecture, enregistrés dans votre espace privé. Le contenu de vos PDF (pages et texte) reste enregistré sur votre appareil et n'est pas envoyé à nos serveurs, sauf pour la fonction « Ask the Book » décrite ci-dessous. Nous comptons aussi le nombre de questions posées chaque jour à « Ask the Book » afin d'appliquer la limite quotidienne.
+              </p>
+            </article>
+
+            <article class="subcard">
+              <h3>Questions à « Ask the Book »</h3>
+              <p class="subcard-subtitle">Envoyées à Google Gemini pour générer la réponse</p>
+              <p class="subcard-details">
+                Lorsque vous posez une question, celle-ci et des extraits du document nécessaires pour répondre sont envoyés à notre serveur, puis à l'API Gemini de Google qui génère la réponse. HolPdf n'enregistre ni vos questions ni ces extraits dans sa base de données. Google traite ces données selon ses propres conditions.
+              </p>
+            </article>
+
+            <article class="subcard">
+              <h3>Informations techniques</h3>
+              <p class="subcard-subtitle">Appareil, système d'exploitation...</p>
+              <p class="subcard-details">
+                Utilisées pour adapter l'affichage (mode sombre, taille d'écran). Les voix de lecture sont celles fournies par votre appareil et votre navigateur.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="badge" aria-hidden="true">2</div>
+        <div class="section-body">
+          <h2>Pourquoi utilisons-nous ces informations ?</h2>
+          <p>
+            Pour fournir les fonctionnalités (compte, bibliothèque, lecture, Ask the Book), assurer la sécurité du service et limiter les abus.
+          </p>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="badge" aria-hidden="true">3</div>
+        <div class="section-body">
+          <h2>Partage des informations</h2>
+          <p>
+            Nous ne vendons pas vos informations personnelles. Pour faire fonctionner le service, nous faisons appel à : Supabase (comptes et base de données), Vercel (hébergement du site et du serveur) et Google (Gemini, uniquement pour répondre à vos questions dans « Ask the Book »). Certains de ces prestataires peuvent traiter des données hors de votre pays.
+          </p>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="badge" aria-hidden="true">4</div>
+        <div class="section-body">
+          <h2>Sécurité</h2>
+          <p>
+            Nous mettons en place des mesures techniques et organisationnelles pour protéger vos données. Cependant, aucune connexion Internet n'est totalement sécurisée.
+          </p>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="badge" aria-hidden="true">5</div>
+        <div class="section-body">
+          <h2>Conservation des données</h2>
+          <p>
+            Votre compte et vos données enregistrées sont conservés jusqu'à la suppression de votre compte. Vous pouvez la faire à tout moment depuis Profil → Supprimer mon compte : le compte, les documents enregistrés et les compteurs sont alors effacés, ainsi que les documents stockés sur l'appareil utilisé pour la suppression.
+          </p>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="badge" aria-hidden="true">6</div>
+        <div class="section-body">
+          <h2>Vos droits</h2>
+          <p>
+            Vous pouvez demander l'accès, la correction ou la suppression de vos données. La suppression du compte est disponible directement dans l'app (Profil → Supprimer mon compte). Pour toute autre demande, contactez-nous.
+          </p>
+          <p>
+            <a class="contact-pill" href="mailto:holsendbika@gmail.com">holsendbika@gmail.com</a>
+          </p>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="badge" aria-hidden="true">7</div>
+        <div class="section-body">
+          <h2>Stockage sur votre appareil</h2>
+          <p>
+            HolPdf utilise le stockage de votre navigateur pour garder votre session, vos documents et vos préférences, séparément pour chaque compte. À ce jour, HolPdf n'affiche pas de publicité et n'utilise pas d'outil de suivi publicitaire.
+          </p>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="badge" aria-hidden="true">8</div>
+        <div class="section-body">
+          <h2>Modifications</h2>
+          <p>
+            Cette politique peut être mise à jour. La date de dernière modification sera indiquée en haut de cette page.
+          </p>
+        </div>
+      </section>
+
+      <footer>
+        <span>
+          Contact : <a href="mailto:holsendbika@gmail.com">holsendbika@gmail.com</a>
+        </span>
+        <a href="/">Retour à HolPDF</a>
+      </footer>
+    </main>
+  </body>
+</html>
