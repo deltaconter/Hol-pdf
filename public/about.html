@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HolPDF – Lisez, écoutez et interrogez vos PDF</title>
+    <meta
+      name="description"
+      content="HolPDF est une application de lecture de documents PDF qui lit le texte à voix haute, permet de poser des questions sur un document et aide à se concentrer grâce à des ambiances sonores."
+    />
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background-color: #040612;
+        color: #e2e8f0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        line-height: 1.65;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: #c084fc;
+        text-decoration: underline;
+        text-underline-offset: 3px;
+        word-break: break-word;
+      }
+
+      a:hover {
+        color: #e9d5ff;
+      }
+
+      .page {
+        max-width: 720px;
+        margin: 0 auto;
+        padding: 24px 18px 48px;
+      }
+
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding-bottom: 18px;
+        margin-bottom: 24px;
+        border-bottom: 1px solid rgba(51, 65, 85, 0.55);
+      }
+
+      .brand {
+        font-size: 1.125rem;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+        text-decoration: none;
+        color: #ffffff;
+      }
+
+      .brand-pdf {
+        color: #ef4444;
+      }
+
+      .top-cta {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 14px;
+        border-radius: 9999px;
+        background-color: #090e1f;
+        border: 1px solid rgba(59, 130, 246, 0.25);
+        color: #e2e8f0;
+        font-size: 0.875rem;
+        font-weight: 600;
+        text-decoration: none;
+        transition: border-color 0.15s ease, color 0.15s ease;
+      }
+
+      .top-cta:hover {
+        border-color: #9333ea;
+        color: #ffffff;
+      }
+
+      .hero-card {
+        padding: 22px 20px;
+        border-radius: 16px;
+        background-color: #090e1f;
+        border: 1px solid rgba(30, 58, 138, 0.45);
+        margin-bottom: 22px;
+      }
+
+      h1 {
+        margin: 0 0 6px;
+        font-size: 1.75rem;
+        line-height: 1.25;
+        color: #ffffff;
+      }
+
+      .tagline {
+        margin: 0;
+        font-size: 1rem;
+        font-weight: 600;
+        color: #cbd5e1;
+      }
+
+      .intro {
+        margin: 0 0 26px;
+        font-size: 1rem;
+        color: #cbd5e1;
+      }
+
+      .card {
+        padding: 18px 18px;
+        border-radius: 14px;
+        background-color: #090e1f;
+        border: 1px solid rgba(30, 58, 138, 0.45);
+        margin-bottom: 20px;
+      }
+
+      h2 {
+        margin: 0 0 10px;
+        font-size: 1.0625rem;
+        line-height: 1.4;
+        color: #ffffff;
+      }
+
+      p {
+        margin: 0 0 10px;
+        font-size: 0.95rem;
+        color: #cbd5e1;
+      }
+
+      p:last-child {
+        margin-bottom: 0;
+      }
+
+      ul {
+        margin: 0;
+        padding-left: 20px;
+        color: #cbd5e1;
+        font-size: 0.95rem;
+      }
+
+      li {
+        margin-bottom: 6px;
+      }
+
+      li:last-child {
+        margin-bottom: 0;
+      }
+
+      .actions {
+        margin: 28px 0 12px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+
+      .primary-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 12px 22px;
+        border-radius: 12px;
+        background: linear-gradient(90deg, #dc2626, #e11d48);
+        color: #ffffff;
+        font-size: 0.95rem;
+        font-weight: 700;
+        text-decoration: none;
+        box-shadow: 0 4px 16px rgba(239, 68, 68, 0.35);
+      }
+
+      .primary-btn:hover {
+        color: #ffffff;
+        opacity: 0.94;
+      }
+
+      footer {
+        margin-top: 36px;
+        padding-top: 20px;
+        border-top: 1px solid rgba(51, 65, 85, 0.55);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 0.875rem;
+        color: #94a3b8;
+      }
+
+      .footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 14px;
+      }
+
+      @media (max-width: 480px) {
+        .page {
+          padding: 18px 14px 40px;
+        }
+
+        h1 {
+          font-size: 1.45rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <header class="topbar">
+        <a class="brand" href="/">Hol<span class="brand-pdf">Pdf</span></a>
+        <a class="top-cta" href="/">Ouvrir HolPDF</a>
+      </header>
+
+      <section class="hero-card">
+        <h1>HolPDF</h1>
+        <p class="tagline">Lisez, écoutez et interrogez vos PDF</p>
+      </section>
+
+      <p class="intro">
+        HolPDF est une application de lecture de documents PDF qui lit le texte à voix haute, permet de poser des questions sur un document et aide à se concentrer grâce à des ambiances sonores.
+      </p>
+
+      <section class="card">
+        <h2>Fonctionnalités principales</h2>
+        <ul>
+          <li>Lecture à voix haute avec les voix de l'appareil.</li>
+          <li>Bibliothèque personnelle de documents.</li>
+          <li>« Ask the Book » : posez des questions sur un document, avec les pages citées.</li>
+          <li>Ambiances sonores de concentration.</li>
+          <li>Fonctionnement sur téléphone comme application installable.</li>
+        </ul>
+      </section>
+
+      <section class="card">
+        <h2>Connexion et données</h2>
+        <p>
+          Vous pouvez vous connecter par e-mail ou avec Google pour retrouver votre espace. Vos documents PDF restent enregistrés sur votre appareil. Pour en savoir plus, consultez notre <a href="/privacy.html">politique de confidentialité</a>.
+        </p>
+      </section>
+
+      <div class="actions">
+        <a class="primary-btn" href="/">Ouvrir HolPDF</a>
+      </div>
+
+      <footer>
+        <nav class="footer-links" aria-label="Liens utiles">
+          <a href="/privacy.html">Politique de confidentialité</a>
+          <a href="/terms.html">Conditions d'utilisation</a>
+        </nav>
+        <span>
+          Contact : <a href="mailto:holsendbika@gmail.com">holsendbika@gmail.com</a>
+        </span>
+      </footer>
+    </main>
+  </body>
+</html>
