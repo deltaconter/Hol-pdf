@@ -58,7 +58,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
       icon: Cpu,
       iconColor: 'bg-emerald-500',
       details:
-        "Utilisées pour adapter l'affichage (mode sombre, taille d'écran). Les voix de lecture sont celles fournies par votre appareil et votre navigateur.",
+        "Utilisées pour adapter l'affichage (mode sombre, taille d'écran). Les voix de lecture sont celles fournies par votre appareil et votre navigateur. Pour afficher le bouton « Se connecter avec Google », l'app charge un script fourni par Google sur l'écran de connexion.",
     },
     ...(PREMIUM_ENABLED
       ? [
@@ -108,7 +108,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
                 Politique de confidentialité
               </h1>
               <p className="text-[11px] text-slate-400 mt-0.5">
-                Dernière mise à jour : 10 décembre 2026
+                Dernière mise à jour : 11 décembre 2026
               </p>
             </div>
           </div>

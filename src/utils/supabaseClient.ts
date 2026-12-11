@@ -377,6 +377,45 @@ export const loginWithGoogle = async (): Promise<{ success: boolean; error?: str
 };
 
 /**
+ * Log in a user with a Google ID token via Supabase Auth (GIS / FedCM flow)
+ */
+export const loginWithGoogleIdToken = async (
+  idToken: string,
+  rawNonce: string
+): Promise<{ success: boolean; error?: string }> => {
+  const client = getSupabase();
+
+  if (!client) {
+    return {
+      success: false,
+      error: getUnavailableAuthMessage(),
+    };
+  }
+
+  try {
+    const { error } = await client.auth.signInWithIdToken({
+      provider: 'google',
+      token: idToken,
+      nonce: rawNonce,
+    });
+
+    if (error) {
+      return {
+        success: false,
+        error: 'Connexion avec Google impossible pour le moment',
+      };
+    }
+
+    return { success: true };
+  } catch {
+    return {
+      success: false,
+      error: 'Connexion avec Google impossible pour le moment',
+    };
+  }
+};
+
+/**
  * Log out user from Supabase
  */
 export const logoutFromSupabase = async (): Promise<void> => {
