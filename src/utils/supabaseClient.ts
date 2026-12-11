@@ -17,6 +17,11 @@ const rawEnvUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
 const rawEnvAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 const hasEnvConfig = Boolean(rawEnvUrl && rawEnvAnonKey);
 
+const getStoredAuthTokenKey = (): string | null => {
+  const activeRef = hasEnvConfig ? extractProjectRef(rawEnvUrl) : '';
+  return activeRef ? `sb-${activeRef}-auth-token` : null;
+};
+
 // Unconditional startup cleanup of legacy localStorage keys and mismatched auth tokens
 if (typeof window !== 'undefined' && window.localStorage) {
   try {
@@ -24,8 +29,7 @@ if (typeof window !== 'undefined' && window.localStorage) {
       localStorage.removeItem(`holpdf_supabase_${suffix}`)
     );
 
-    const activeRef = hasEnvConfig ? extractProjectRef(rawEnvUrl) : '';
-    const validTokenKey = activeRef ? `sb-${activeRef}-auth-token` : null;
+    const validTokenKey = getStoredAuthTokenKey();
 
     const keysToRemove: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
@@ -103,6 +107,45 @@ export const getSupabaseConfig = () => ({
   url: currentConfig.url,
   anonKey: currentConfig.anonKey,
 });
+
+/**
+ * Synchronously read the locally stored Supabase session for offline/instant startup
+ * (only used to open the local library; server calls still rely on the Supabase SDK token).
+ */
+export const readStoredSession = (): { userId: string; user: SupabaseUser } | null => {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return null;
+  }
+
+  const key = getStoredAuthTokenKey();
+  if (!key) return null;
+
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.refresh_token === 'string' &&
+      parsed.refresh_token.trim().length > 0 &&
+      parsed.user &&
+      typeof parsed.user === 'object' &&
+      typeof parsed.user.id === 'string' &&
+      parsed.user.id.trim().length > 0
+    ) {
+      return {
+        userId: parsed.user.id,
+        user: parsed.user as SupabaseUser,
+      };
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+};
 
 export interface AuthResult {
   success: boolean;

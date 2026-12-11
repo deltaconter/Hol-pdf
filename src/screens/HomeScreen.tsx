@@ -10,6 +10,7 @@ import { PREMIUM_ENABLED } from '../config';
 interface HomeScreenProps {
   documents: DocumentItem[];
   userProfile: UserProfile;
+  isLibraryLoading?: boolean;
   onSelectDocument: (doc: DocumentItem) => void;
   onOpenAudio: (doc: DocumentItem) => void;
   onOpenAskTheBook?: (doc: DocumentItem) => void;
@@ -22,6 +23,7 @@ interface HomeScreenProps {
 export const HomeScreen: React.FC<HomeScreenProps> = ({
   documents,
   userProfile,
+  isLibraryLoading = false,
   onSelectDocument,
   onOpenAudio,
   onOpenAskTheBook,
@@ -215,7 +217,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           {/* List of Documents */}
           <div className="space-y-2.5">
             {filteredDocs.length === 0 ? (
-              searchQuery ? (
+              isLibraryLoading ? (
+                <div className="text-center py-8 text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-900/30 rounded-xl border border-slate-200 dark:border-slate-800">
+                  Chargement de votre bibliothèque…
+                </div>
+              ) : searchQuery ? (
                 <div className="text-center py-8 text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-900/30 rounded-xl border border-slate-200 dark:border-slate-800">
                   Aucun document correspondant à "{searchQuery}".
                 </div>

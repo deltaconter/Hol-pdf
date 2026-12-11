@@ -27,6 +27,7 @@ import { continuousPlayback } from './utils/continuousPlayback';
 import { PREMIUM_ENABLED } from './config';
 import {
   getSupabase,
+  readStoredSession,
   syncDocumentToSupabase,
   deleteDocumentFromSupabase,
 } from './utils/supabaseClient';
@@ -63,12 +64,16 @@ export default function App() {
   const [storageErrorToast, setStorageErrorToast] = useState<string | null>(null);
   const [hasValidSession, setHasValidSession] = useState(false);
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [isLibraryLoading, setIsLibraryLoading] = useState(false);
 
+  const currentScreenRef = React.useRef<AppScreen>(currentScreen);
+  currentScreenRef.current = currentScreen;
   const currentUserIdRef = React.useRef<string | null>(null);
   const lastActiveUserIdRef = React.useRef<string | null>(null);
   const initializedAuthRef = React.useRef(false);
   const authTransitionQueueRef = React.useRef<Promise<void>>(Promise.resolve());
   const skipNextProfileCacheRef = React.useRef(false);
+  const requestedPersistThisSessionRef = React.useRef(false);
   const currentVoiceIdPrefRef = React.useRef<string>(userProfile.currentVoiceId || '');
 
   React.useEffect(() => {
@@ -172,6 +177,22 @@ export default function App() {
     saveStoredProfile(userProfile);
   }, [userProfile, currentUserId]);
 
+  const ensurePersistentStorageOnce = React.useCallback(async () => {
+    if (requestedPersistThisSessionRef.current) return;
+    requestedPersistThisSessionRef.current = true;
+    try {
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.storage &&
+        typeof navigator.storage.persist === 'function'
+      ) {
+        await navigator.storage.persist();
+      }
+    } catch {
+      // Ignore silently if unsupported or declined
+    }
+  }, []);
+
   const scheduleUserSwitch = React.useCallback(
     (
       nextUserId: string | null,
@@ -180,6 +201,9 @@ export default function App() {
     ) => {
       const normalizedNext = nextUserId ? nextUserId.trim() || null : null;
       if (initializedAuthRef.current && currentUserIdRef.current === normalizedNext) {
+        if (normalizedNext && currentScreenRef.current === 'login') {
+          setCurrentScreen('home');
+        }
         return;
       }
 
@@ -188,6 +212,12 @@ export default function App() {
       currentUserIdRef.current = normalizedNext;
       if (normalizedNext) {
         lastActiveUserIdRef.current = normalizedNext;
+        setIsLibraryLoading(true);
+        if (currentScreenRef.current === 'login') {
+          setCurrentScreen('home');
+        }
+      } else {
+        setIsLibraryLoading(false);
       }
 
       const shouldNavigateToLogin =
@@ -229,8 +259,13 @@ export default function App() {
 
             setDocuments(storedDocs);
             setActiveDocument(storedDocs.length > 0 ? storedDocs[0] : null);
+            setIsLibraryLoading(false);
+            void ensurePersistentStorageOnce();
           } catch (err: any) {
             console.warn('Erreur lors du chargement du stockage utilisateur:', err);
+            if (currentUserIdRef.current === normalizedNext) {
+              setIsLibraryLoading(false);
+            }
             if (err?.name === 'QuotaExceededError') {
               setStorageErrorToast('Espace de stockage saturé. Impossible d’enregistrer.');
             }
@@ -267,6 +302,7 @@ export default function App() {
           // 2.e Signed out / no user
           setCurrentUserId(null);
           setHasValidSession(false);
+          setIsLibraryLoading(false);
           setStorageUser(null);
           setProfileStorageUser(null);
 
@@ -276,21 +312,46 @@ export default function App() {
         }
       });
     },
-    [flushPendingDocumentSaves]
+    [flushPendingDocumentSaves, ensurePersistentStorageOnce]
   );
+
+  // If user is on login screen and a valid session becomes active, navigate to home
+  React.useEffect(() => {
+    if (currentScreen === 'login' && currentUserIdRef.current) {
+      setCurrentScreen('home');
+    }
+  }, [currentScreen, currentUserId]);
 
   // Check Supabase session on startup and subscribe to auth changes
   React.useEffect(() => {
+    const stored = readStoredSession();
+    if (stored) {
+      scheduleUserSwitch(stored.userId, stored.user);
+    }
+
     const client = getSupabase();
     if (!client) {
-      scheduleUserSwitch(null, null);
+      if (!stored) {
+        scheduleUserSwitch(null, null);
+      }
       return;
     }
 
-    client.auth.getSession().then(({ data }) => {
-      const user = data?.session?.user || null;
-      scheduleUserSwitch(user?.id || null, user);
-    });
+    client.auth
+      .getSession()
+      .then(({ data }) => {
+        const user = data?.session?.user || null;
+        if (user) {
+          scheduleUserSwitch(user.id, user);
+        } else if (!readStoredSession()) {
+          scheduleUserSwitch(null, null);
+        }
+      })
+      .catch(() => {
+        if (!readStoredSession()) {
+          scheduleUserSwitch(null, null);
+        }
+      });
 
     const { data: authListener } = client.auth.onAuthStateChange((event, session) => {
       if (event === 'TOKEN_REFRESHED') {
@@ -304,7 +365,11 @@ export default function App() {
 
       if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
         const user = session?.user || null;
-        scheduleUserSwitch(user?.id || null, user);
+        if (user) {
+          scheduleUserSwitch(user.id, user);
+        } else if (!readStoredSession()) {
+          scheduleUserSwitch(null, null);
+        }
       }
     });
 
@@ -462,7 +527,7 @@ export default function App() {
         return (
           <SplashScreen
             onFinish={() => {
-              if (hasValidSession && currentUserIdRef.current) {
+              if (currentUserIdRef.current) {
                 setCurrentScreen('home');
               } else {
                 setCurrentScreen('login');
@@ -492,6 +557,7 @@ export default function App() {
           <HomeScreen
             documents={documents}
             userProfile={userProfile}
+            isLibraryLoading={isLibraryLoading}
             onSelectDocument={handleSelectDocument}
             onOpenAudio={handleOpenAudio}
             onOpenAskTheBook={handleOpenAskTheBook}
@@ -628,6 +694,7 @@ export default function App() {
           <HomeScreen
             documents={documents}
             userProfile={userProfile}
+            isLibraryLoading={isLibraryLoading}
             onSelectDocument={handleSelectDocument}
             onOpenAudio={handleOpenAudio}
             onOpenAskTheBook={handleOpenAskTheBook}
