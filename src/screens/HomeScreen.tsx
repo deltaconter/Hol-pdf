@@ -56,7 +56,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         };
       case 'purple':
         return {
-          bg: 'bg-purple-500/20 text-purple-400 border border-purple-500/30 shadow-[0_0_12px_rgba(168,85,247,0.2)]',
+          bg: 'bg-purple-500/20 text-purple-400 border border-purple-500/30 shadow-[0_0_12px_rgb(var(--accent-glow)/0.2)]',
           badge: 'bg-purple-500',
         };
       case 'green':
@@ -100,7 +100,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               {/* Profile Avatar */}
               <button
                 onClick={() => onNavigate('profile')}
-                className="relative w-9 h-9 rounded-full p-[1.5px] bg-gradient-to-tr from-purple-500 to-cyan-400 shadow-[0_0_10px_rgba(168,85,247,0.4)] active:scale-95 transition-transform flex items-center justify-center overflow-hidden"
+                className="relative w-9 h-9 rounded-full p-[1.5px] bg-gradient-to-tr from-purple-500 to-cyan-400 dark:from-red-600 dark:to-rose-500 shadow-[0_0_10px_rgb(var(--accent-glow)/0.4)] active:scale-95 transition-transform flex items-center justify-center overflow-hidden"
                 aria-label="Profil utilisateur"
               >
                 {userProfile.avatarUrl ? (
@@ -177,7 +177,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             className="p-3 rounded-2xl bg-gradient-to-r from-purple-950/80 via-slate-900 to-[#0e1322] border border-purple-500/30 hover:border-purple-400/60 transition-all cursor-pointer shadow-md flex items-center justify-between group"
           >
             <div className="flex items-center gap-3 min-w-0">
-              <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-purple-600 to-indigo-600 flex items-center justify-center text-white shadow-[0_0_15px_rgba(168,85,247,0.4)] group-hover:scale-105 transition-transform flex-shrink-0">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-purple-600 to-indigo-600 flex items-center justify-center text-white shadow-[0_0_15px_rgb(var(--accent-glow)/0.4)] group-hover:scale-105 transition-transform flex-shrink-0">
                 <MessageSquare size={19} />
               </div>
               <div className="min-w-0">

@@ -174,7 +174,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
                 <button
                   type="button"
                   onClick={onOpenPremium}
-                  className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-amber-500 to-purple-600 hover:opacity-95 text-white font-bold text-[10px] flex items-center gap-1 flex-shrink-0 cursor-pointer shadow-xs"
+                  className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-amber-500 to-purple-600 dark:from-red-600 dark:to-rose-600 hover:opacity-95 text-white font-bold text-[10px] flex items-center gap-1 flex-shrink-0 cursor-pointer shadow-xs"
                 >
                   <Crown size={11} />
                   <span>Passer à 20h</span>
@@ -203,7 +203,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
                 >
                   {/* Left Speaker Icon & Info */}
                   <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <div className="relative w-11 h-11 rounded-full p-[1.5px] flex-shrink-0 bg-gradient-to-tr from-purple-500 to-cyan-400">
+                    <div className="relative w-11 h-11 rounded-full p-[1.5px] flex-shrink-0 bg-gradient-to-tr from-purple-500 to-cyan-400 dark:from-red-600 dark:to-rose-500">
                       <div className="w-full h-full rounded-full bg-[#090e1f] flex items-center justify-center text-purple-300">
                         <Volume2 size={18} />
                       </div>
@@ -249,7 +249,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
                     <div
                       className={`w-5 h-5 rounded-full border flex items-center justify-center transition-all ${
                         isSelected
-                          ? 'border-purple-500 bg-purple-600 shadow-[0_0_8px_#a855f7]'
+                          ? 'border-purple-500 bg-purple-600 shadow-[0_0_8px_var(--color-purple-500)]'
                           : 'border-slate-600 bg-transparent'
                       }`}
                     >

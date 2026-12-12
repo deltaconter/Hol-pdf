@@ -154,7 +154,7 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
           )}
 
           {/* Weekly Stats Summary Card */}
-          <div className="p-3.5 rounded-2xl bg-gradient-to-r from-purple-100/70 to-blue-100/70 dark:from-purple-950/40 dark:to-blue-950/40 border border-purple-200 dark:border-purple-800/40 flex items-center justify-between shadow-xs">
+          <div className="p-3.5 rounded-2xl bg-gradient-to-r from-purple-100/70 to-blue-100/70 dark:from-red-950/40 dark:to-rose-950/40 border border-purple-200 dark:border-purple-800/40 flex items-center justify-between shadow-xs">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-purple-600/20 dark:bg-purple-600/30 text-purple-700 dark:text-purple-300 flex items-center justify-center border border-purple-300 dark:border-purple-500/30 shadow-xs">
                 <Headphones size={20} />

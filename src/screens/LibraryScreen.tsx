@@ -223,7 +223,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             onClick={onOpenUpload}
             className="flex flex-col items-center justify-center p-4 rounded-xl border-2 border-dashed border-purple-300 dark:border-purple-500/40 hover:border-purple-500 bg-purple-50/50 dark:bg-purple-950/15 hover:bg-purple-100/60 dark:hover:bg-purple-900/25 transition-all cursor-pointer min-h-[160px] text-center group"
           >
-            <div className="w-12 h-12 rounded-2xl bg-purple-100 dark:bg-purple-900/40 border border-purple-300 dark:border-purple-500/40 flex items-center justify-center text-purple-600 dark:text-purple-300 group-hover:scale-110 shadow-xs group-hover:shadow-[0_0_15px_rgba(168,85,247,0.3)] transition-all mb-2">
+            <div className="w-12 h-12 rounded-2xl bg-purple-100 dark:bg-purple-900/40 border border-purple-300 dark:border-purple-500/40 flex items-center justify-center text-purple-600 dark:text-purple-300 group-hover:scale-110 shadow-xs group-hover:shadow-[0_0_15px_rgb(var(--accent-glow)/0.3)] transition-all mb-2">
               <UploadCloud size={24} />
             </div>
             <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100 group-hover:text-purple-600 dark:group-hover:text-purple-300 transition-colors">

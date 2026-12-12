@@ -87,7 +87,7 @@ export const SoundscapeModal: React.FC<SoundscapeModalProps> = ({ isOpen, onClos
         {/* Modal Header */}
         <div className="relative px-5 py-4 border-b border-slate-800/80 flex items-center justify-between z-10 bg-slate-900/50">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-cyan-500/20 to-purple-500/20 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-cyan-500/20 to-purple-500/20 dark:from-red-500/20 dark:to-rose-500/20 border border-cyan-500/30 dark:border-red-500/30 flex items-center justify-center text-cyan-400 dark:text-red-400">
               <Sparkles size={16} />
             </div>
             <div>

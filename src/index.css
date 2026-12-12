@@ -1,3 +1,52 @@
 @import "tailwindcss";
 
 @custom-variant dark (&:where(.dark, .dark *));
+
+:root { --accent-glow: 168 85 247; }
+.dark {
+  --accent-glow: 239 68 68;
+  --color-purple-50: oklch(97.1% 0.013 17.38);
+  --color-purple-100: oklch(93.6% 0.032 17.717);
+  --color-purple-200: oklch(88.5% 0.062 18.334);
+  --color-purple-300: oklch(80.8% 0.114 19.571);
+  --color-purple-400: oklch(70.4% 0.191 22.216);
+  --color-purple-500: oklch(63.7% 0.237 25.331);
+  --color-purple-600: oklch(57.7% 0.245 27.325);
+  --color-purple-700: oklch(50.5% 0.213 27.518);
+  --color-purple-800: oklch(44.4% 0.177 26.899);
+  --color-purple-900: oklch(39.6% 0.141 25.723);
+  --color-purple-950: oklch(25.8% 0.092 26.042);
+  --color-violet-50: oklch(97.1% 0.013 17.38);
+  --color-violet-100: oklch(93.6% 0.032 17.717);
+  --color-violet-200: oklch(88.5% 0.062 18.334);
+  --color-violet-300: oklch(80.8% 0.114 19.571);
+  --color-violet-400: oklch(70.4% 0.191 22.216);
+  --color-violet-500: oklch(63.7% 0.237 25.331);
+  --color-violet-600: oklch(57.7% 0.245 27.325);
+  --color-violet-700: oklch(50.5% 0.213 27.518);
+  --color-violet-800: oklch(44.4% 0.177 26.899);
+  --color-violet-900: oklch(39.6% 0.141 25.723);
+  --color-violet-950: oklch(25.8% 0.092 26.042);
+  --color-indigo-50: oklch(96.9% 0.015 12.422);
+  --color-indigo-100: oklch(94.1% 0.03 12.58);
+  --color-indigo-200: oklch(89.2% 0.058 10.001);
+  --color-indigo-300: oklch(81% 0.117 11.638);
+  --color-indigo-400: oklch(71.2% 0.194 13.428);
+  --color-indigo-500: oklch(64.5% 0.246 16.439);
+  --color-indigo-600: oklch(58.6% 0.253 17.585);
+  --color-indigo-700: oklch(51.4% 0.222 16.935);
+  --color-indigo-800: oklch(45.5% 0.188 13.697);
+  --color-indigo-900: oklch(41% 0.159 10.272);
+  --color-indigo-950: oklch(27.1% 0.105 12.094);
+  --color-fuchsia-50: oklch(96.9% 0.015 12.422);
+  --color-fuchsia-100: oklch(94.1% 0.03 12.58);
+  --color-fuchsia-200: oklch(89.2% 0.058 10.001);
+  --color-fuchsia-300: oklch(81% 0.117 11.638);
+  --color-fuchsia-400: oklch(71.2% 0.194 13.428);
+  --color-fuchsia-500: oklch(64.5% 0.246 16.439);
+  --color-fuchsia-600: oklch(58.6% 0.253 17.585);
+  --color-fuchsia-700: oklch(51.4% 0.222 16.935);
+  --color-fuchsia-800: oklch(45.5% 0.188 13.697);
+  --color-fuchsia-900: oklch(41% 0.159 10.272);
+  --color-fuchsia-950: oklch(27.1% 0.105 12.094);
+}

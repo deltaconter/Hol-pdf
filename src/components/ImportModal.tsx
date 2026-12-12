@@ -287,7 +287,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         pagesCount: 4,
         lastRead: "à l'instant",
         color: 'blue',
-        coverGradient: 'from-blue-600 via-indigo-700 to-slate-900',
+        coverGradient: 'from-blue-600 via-indigo-700 to-slate-900 dark:from-red-700 dark:via-rose-800 dark:to-slate-900',
         isFavorite: true,
         category: 'pdf',
         isOriginalPdf: true,

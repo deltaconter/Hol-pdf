@@ -207,7 +207,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
         <div className="p-3.5 rounded-2xl bg-white dark:bg-[#0e1322] border border-slate-200/80 dark:border-slate-800 shadow-sm transition-all">
           {!isEditing ? (
             <div className="flex items-center gap-3.5">
-              <div className="relative w-14 h-14 rounded-full p-[2px] bg-gradient-to-tr from-cyan-400 via-indigo-400 to-purple-500 shadow-[0_0_15px_rgba(168,85,247,0.3)] flex-shrink-0 flex items-center justify-center overflow-hidden">
+              <div className="relative w-14 h-14 rounded-full p-[2px] bg-gradient-to-tr from-cyan-400 via-indigo-400 to-purple-500 dark:from-red-500 dark:via-rose-500 dark:to-red-600 shadow-[0_0_15px_rgb(var(--accent-glow)/0.3)] flex-shrink-0 flex items-center justify-center overflow-hidden">
                 {userProfile.avatarUrl ? (
                   <img
                     src={userProfile.avatarUrl}
@@ -339,7 +339,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
         <div className="p-4 rounded-2xl bg-gradient-to-br from-white via-slate-50 to-purple-50/40 dark:from-[#0e1322] dark:via-[#0f172a] dark:to-purple-950/20 border border-purple-200/80 dark:border-purple-800/40 shadow-xs space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-amber-400 to-purple-600 p-[1px] flex items-center justify-center shadow-xs">
+              <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-amber-400 to-purple-600 dark:from-red-500 dark:to-rose-600 p-[1px] flex items-center justify-center shadow-xs">
                 <div className="w-full h-full bg-white dark:bg-[#0e1322] rounded-xl flex items-center justify-center text-amber-500">
                   <Crown size={15} />
                 </div>
@@ -373,7 +373,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
               className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shadow-xs ${
                 userProfile.isPremium
                   ? 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700'
-                  : 'bg-gradient-to-r from-amber-500 via-purple-600 to-indigo-600 hover:opacity-95 text-white shadow-[0_0_15px_rgba(168,85,247,0.3)]'
+                  : 'bg-gradient-to-r from-amber-500 via-purple-600 to-indigo-600 dark:from-red-600 dark:via-rose-600 dark:to-red-500 hover:opacity-95 text-white shadow-[0_0_15px_rgb(var(--accent-glow)/0.3)]'
               }`}
             >
               {userProfile.isPremium ? (
@@ -403,7 +403,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             {/* Progress bar */}
             <div className="w-full h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
               <div
-                className="h-full bg-gradient-to-r from-amber-400 via-purple-500 to-cyan-400 rounded-full transition-all"
+                className="h-full bg-gradient-to-r from-amber-400 via-purple-500 to-cyan-400 dark:from-red-600 dark:via-rose-500 dark:to-red-400 rounded-full transition-all"
                 style={{
                   width: `${Math.min(
                     100,
@@ -518,7 +518,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
               </div>
               <div className="w-full h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-gradient-to-r from-cyan-500 via-indigo-500 to-purple-600 rounded-full shadow-xs"
+                  className="h-full bg-gradient-to-r from-cyan-500 via-indigo-500 to-purple-600 dark:from-red-600 dark:via-rose-500 dark:to-red-500 rounded-full shadow-xs"
                   style={{ width: `${storagePercentage}%` }}
                 ></div>
               </div>

@@ -813,7 +813,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
       <div className="w-full bg-[#0d111d] border-t border-slate-800/80 px-4 py-2 flex items-center justify-between z-20">
         <button
           onClick={() => setShowAskTheBook(true)}
-          className="flex flex-col items-center gap-0.5 text-purple-400 hover:text-purple-300 drop-shadow-[0_0_8px_rgba(168,85,247,0.4)] transition-colors cursor-pointer"
+          className="flex flex-col items-center gap-0.5 text-purple-400 hover:text-purple-300 drop-shadow-[0_0_8px_rgb(var(--accent-glow)/0.4)] transition-colors cursor-pointer"
         >
           <div className="relative">
             <MessageSquare size={18} />

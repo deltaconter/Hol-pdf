@@ -113,7 +113,7 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({
                   ? `Rechercher dans "${currentDocument.title}"...`
                   : 'Rechercher un mot, une phrase...'
               }
-              className="w-full pl-10 pr-9 py-2.5 rounded-xl bg-white dark:bg-[#0e1322] border border-purple-300 dark:border-purple-500/50 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-purple-400 shadow-xs dark:shadow-[0_0_12px_rgba(168,85,247,0.2)]"
+              className="w-full pl-10 pr-9 py-2.5 rounded-xl bg-white dark:bg-[#0e1322] border border-purple-300 dark:border-purple-500/50 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-purple-400 shadow-xs dark:shadow-[0_0_12px_rgb(var(--accent-glow)/0.2)]"
               autoFocus
             />
             {searchTerm && (
@@ -269,7 +269,7 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({
           <div className="max-w-2xl mx-auto">
             <button
               onClick={() => onSelectResult(currentResult)}
-              className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-blue-600 via-indigo-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 text-white text-xs font-semibold tracking-wide flex items-center justify-center gap-2 shadow-sm dark:shadow-[0_4px_20px_rgba(129,140,248,0.4)] active:scale-[0.98] transition-all"
+              className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-blue-600 via-indigo-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 dark:from-red-600 dark:via-rose-600 dark:to-red-500 dark:hover:from-red-500 dark:hover:to-rose-500 text-white text-xs font-semibold tracking-wide flex items-center justify-center gap-2 shadow-sm dark:shadow-[0_4px_20px_rgb(var(--accent-glow)/0.4)] active:scale-[0.98] transition-all"
             >
               <BookOpen size={16} />
               <span>Voir sur la page {currentResult.page}</span>
