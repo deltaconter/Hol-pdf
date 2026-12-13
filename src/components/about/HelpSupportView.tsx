@@ -12,10 +12,10 @@ import {
   Mail,
   MessageSquare,
   FileText,
-  Send,
   Check,
 } from 'lucide-react';
 import { PREMIUM_ENABLED, SUPPORT_EMAIL } from '../../config';
+import { ContactForm } from '../ContactForm';
 
 interface HelpSupportViewProps {
   onBack: () => void;
@@ -185,16 +185,21 @@ export const HelpSupportView: React.FC<HelpSupportViewProps> = ({ onBack }) => {
               </div>
             </div>
 
-            {/* Bottom Button: Écrire au support */}
-            <div className="pt-2 pb-6">
-              <a
-                href={`mailto:${SUPPORT_EMAIL}?subject=Support%20HolPdf`}
-                className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-[0_4px_20px_rgba(147,51,234,0.35)] transition-all cursor-pointer"
-              >
-                <Send size={15} />
-                <span>Écrire au support</span>
-              </a>
+            {/* Contact Form Card */}
+            <div className="p-3.5 rounded-2xl bg-[#090e1f] border border-blue-900/30 shadow-xs">
+              <ContactForm />
             </div>
+
+            {/* Discrete Direct Mail Link */}
+            <p className="text-[11px] text-slate-400 text-center pb-6">
+              Vous pouvez aussi écrire à{' '}
+              <a
+                href={`mailto:${SUPPORT_EMAIL}`}
+                className="text-purple-400 hover:text-purple-300 underline font-mono"
+              >
+                {SUPPORT_EMAIL}
+              </a>
+            </p>
           </div>
         </div>
       </div>

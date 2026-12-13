@@ -1,4 +1,5 @@
 import { createClient, SupabaseClient, User as SupabaseUser, Session } from '@supabase/supabase-js';
+import type { NotificationItem } from '../types';
 
 // Helper to extract the project ref from a Supabase URL
 // (the first segment of the hostname)
@@ -570,4 +571,55 @@ export const deleteMyAccount = async (): Promise<{ success: boolean; error?: str
     };
   }
 };
+
+const VALID_NOTIFICATION_KINDS = ['info', 'update', 'tip', 'alert'] as const;
+
+/**
+ * Fetch user notifications via Supabase RPC my_notifications
+ */
+export const fetchNotifications = async (): Promise<NotificationItem[] | null> => {
+  const client = getSupabase();
+  if (!client) return null;
+
+  try {
+    const { data, error } = await client.rpc('my_notifications', { p_limit: 30 });
+    if (error || !Array.isArray(data)) return null;
+
+    return data.map((row: any): NotificationItem => {
+      const rawKind = row?.kind;
+      const kind = (VALID_NOTIFICATION_KINDS as readonly string[]).includes(rawKind)
+        ? (rawKind as NotificationItem['kind'])
+        : 'info';
+
+      return {
+        id: String(row?.id ?? ''),
+        title: typeof row?.title === 'string' ? row.title : '',
+        body: typeof row?.body === 'string' ? row.body : '',
+        kind,
+        linkUrl: typeof row?.link_url === 'string' && row.link_url.trim() ? row.link_url : null,
+        createdAt: typeof row?.created_at === 'string' ? row.created_at : new Date().toISOString(),
+        isRead: Boolean(row?.is_read),
+      };
+    });
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Mark notifications as read via Supabase RPC mark_notifications_read
+ */
+export const markNotificationsRead = async (ids: string[]): Promise<boolean> => {
+  if (ids.length === 0) return true;
+  const client = getSupabase();
+  if (!client) return false;
+
+  try {
+    const { error } = await client.rpc('mark_notifications_read', { p_ids: ids });
+    return !error;
+  } catch {
+    return false;
+  }
+};
+
 

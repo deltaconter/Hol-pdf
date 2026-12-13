@@ -40,7 +40,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
       icon: Layers,
       iconColor: 'bg-blue-600',
       details:
-        "Pour chaque document : titre, nombre de pages, page de lecture, progression, favori et date de dernière lecture, enregistrés dans votre espace privé. Le contenu de vos PDF (pages et texte) reste enregistré sur votre appareil et n'est pas envoyé à nos serveurs, sauf pour la fonction « Ask the Book » décrite ci-dessous. Nous comptons aussi le nombre de questions posées chaque jour à « Ask the Book » afin d'appliquer la limite quotidienne.",
+        "Pour chaque document : titre, nombre de pages, page de lecture, progression, favori et date de dernière lecture, enregistrés dans votre espace privé. Le contenu de vos PDF (pages et texte) reste enregistré sur votre appareil et n'est pas envoyé à nos serveurs, sauf pour la fonction « Ask the Book » décrite ci-dessous. Nous comptons aussi le nombre de questions posées chaque jour à « Ask the Book » afin d'appliquer la limite quotidienne. Nous enregistrons aussi les annonces de l'équipe que vous avez lues, pour ne plus vous les présenter comme nouvelles.",
     },
     {
       id: 'ask_book',
@@ -59,6 +59,15 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
       iconColor: 'bg-emerald-500',
       details:
         "Utilisées pour adapter l'affichage (mode sombre, taille d'écran). Les voix de lecture sont celles fournies par votre appareil et votre navigateur. Pour afficher le bouton « Se connecter avec Google », l'app charge un script fourni par Google sur l'écran de connexion.",
+    },
+    {
+      id: 'contact',
+      title: 'Messages de contact',
+      subtitle: 'Nom, e-mail et message du formulaire',
+      icon: Mail,
+      iconColor: 'bg-blue-600',
+      details:
+        'Si vous nous écrivez avec le formulaire de contact, nous recevons votre nom (facultatif), votre adresse e-mail et votre message, uniquement pour vous répondre.',
     },
     ...(PREMIUM_ENABLED
       ? [
@@ -108,7 +117,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
                 Politique de confidentialité
               </h1>
               <p className="text-[11px] text-slate-400 mt-0.5">
-                Dernière mise à jour : 11 décembre 2026
+                Dernière mise à jour : 13 décembre 2026
               </p>
             </div>
           </div>
@@ -200,7 +209,7 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
             <div className="space-y-1">
               <h2 className="text-xs font-bold text-white">Partage des informations</h2>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Nous ne vendons pas vos informations personnelles. Pour faire fonctionner le service, nous faisons appel à : Supabase (comptes et base de données), Vercel (hébergement du site et du serveur) et Google (connexion avec Google si vous la choisissez, et Gemini pour répondre à vos questions dans « Ask the Book »)
+                Nous ne vendons pas vos informations personnelles. Pour faire fonctionner le service, nous faisons appel à : Supabase (comptes et base de données), Vercel (hébergement du site et du serveur), Google (connexion avec Google si vous la choisissez, et Gemini pour répondre à vos questions dans « Ask the Book ») et FormSubmit (transmission des messages du formulaire de contact)
                 {PREMIUM_ENABLED ? ', ainsi qu’à des prestataires de paiement.' : '.'}{' '}
                 Certains de ces prestataires peuvent traiter des données hors de votre pays.
               </p>

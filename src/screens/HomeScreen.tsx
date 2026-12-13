@@ -4,8 +4,10 @@ import { HolPdfLogo } from '../components/HolPdfLogo';
 import { Navigation } from '../components/Navigation';
 import { PwaInstallBanner } from '../components/pwa/PwaInstallBanner';
 import { AdSenseBanner } from '../components/ads/AdSenseBanner';
+import { NotificationsPanel } from '../components/NotificationsPanel';
 import { DocumentItem, AppScreen, UserProfile } from '../types';
 import { PREMIUM_ENABLED } from '../config';
+import { useNotifications } from '../utils/useNotifications';
 
 interface HomeScreenProps {
   documents: DocumentItem[];
@@ -34,7 +36,16 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeMenuDocId, setActiveMenuDocId] = useState<string | null>(null);
-  const [showNotificationToast, setShowNotificationToast] = useState(false);
+  const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
+
+  const {
+    items: notifications,
+    unreadCount,
+    loading: notificationsLoading,
+    refresh: refreshNotifications,
+    markRead: markNotificationsRead,
+    markAllRead: markAllNotificationsRead,
+  } = useNotifications();
 
   const filteredDocs = documents.filter(
     (doc) =>
@@ -89,12 +100,23 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <div className="flex items-center gap-3">
               {/* Notification Bell */}
               <button
-                onClick={() => setShowNotificationToast(!showNotificationToast)}
+                onClick={() => {
+                  setIsNotificationsOpen(true);
+                  void refreshNotifications();
+                }}
                 className="relative p-2 rounded-full bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors shadow-xs"
-                aria-label="Notifications"
+                aria-label={
+                  unreadCount > 0
+                    ? `Notifications (${unreadCount} non lue${unreadCount > 1 ? 's' : ''})`
+                    : 'Notifications (0 non lue)'
+                }
               >
                 <Bell size={18} />
-                <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-rose-500 animate-pulse"></span>
+                {unreadCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold leading-none flex items-center justify-center shadow-xs">
+                    {unreadCount > 9 ? '9+' : unreadCount}
+                  </span>
+                )}
               </button>
 
               {/* Profile Avatar */}
@@ -122,20 +144,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </div>
           </div>
 
-        {/* Notification alert toast */}
-        {showNotificationToast && (
-          <div className="p-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/90 border border-indigo-200 dark:border-indigo-700/60 text-xs flex items-center justify-between animate-fadeIn text-indigo-950 dark:text-indigo-200 shadow-xs">
-            <span>
-              🎙️ La voix de synthèse <strong>Lucie</strong> a été mise à jour en haute fidélité.
-            </span>
-            <button
-              onClick={() => setShowNotificationToast(false)}
-              className="text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white text-[11px] ml-2"
-            >
-              Fermer
-            </button>
-          </div>
-        )}
 
         {/* PWA Install In-App Banner */}
         <PwaInstallBanner className="mb-1" />
@@ -421,6 +429,16 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         currentScreen="home"
         onNavigate={onNavigate}
         onOpenUpload={onOpenUpload}
+      />
+
+      {/* Notifications Overlay Panel */}
+      <NotificationsPanel
+        isOpen={isNotificationsOpen}
+        items={notifications}
+        loading={notificationsLoading}
+        onClose={() => setIsNotificationsOpen(false)}
+        onMarkRead={markNotificationsRead}
+        onMarkAllRead={markAllNotificationsRead}
       />
     </div>
   );

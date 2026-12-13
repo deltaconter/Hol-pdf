@@ -91,3 +91,14 @@ export interface UserProfile {
     weeklyStreak: number;
   };
 }
+
+export interface NotificationItem {
+  id: string;
+  title: string;
+  body: string;
+  kind: 'info' | 'update' | 'tip' | 'alert';
+  linkUrl: string | null;
+  createdAt: string;
+  isRead: boolean;
+}
+
