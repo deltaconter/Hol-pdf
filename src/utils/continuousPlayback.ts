@@ -1,44 +1,128 @@
 import { VoiceOption, DocumentItem } from '../types';
 import { getDocumentPageContent } from './documentPages';
 import { getVoiceOptions, getDefaultVoiceOption } from './browserVoices';
-import { speakChunked, SpeechChunkHandle } from './speechText';
 import { loadStoredProfile } from './profileStorage';
+import { BrowserEngine } from './tts/BrowserEngine';
+import type { TTSEngine, TTSErrorCode } from './tts/engine';
+import {
+  computeParagraphTransitionDelayMs,
+  detectMarginSkipReason,
+  getNaturalReadingConfig,
+  mergeNaturalReadingConfig,
+  NaturalReadingConfig,
+  ParagraphReadingPlan,
+  planParagraphForReading,
+} from './reading';
+
+export type PlaybackStatus =
+  | 'idle'
+  | 'loading'
+  | 'playing'
+  | 'paused'
+  | 'stopped'
+  | 'error'
+  | 'completed';
+
+export interface ContinuousPlaybackError {
+  code: TTSErrorCode;
+  message: string;
+  recoverable: boolean;
+}
+
+export interface PendingAdvance {
+  fromPage: number;
+  fromParagraphIndex: number;
+  targetPage: number;
+  targetParagraphIndex: number;
+  pageChanged: boolean;
+}
 
 export interface ContinuousPlaybackState {
+  status: PlaybackStatus;
   isPlaying: boolean;
   isPaused: boolean;
+  sessionId: number;
+  documentId: string | null;
   page: number;
   paragraphIndex: number;
+  fragmentIndex: number;
   totalParagraphs: number;
   totalPages: number;
   speed: number;
   progressPercent: number;
+  error: ContinuousPlaybackError | null;
 }
 
 type PlaybackListener = (state: ContinuousPlaybackState) => void;
 
-class ContinuousPlaybackEngine {
+const INTERRUPTED_MESSAGE = 'La lecture vocale a été interrompue.';
+
+export class ContinuousPlaybackEngine {
+  private engine: TTSEngine;
   private document: DocumentItem | null = null;
   private totalPages = 28;
   private currentPage = 1;
   private currentParagraphIndex = 0;
+  private currentFragmentIndex = 0;
   private voice: VoiceOption | null = null;
   private speed = 1.15;
   private volume = 0.85;
 
-  private isPlaying = false;
-  private isPaused = false;
-  private activeSpeechHandle: SpeechChunkHandle | null = null;
+  private status: PlaybackStatus = 'idle';
+  private error: ContinuousPlaybackError | null = null;
+
+  private sessionCounter = 0;
+  private activeSessionId = 0;
+  private fragmentSeq = 0;
+  private activeFragmentId = '';
+  private fragmentSettled = false;
+  private engineStartedForCurrentFragment = false;
+
+  private pendingAdvance: PendingAdvance | null = null;
+  private needsRestartOnResume = false;
+  private readingConfigOverrides?: Partial<NaturalReadingConfig>;
+  private currentPlan: ParagraphReadingPlan | null = null;
 
   private listeners: PlaybackListener[] = [];
-  private fallbackTimer: number | null = null;
-  private nextParagraphTimer: number | null = null;
-  private speechCheckInterval: number | null = null;
+  private startTimer: ReturnType<typeof setTimeout> | null = null;
+  private nextParagraphTimer: ReturnType<typeof setTimeout> | null = null;
+  private speechCheckInterval: ReturnType<typeof setInterval> | null = null;
   private onPageChangedExternal?: (page: number) => void;
 
   private isAdvancing = false;
 
-  public subscribe(fn: PlaybackListener) {
+  constructor(engine?: TTSEngine, options?: { readingConfig?: Partial<NaturalReadingConfig> }) {
+    this.engine = engine || new BrowserEngine();
+    this.readingConfigOverrides = options?.readingConfig;
+  }
+
+  public setReadingConfig(overrides?: Partial<NaturalReadingConfig>): void {
+    this.readingConfigOverrides = overrides;
+    this.currentPlan = null;
+  }
+
+  public getCurrentPlan(): ParagraphReadingPlan | null {
+    return this.currentPlan;
+  }
+
+  private getResolvedReadingConfig(): NaturalReadingConfig {
+    return mergeNaturalReadingConfig(getNaturalReadingConfig(), this.readingConfigOverrides);
+  }
+
+  public setEngine(nextEngine: TTSEngine): void {
+    const previousEngine = this.engine;
+    this.invalidateActiveSession();
+    this.stopWatchdog();
+    if (previousEngine && previousEngine !== nextEngine) {
+      previousEngine.dispose();
+    }
+    this.engine = nextEngine;
+    this.status = 'stopped';
+    this.error = null;
+    this.notify();
+  }
+
+  public subscribe(fn: PlaybackListener): () => void {
     this.listeners.push(fn);
     fn(this.getState());
     return () => {
@@ -46,8 +130,13 @@ class ContinuousPlaybackEngine {
     };
   }
 
-  public setPageChangeCallback(fn: (page: number) => void) {
+  public setPageChangeCallback(fn?: (page: number) => void): () => void {
     this.onPageChangedExternal = fn;
+    return () => {
+      if (this.onPageChangedExternal === fn) {
+        this.onPageChangedExternal = undefined;
+      }
+    };
   }
 
   public getState(): ContinuousPlaybackState {
@@ -63,15 +152,25 @@ class ContinuousPlaybackEngine {
       Math.round((this.currentPage - 1 + inPageFraction) * pageWeight)
     );
 
+    // isPlaying is true only when actively speaking or paused inside an active playback session
+    // Never true while status === 'loading' or 'error'.
+    const isPlaying = this.status === 'playing' || this.status === 'paused';
+    const isPaused = this.status === 'paused';
+
     return {
-      isPlaying: this.isPlaying,
-      isPaused: this.isPaused,
+      status: this.status,
+      isPlaying,
+      isPaused,
+      sessionId: this.activeSessionId,
+      documentId: this.document ? this.document.id : null,
       page: this.currentPage,
       paragraphIndex: this.currentParagraphIndex,
+      fragmentIndex: this.currentFragmentIndex,
       totalParagraphs: totalParas,
       totalPages: this.totalPages,
       speed: this.speed,
       progressPercent,
+      error: this.error,
     };
   }
 
@@ -87,33 +186,33 @@ class ContinuousPlaybackEngine {
   }
 
   private clearTimers() {
-    if (this.fallbackTimer) {
-      clearTimeout(this.fallbackTimer);
-      this.fallbackTimer = null;
+    if (this.startTimer !== null) {
+      clearTimeout(this.startTimer);
+      this.startTimer = null;
     }
-    if (this.nextParagraphTimer) {
+    if (this.nextParagraphTimer !== null) {
       clearTimeout(this.nextParagraphTimer);
       this.nextParagraphTimer = null;
     }
   }
 
-  private cancelSpeechSynthesisSafely() {
-    if (this.activeSpeechHandle) {
-      this.activeSpeechHandle.cancel();
-      this.activeSpeechHandle = null;
-      return;
-    }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch (e) {
-        console.warn('speechSynthesis.cancel failed:', e);
-      }
-    }
+  private invalidateActiveSession(): number {
+    this.sessionCounter += 1;
+    this.activeSessionId = this.sessionCounter;
+    this.activeFragmentId = '';
+    this.fragmentSettled = false;
+    this.isAdvancing = false;
+    this.engineStartedForCurrentFragment = false;
+    this.pendingAdvance = null;
+    this.needsRestartOnResume = false;
+    this.currentPlan = null;
+    this.clearTimers();
+    this.engine.stop();
+    return this.activeSessionId;
   }
 
   /**
-   * Synchronizes active voice with user profile if it was updated in the selector
+   * Synchronizes active voice with stored user profile when needed.
    */
   private syncVoiceFromProfile() {
     try {
@@ -122,15 +221,30 @@ class ContinuousPlaybackEngine {
       if (profile?.currentVoiceId) {
         if (!this.voice || this.voice.id !== profile.currentVoiceId) {
           const matched = options.find((v) => v.id === profile.currentVoiceId);
-          this.voice = matched || getDefaultVoiceOption();
+          if (matched) {
+            this.voice = matched;
+          } else if (!this.voice) {
+            this.voice = getDefaultVoiceOption();
+          }
         }
       } else if (!this.voice || this.voice.id === 'default') {
-        this.voice = getDefaultVoiceOption();
+        if (!this.voice) {
+          this.voice = getDefaultVoiceOption();
+        }
       }
     } catch {
       if (!this.voice) {
         this.voice = getDefaultVoiceOption();
       }
+    }
+  }
+
+  private applyPendingAdvance(pending: PendingAdvance) {
+    this.currentPage = pending.targetPage;
+    this.currentParagraphIndex = pending.targetParagraphIndex;
+    this.currentFragmentIndex = 0;
+    if (pending.pageChanged) {
+      this.onPageChangedExternal?.(this.currentPage);
     }
   }
 
@@ -140,9 +254,62 @@ class ContinuousPlaybackEngine {
   public setVoice(voice: VoiceOption) {
     const previousVoiceId = this.voice?.id;
     this.voice = voice;
-    if (this.isPlaying && previousVoiceId !== voice.id) {
-      this.speakCurrent();
+
+    if (previousVoiceId === voice.id) {
+      return;
     }
+
+    if (this.status === 'paused') {
+      // Preserve position & pendingAdvance while paused; restart cleanly on next resume()
+      if (!this.pendingAdvance && this.engineStartedForCurrentFragment) {
+        this.needsRestartOnResume = true;
+        this.engineStartedForCurrentFragment = false;
+        this.engine.stop();
+      }
+      this.notify();
+      return;
+    }
+
+    if (this.status === 'playing' || this.status === 'loading') {
+      const pending = this.pendingAdvance;
+      if (pending) {
+        // Previous paragraph already finished: commit transition to next paragraph/page instead of repeating
+        const newSessionId = this.invalidateActiveSession();
+        this.applyPendingAdvance(pending);
+        this.error = null;
+        this.status = 'loading';
+        this.notify();
+        this.scheduleStartCurrent(newSessionId, 0, 50);
+        return;
+      }
+
+      const preservedFragment = this.currentFragmentIndex;
+      const newSessionId = this.invalidateActiveSession();
+      this.error = null;
+      this.status = 'loading';
+      this.notify();
+
+      this.scheduleStartCurrent(newSessionId, preservedFragment, 50);
+    } else {
+      this.notify();
+    }
+  }
+
+  private scheduleStartCurrent(
+    expectedSessionId: number,
+    startFragmentIndex: number,
+    delayMs: number = 50
+  ) {
+    this.clearTimers();
+    this.startTimer = setTimeout(() => {
+      this.startTimer = null;
+      if (
+        expectedSessionId === this.activeSessionId &&
+        (this.status === 'loading' || this.status === 'playing')
+      ) {
+        this.speakCurrent(startFragmentIndex, expectedSessionId);
+      }
+    }, delayMs);
   }
 
   /**
@@ -156,8 +323,8 @@ class ContinuousPlaybackEngine {
     speed: number = 1.15,
     volume: number = 0.85
   ) {
-    this.clearTimers();
-    this.cancelSpeechSynthesisSafely();
+    const newSessionId = this.invalidateActiveSession();
+    this.stopWatchdog();
 
     this.document = document;
     this.totalPages = document.pagesCount || 28;
@@ -165,27 +332,73 @@ class ContinuousPlaybackEngine {
     this.syncVoiceFromProfile();
 
     this.speed = speed;
-    this.volume = volume;
+    this.volume = Math.max(0, Math.min(1, volume));
     this.currentPage = Math.max(1, Math.min(page, this.totalPages));
     this.currentParagraphIndex = Math.max(0, paragraphIdx);
+    this.currentFragmentIndex = 0;
 
-    this.isPlaying = true;
-    this.isPaused = false;
-    this.isAdvancing = false;
+    this.error = null;
+    this.status = 'loading';
+    this.notify();
 
     this.startWatchdog();
+    this.scheduleStartCurrent(newSessionId, 0, 50);
+  }
 
-    setTimeout(() => {
-      if (this.isPlaying && !this.isPaused) {
-        this.speakCurrent();
-      }
-    }, 50);
+  /**
+   * Retry speaking from the exact page, paragraph, and confirmed/interrupted fragment
+   */
+  public retry() {
+    if (!this.document) return;
+
+    const pending = this.pendingAdvance;
+    const resumeFragment = pending ? 0 : this.currentFragmentIndex;
+    const newSessionId = this.invalidateActiveSession();
+    if (pending) {
+      this.applyPendingAdvance(pending);
+    }
+
+    this.stopWatchdog();
+    this.error = null;
+    this.status = 'loading';
+    this.notify();
+
+    this.startWatchdog();
+    this.scheduleStartCurrent(newSessionId, resumeFragment, 50);
   }
 
   public setSpeed(newSpeed: number) {
+    if (this.speed === newSpeed) return;
     this.speed = newSpeed;
-    if (this.isPlaying && !this.isPaused) {
-      this.speakCurrent();
+
+    if (this.status === 'paused') {
+      if (!this.pendingAdvance && this.engineStartedForCurrentFragment) {
+        this.needsRestartOnResume = true;
+        this.engineStartedForCurrentFragment = false;
+        this.engine.stop();
+      }
+      this.notify();
+      return;
+    }
+
+    if (this.status === 'playing' || this.status === 'loading') {
+      const pending = this.pendingAdvance;
+      if (pending) {
+        const newSessionId = this.invalidateActiveSession();
+        this.applyPendingAdvance(pending);
+        this.error = null;
+        this.status = 'loading';
+        this.notify();
+        this.scheduleStartCurrent(newSessionId, 0, 50);
+        return;
+      }
+
+      const preservedFragment = this.currentFragmentIndex;
+      const newSessionId = this.invalidateActiveSession();
+      this.error = null;
+      this.status = 'loading';
+      this.notify();
+      this.scheduleStartCurrent(newSessionId, preservedFragment, 50);
     } else {
       this.notify();
     }
@@ -197,23 +410,30 @@ class ContinuousPlaybackEngine {
   }
 
   public jumpToPage(page: number, paragraphIdx: number = 0) {
+    if (!this.document) return;
     if (page < 1 || page > this.totalPages) return;
-    this.clearTimers();
-    this.cancelSpeechSynthesisSafely();
+
+    const wasActive = this.status === 'playing' || this.status === 'loading';
+    const wasPaused = this.status === 'paused';
+    const newSessionId = this.invalidateActiveSession();
 
     this.currentPage = page;
-    this.currentParagraphIndex = paragraphIdx;
-
-    this.isAdvancing = false;
+    this.currentParagraphIndex = Math.max(0, paragraphIdx);
+    this.currentFragmentIndex = 0;
+    this.error = null;
     this.onPageChangedExternal?.(page);
 
-    if (this.isPlaying && !this.isPaused) {
-      setTimeout(() => {
-        if (this.isPlaying && !this.isPaused) {
-          this.speakCurrent();
-        }
-      }, 50);
+    if (wasActive) {
+      this.status = 'loading';
+      this.notify();
+      this.scheduleStartCurrent(newSessionId, 0, 50);
+    } else if (wasPaused) {
+      this.status = 'paused';
+      this.notify();
     } else {
+      if (this.status === 'error') {
+        this.status = 'idle';
+      }
       this.notify();
     }
   }
@@ -222,52 +442,83 @@ class ContinuousPlaybackEngine {
     if (!this.document) return;
     const pageContent = getDocumentPageContent(this.document, this.currentPage);
     if (idx >= 0 && idx < pageContent.paragraphs.length) {
-      this.clearTimers();
-      this.cancelSpeechSynthesisSafely();
-
-      this.currentParagraphIndex = idx;
-      this.isAdvancing = false;
-
-      if (this.isPlaying && !this.isPaused) {
-        setTimeout(() => {
-          if (this.isPlaying && !this.isPaused) {
-            this.speakCurrent();
-          }
-        }, 50);
-      } else {
-        const activeVoice = this.voice || getDefaultVoiceOption();
-        this.start(this.document, activeVoice, this.currentPage, idx, this.speed, this.volume);
-      }
+      this.start(
+        this.document,
+        this.voice || getDefaultVoiceOption(),
+        this.currentPage,
+        idx,
+        this.speed,
+        this.volume
+      );
     }
   }
 
   public nextParagraph() {
     if (!this.document) return;
-    const pageContent = getDocumentPageContent(this.document, this.currentPage);
-    if (this.currentParagraphIndex + 1 < pageContent.paragraphs.length) {
-      this.jumpToParagraph(this.currentParagraphIndex + 1);
-    } else if (this.currentPage < this.totalPages) {
-      this.jumpToPage(this.currentPage + 1, 0);
+    const basePage = this.pendingAdvance ? this.pendingAdvance.targetPage : this.currentPage;
+    const baseParagraph = this.pendingAdvance
+      ? this.pendingAdvance.targetParagraphIndex
+      : this.currentParagraphIndex;
+
+    const pageContent = getDocumentPageContent(this.document, basePage);
+    if (this.pendingAdvance) {
+      this.jumpToPage(basePage, baseParagraph);
+      return;
+    }
+
+    if (baseParagraph + 1 < pageContent.paragraphs.length) {
+      this.jumpToParagraph(baseParagraph + 1);
+    } else if (basePage < this.totalPages) {
+      const wasActive = this.status === 'playing' || this.status === 'loading';
+      if (wasActive) {
+        this.jumpToPage(basePage + 1, 0);
+      } else {
+        this.start(
+          this.document,
+          this.voice || getDefaultVoiceOption(),
+          basePage + 1,
+          0,
+          this.speed,
+          this.volume
+        );
+      }
     }
   }
 
   public previousParagraph() {
+    if (!this.document) return;
     if (this.currentParagraphIndex > 0) {
       this.jumpToParagraph(this.currentParagraphIndex - 1);
     } else if (this.currentPage > 1) {
       const prevPage = this.currentPage - 1;
-      const prevContent = getDocumentPageContent(this.document!, prevPage);
-      this.jumpToPage(prevPage, Math.max(0, prevContent.paragraphs.length - 1));
+      const prevContent = getDocumentPageContent(this.document, prevPage);
+      const targetIdx = Math.max(0, prevContent.paragraphs.length - 1);
+      const wasActive = this.status === 'playing' || this.status === 'loading';
+      if (wasActive) {
+        this.jumpToPage(prevPage, targetIdx);
+      } else {
+        this.start(
+          this.document,
+          this.voice || getDefaultVoiceOption(),
+          prevPage,
+          targetIdx,
+          this.speed,
+          this.volume
+        );
+      }
     }
   }
 
   public togglePlayPause() {
-    if (this.isPlaying) {
-      if (this.isPaused) {
-        this.resume();
-      } else {
-        this.pause();
-      }
+    if (this.status === 'error') {
+      this.retry();
+      return;
+    }
+
+    if (this.status === 'paused') {
+      this.resume();
+    } else if (this.status === 'playing' || this.status === 'loading') {
+      this.pause();
     } else if (this.document) {
       this.start(
         this.document,
@@ -281,224 +532,395 @@ class ContinuousPlaybackEngine {
   }
 
   public pause() {
+    if (this.status !== 'playing' && this.status !== 'loading') return;
+
     this.clearTimers();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.pause();
-      } catch (e) {
-        console.warn('speechSynthesis pause failed:', e);
-      }
+    this.isAdvancing = false;
+    this.status = 'paused';
+    this.stopWatchdog();
+
+    // Do not call engine.pause() if we are only holding a pendingAdvance between paragraphs
+    if (!this.pendingAdvance && this.engineStartedForCurrentFragment) {
+      this.engine.pause();
     }
-    this.isPaused = true;
+
     this.notify();
   }
 
   public resume() {
-    if (this.isPaused) {
-      this.isPaused = false;
-      this.isPlaying = true;
+    if (this.status !== 'paused' || !this.document) return;
 
-      if (
-        typeof window !== 'undefined' &&
-        'speechSynthesis' in window &&
-        window.speechSynthesis.paused
-      ) {
-        try {
-          window.speechSynthesis.resume();
-          this.notify();
-          return;
-        } catch {
-          // fallback to speaking current
-        }
-      }
-      this.speakCurrent();
+    this.error = null;
+    this.startWatchdog();
+
+    if (this.pendingAdvance) {
+      const pending = this.pendingAdvance;
+      this.pendingAdvance = null;
+      this.isAdvancing = false;
+      this.engineStartedForCurrentFragment = false;
+      this.needsRestartOnResume = false;
+      this.applyPendingAdvance(pending);
+      this.status = 'loading';
+      this.notify();
+      this.speakCurrent(0, this.activeSessionId);
+      return;
     }
+
+    if (this.engineStartedForCurrentFragment && !this.needsRestartOnResume) {
+      this.status = 'playing';
+      this.notify();
+      this.engine.resume();
+      return;
+    }
+
+    // Paused during loading, after voice/speed change, or after paused-state interruption
+    this.needsRestartOnResume = false;
+    this.status = 'loading';
+    this.notify();
+    this.speakCurrent(this.currentFragmentIndex, this.activeSessionId);
   }
 
   public stop() {
-    this.clearTimers();
+    this.invalidateActiveSession();
     this.stopWatchdog();
-    this.cancelSpeechSynthesisSafely();
-    this.isPlaying = false;
-    this.isPaused = false;
-    this.isAdvancing = false;
+    this.error = null;
+    this.currentFragmentIndex = 0;
+    this.status = 'stopped';
+    this.notify();
+  }
+
+  public dispose() {
+    this.invalidateActiveSession();
+    this.stopWatchdog();
+    this.engine.dispose();
+    this.listeners = [];
+    this.onPageChangedExternal = undefined;
+    this.document = null;
+    this.status = 'idle';
+    this.error = null;
+  }
+
+  private findNextReadablePage(fromPageExclusive: number): number | null {
+    if (!this.document) return null;
+    const resolvedConfig = this.getResolvedReadingConfig();
+    let nextPage = fromPageExclusive + 1;
+    while (nextPage <= this.totalPages) {
+      const nextContent = getDocumentPageContent(this.document, nextPage);
+      if (nextContent && !nextContent.hasNoText && nextContent.paragraphs.length > 0) {
+        const hasSpeakable = nextContent.paragraphs.some(
+          (_, idx) => !detectMarginSkipReason(this.document!, nextPage, idx, nextContent, resolvedConfig)
+        );
+        if (hasSpeakable) {
+          return nextPage;
+        }
+      }
+      nextPage += 1;
+    }
+    return null;
+  }
+
+  private computeNextAdvanceTarget(): PendingAdvance | null {
+    if (!this.document) return null;
+    const resolvedConfig = this.getResolvedReadingConfig();
+    const pageContent = getDocumentPageContent(this.document, this.currentPage);
+    const paragraphs = pageContent.paragraphs;
+
+    for (let idx = this.currentParagraphIndex + 1; idx < paragraphs.length; idx++) {
+      if (!detectMarginSkipReason(this.document, this.currentPage, idx, pageContent, resolvedConfig)) {
+        return {
+          fromPage: this.currentPage,
+          fromParagraphIndex: this.currentParagraphIndex,
+          targetPage: this.currentPage,
+          targetParagraphIndex: idx,
+          pageChanged: false,
+        };
+      }
+    }
+
+    if (this.currentPage < this.totalPages) {
+      const nextPage = this.findNextReadablePage(this.currentPage);
+      if (nextPage !== null) {
+        const nextContent = getDocumentPageContent(this.document, nextPage);
+        const firstIdx = nextContent.paragraphs.findIndex(
+          (_, idx) => !detectMarginSkipReason(this.document!, nextPage, idx, nextContent, resolvedConfig)
+        );
+        if (firstIdx >= 0) {
+          return {
+            fromPage: this.currentPage,
+            fromParagraphIndex: this.currentParagraphIndex,
+            targetPage: nextPage,
+            targetParagraphIndex: firstIdx,
+            pageChanged: true,
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private completePlayback() {
+    this.invalidateActiveSession();
+    this.stopWatchdog();
+    this.error = null;
+    this.currentFragmentIndex = 0;
+    this.status = 'completed';
     this.notify();
   }
 
   /**
-   * Safe paragraph advance routine with anti-cascade guards,
-   * automatically skipping empty pages and pages marked with hasNoText.
+   * Safe paragraph advance routine triggered ONLY on real engine completion confirmation.
    */
-  private advanceToNextParagraph() {
-    if (this.isAdvancing || !this.isPlaying || this.isPaused) return;
+  private advanceToNextParagraph(expectedSessionId: number) {
+    if (expectedSessionId !== this.activeSessionId || this.isAdvancing) {
+      return;
+    }
+
+    if (this.status !== 'playing' && this.status !== 'loading' && this.status !== 'paused') {
+      return;
+    }
+
+    const target = this.computeNextAdvanceTarget();
+    if (!target || !this.document) {
+      this.completePlayback();
+      return;
+    }
+
+    const resolvedConfig = this.getResolvedReadingConfig();
+    const activeVoice = this.voice || getDefaultVoiceOption();
+    const toPlan = planParagraphForReading(
+      this.document,
+      target.targetPage,
+      target.targetParagraphIndex,
+      {
+        language: activeVoice.language || 'fr-FR',
+        engineProfile: this.engine.type,
+        speed: this.speed,
+        config: resolvedConfig,
+      }
+    );
+    const transitionDelayMs = computeParagraphTransitionDelayMs({
+      fromPlan: this.currentPlan,
+      toPlan,
+      pageChanged: target.pageChanged,
+      speed: this.speed,
+      config: resolvedConfig,
+    });
+
+    this.pendingAdvance = target;
+
+    // If paused when the paragraph finished, hold the confirmed transition until resume()
+    if (this.status === 'paused') {
+      this.isAdvancing = false;
+      this.clearTimers();
+      this.notify();
+      return;
+    }
+
     this.isAdvancing = true;
     this.clearTimers();
-    this.cancelSpeechSynthesisSafely();
 
     this.nextParagraphTimer = setTimeout(() => {
+      this.nextParagraphTimer = null;
       this.isAdvancing = false;
-      if (!this.isPlaying || this.isPaused || !this.document) return;
 
-      const pageContent = getDocumentPageContent(this.document, this.currentPage);
-      const paragraphs = pageContent.paragraphs;
-
-      if (this.currentParagraphIndex + 1 < paragraphs.length) {
-        // Next paragraph on the same page
-        this.currentParagraphIndex += 1;
-        this.speakCurrent();
-      } else if (this.currentPage < this.totalPages) {
-        // Continuous page transition: find next page that has exploitable text
-        let nextPage = this.currentPage + 1;
-        while (nextPage <= this.totalPages) {
-          const nextContent = getDocumentPageContent(this.document, nextPage);
-          if (nextContent && !nextContent.hasNoText && nextContent.paragraphs.length > 0) {
-            break;
-          }
-          nextPage++;
-        }
-
-        if (nextPage <= this.totalPages) {
-          this.currentPage = nextPage;
-          this.currentParagraphIndex = 0;
-          this.onPageChangedExternal?.(this.currentPage);
-          this.notify();
-          this.speakCurrent();
-        } else {
-          // End of document
-          this.stop();
-        }
-      } else {
-        // End of document
-        this.stop();
+      if (
+        expectedSessionId !== this.activeSessionId ||
+        (this.status !== 'playing' && this.status !== 'loading') ||
+        !this.document
+      ) {
+        return;
       }
-    }, 280) as unknown as number;
+
+      const pending = this.pendingAdvance;
+      if (!pending) return;
+
+      this.pendingAdvance = null;
+      this.applyPendingAdvance(pending);
+      this.status = 'loading';
+      this.notify();
+      this.speakCurrent(0, expectedSessionId);
+    }, transitionDelayMs);
   }
 
   /**
-   * Fallback to timed simulation when Web Speech synthesis fails or is blocked
+   * Core reading routine: Speaks current page & paragraph at startChunkIndex via TTSEngine.
    */
-  private fallbackToTimedSimulation(expectedSeconds: number) {
-    this.clearTimers();
-    this.cancelSpeechSynthesisSafely();
-
-    const durationMs = Math.max(3000, expectedSeconds * 1000);
-    this.fallbackTimer = setTimeout(() => {
-      if (this.isPlaying && !this.isPaused) {
-        this.advanceToNextParagraph();
-      }
-    }, durationMs) as unknown as number;
-  }
-
-  /**
-   * Core reading routine: Speaks current page & paragraph safely.
-   */
-  private async speakCurrent() {
-    this.clearTimers();
-    this.cancelSpeechSynthesisSafely();
+  private speakCurrent(startChunkIndex: number, expectedSessionId: number) {
+    if (expectedSessionId !== this.activeSessionId) return;
+    if (this.status !== 'loading' && this.status !== 'playing') return;
 
     if (!this.document) {
       this.stop();
       return;
     }
 
-    // Sync voice selection from local profile if changed in UI
-    this.syncVoiceFromProfile();
-
     const pageContent = getDocumentPageContent(this.document, this.currentPage);
     const paragraphs = pageContent.paragraphs;
 
     // Boundary check
     if (this.currentParagraphIndex >= paragraphs.length) {
-      if (this.currentPage < this.totalPages) {
-        let nextPage = this.currentPage + 1;
-        while (nextPage <= this.totalPages) {
-          const nextContent = getDocumentPageContent(this.document, nextPage);
-          if (nextContent && !nextContent.hasNoText && nextContent.paragraphs.length > 0) {
-            break;
-          }
-          nextPage++;
-        }
-
-        if (nextPage <= this.totalPages) {
-          this.currentPage = nextPage;
-          this.currentParagraphIndex = 0;
-          this.onPageChangedExternal?.(this.currentPage);
-          this.notify();
-          this.speakCurrent();
-          return;
-        } else {
-          this.stop();
-          return;
-        }
+      const target = this.computeNextAdvanceTarget();
+      if (target) {
+        this.applyPendingAdvance(target);
+        this.notify();
+        this.speakCurrent(0, expectedSessionId);
       } else {
-        this.stop();
-        return;
+        this.completePlayback();
       }
-    }
-
-    const paragraph = paragraphs[this.currentParagraphIndex];
-    const textToSpeak = paragraph?.text?.trim();
-
-    if (!textToSpeak) {
-      this.advanceToNextParagraph();
       return;
     }
 
+    const activeVoice = this.voice || getDefaultVoiceOption();
+    const resolvedConfig = this.getResolvedReadingConfig();
+    const plan = planParagraphForReading(
+      this.document,
+      this.currentPage,
+      this.currentParagraphIndex,
+      {
+        language: activeVoice.language || 'fr-FR',
+        engineProfile: this.engine.type,
+        speed: this.speed,
+        config: resolvedConfig,
+      }
+    );
+
+    if (plan.skipForSpeech || !plan.spokenText) {
+      const target = this.computeNextAdvanceTarget();
+      if (target) {
+        this.applyPendingAdvance(target);
+        this.notify();
+        this.speakCurrent(0, expectedSessionId);
+      } else {
+        this.completePlayback();
+      }
+      return;
+    }
+
+    this.currentPlan = plan;
+    this.currentFragmentIndex = Math.max(0, startChunkIndex);
+    this.status = 'loading';
     this.notify();
 
-    // Calculate reading duration estimate for logs / timed fallback
-    const wordCount = textToSpeak.split(/\s+/).filter(Boolean).length || 8;
-    const expectedSec = Math.max(2.8, wordCount / (2.2 * this.speed) + 0.6);
+    this.fragmentSeq += 1;
+    const fragmentId = `s${expectedSessionId}-p${this.currentPage}-i${this.currentParagraphIndex}-f${this.fragmentSeq}`;
+    this.activeFragmentId = fragmentId;
+    this.fragmentSettled = false;
+    this.engineStartedForCurrentFragment = true;
 
-    console.info('[lecture]', {
-      moteur: 'navigateur',
-      voiceId: this.voice?.id || 'standard',
-      caracteres: textToSpeak.length,
-      ms_synthese: 0,
-      duree_audio_ms: Math.round(expectedSec * 1000),
-      facteur_temps_reel: 0,
-    });
+    this.engine.play(
+      {
+        text: plan.spokenText,
+        voiceId: activeVoice.id,
+        voice: activeVoice,
+        language: activeVoice.language || 'fr-FR',
+        speed: this.speed,
+        volume: this.volume,
+        sessionId: expectedSessionId,
+        fragmentId,
+        startChunkIndex: this.currentFragmentIndex,
+        chunks: plan.segments.map((s) => s.spokenText),
+        chunkPausesMs: plan.segments.slice(0, -1).map((s) => s.recommendedExtraPauseMs),
+        naturalReading: resolvedConfig.enabled,
+      },
+      {
+        onStart: (info) => {
+          if (info.sessionId !== this.activeSessionId || info.fragmentId !== this.activeFragmentId) {
+            return;
+          }
+          if (this.status === 'loading') {
+            this.status = 'playing';
+            this.notify();
+          }
+        },
+        onProgress: (info) => {
+          if (info.sessionId !== this.activeSessionId || info.fragmentId !== this.activeFragmentId) {
+            return;
+          }
+          this.currentFragmentIndex = info.chunkIndex;
+          this.notify();
+        },
+        onEnd: (info) => {
+          if (
+            info.sessionId !== this.activeSessionId ||
+            info.fragmentId !== this.activeFragmentId ||
+            this.fragmentSettled
+          ) {
+            return;
+          }
+          if (
+            this.status !== 'playing' &&
+            this.status !== 'loading' &&
+            this.status !== 'paused'
+          ) {
+            return;
+          }
+          this.fragmentSettled = true;
+          this.engineStartedForCurrentFragment = false;
+          this.advanceToNextParagraph(expectedSessionId);
+        },
+        onError: (err, info) => {
+          if (
+            info.sessionId !== this.activeSessionId ||
+            info.fragmentId !== this.activeFragmentId ||
+            this.fragmentSettled
+          ) {
+            return;
+          }
+          if (
+            this.status !== 'playing' &&
+            this.status !== 'loading' &&
+            this.status !== 'paused'
+          ) {
+            return;
+          }
+          this.fragmentSettled = true;
+          this.engineStartedForCurrentFragment = false;
+          this.currentFragmentIndex = info.chunkIndex;
 
-    const activeVoice = this.voice || getDefaultVoiceOption();
-    this.activeSpeechHandle = speakChunked({
-      text: textToSpeak,
-      voice: activeVoice,
-      speed: this.speed,
-      volume: this.volume,
-      onEnd: () => {
-        this.activeSpeechHandle = null;
-        this.advanceToNextParagraph();
-      },
-      onError: (err) => {
-        this.activeSpeechHandle = null;
-        console.warn('SpeechSynthesis error:', err, '- using timed reading simulation');
-        this.fallbackToTimedSimulation(expectedSec);
-      },
-    });
+          // If interrupted/canceled while intentionally paused, stay paused at preserved fragment
+          if (this.status === 'paused' && (err.code === 'canceled' || err.code === 'interrupted')) {
+            this.needsRestartOnResume = true;
+            this.notify();
+            return;
+          }
+
+          this.clearTimers();
+          this.stopWatchdog();
+          this.engine.stop();
+          this.isAdvancing = false;
+          this.status = 'error';
+          this.error = {
+            code: err.code,
+            message: INTERRUPTED_MESSAGE,
+            recoverable: err.recoverable,
+          };
+          this.notify();
+        },
+      }
+    );
   }
 
   private startWatchdog() {
     this.stopWatchdog();
     this.speechCheckInterval = setInterval(() => {
-      if (
-        this.isPlaying &&
-        !this.isPaused &&
-        typeof window !== 'undefined' &&
-        'speechSynthesis' in window
-      ) {
-        if (window.speechSynthesis.paused) {
-          try {
+      if (this.status !== 'playing') return;
+      if (this.engine.type !== 'browser') return;
+
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          if (window.speechSynthesis.paused && window.speechSynthesis.speaking) {
             window.speechSynthesis.resume();
-          } catch {
-            // ignore
           }
+        } catch {
+          // ignore
         }
       }
-    }, 4000) as unknown as number;
+    }, 4000);
   }
 
   private stopWatchdog() {
-    if (this.speechCheckInterval) {
+    if (this.speechCheckInterval !== null) {
       clearInterval(this.speechCheckInterval);
       this.speechCheckInterval = null;
     }

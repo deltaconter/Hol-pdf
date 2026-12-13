@@ -22,8 +22,15 @@ import {
   Trees,
   Wind,
   MessageSquare,
+  AlertCircle,
+  Loader2,
 } from 'lucide-react';
-import { continuousPlayback, ContinuousPlaybackState } from '../utils/continuousPlayback';
+import {
+  continuousPlayback,
+  ContinuousPlaybackError,
+  ContinuousPlaybackState,
+  PlaybackStatus,
+} from '../utils/continuousPlayback';
 import { getDocumentPageContent } from '../utils/documentPages';
 import { soundscapeEngine, SoundscapeType, SOUNDSCAPE_OPTIONS } from '../utils/soundscapeEngine';
 import { SoundscapeModal } from '../components/SoundscapeModal';
@@ -87,10 +94,23 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
     );
   }
 
-  const [currentPage, setCurrentPage] = useState(document.progressPage || 1);
+  const [currentPage, setCurrentPage] = useState(() => {
+    const st = continuousPlayback.getState();
+    if (
+      st.documentId === document.id &&
+      (st.isPlaying || st.status === 'paused' || st.status === 'loading' || st.status === 'error')
+    ) {
+      return st.page;
+    }
+    return document.progressPage || 1;
+  });
   const totalPages = document.pagesCount || 28;
 
+  const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>(
+    () => continuousPlayback.getState().status
+  );
   const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackError, setPlaybackError] = useState<ContinuousPlaybackError | null>(null);
   const [currentParagraphIndex, setCurrentParagraphIndex] = useState(0);
   const [speed, setSpeed] = useState(1.15);
   const [volume, setVolume] = useState(85);
@@ -119,7 +139,7 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
   }, [currentPage]);
 
   useEffect(() => {
-    continuousPlayback.setPageChangeCallback((newPage) => {
+    const clearPageCallback = continuousPlayback.setPageChangeCallback((newPage) => {
       setCurrentPage(newPage);
       onUpdateProgressPage?.(newPage);
       setTransitionMessage(`Page ${newPage} enchaînée sans pause`);
@@ -127,24 +147,45 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
     });
 
     const unsubscribe = continuousPlayback.subscribe((state: ContinuousPlaybackState) => {
-      setIsPlaying(state.isPlaying && !state.isPaused);
+      const isForThisDoc = !state.documentId || state.documentId === document.id;
+      if (!isForThisDoc) return;
+
+      setPlaybackStatus(state.status);
+      setIsPlaying(state.status === 'playing');
+      setPlaybackError(state.status === 'error' ? state.error : null);
       setCurrentParagraphIndex(state.paragraphIndex);
       setSpeed(state.speed);
       setProgressPercent(state.progressPercent);
 
-      if (state.isPlaying && state.page !== currentPageRef.current) {
+      if (
+        (state.isPlaying || state.status === 'loading' || state.status === 'error') &&
+        state.page !== currentPageRef.current
+      ) {
         setCurrentPage(state.page);
         onUpdateProgressPage?.(state.page);
       }
     });
 
-    // Start playback immediately if idle
     const st = continuousPlayback.getState();
-    if (!st.isPlaying) {
-      continuousPlayback.start(document, currentVoice, currentPageRef.current, 0, speed, volume / 100);
+    const sameDocActive =
+      st.documentId === document.id &&
+      (st.isPlaying || st.status === 'paused' || st.status === 'loading' || st.status === 'error');
+
+    if (sameDocActive) {
+      continuousPlayback.setVoice(currentVoice);
+    } else {
+      continuousPlayback.start(
+        document,
+        currentVoice,
+        currentPageRef.current,
+        0,
+        speed,
+        volume / 100
+      );
     }
 
     return () => {
+      clearPageCallback();
       unsubscribe();
     };
   }, [document.id, currentVoice.id, onUpdateProgressPage]);
@@ -443,6 +484,36 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
             </div>
           </div>
 
+          {/* Discrete synthesis interruption notice */}
+          {playbackError && (
+            <div
+              role="status"
+              className="p-2.5 rounded-xl bg-rose-950/75 border border-rose-500/40 text-xs flex flex-wrap items-center justify-between gap-2 text-rose-100"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle size={15} className="text-rose-400 flex-shrink-0" />
+                <span className="font-medium">{playbackError.message}</span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={() => continuousPlayback.retry()}
+                  className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                >
+                  <RotateCw size={11} />
+                  <span>Réessayer</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenVoiceSelector}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer transition-colors"
+                >
+                  Changer de voix
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Central Playback Controls (↺10, Play/Pause, ↻10) */}
           <div className="flex items-center justify-center gap-6 pt-1">
             <button
@@ -458,9 +529,17 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
             <button
               onClick={togglePlayPause}
               className="w-16 h-16 rounded-full bg-gradient-to-tr from-red-600 via-rose-600 to-red-500 flex items-center justify-center text-white shadow-[0_0_30px_rgba(239,68,68,0.5)] active:scale-95 transition-transform border border-red-400/40 cursor-pointer"
-              aria-label={isPlaying ? 'Mettre en pause' : 'Lire'}
+              aria-label={
+                playbackStatus === 'loading'
+                  ? 'Chargement audio, appuyer pour mettre en pause'
+                  : isPlaying
+                  ? 'Mettre en pause'
+                  : 'Lire'
+              }
             >
-              {isPlaying ? (
+              {playbackStatus === 'loading' ? (
+                <Loader2 size={24} className="animate-spin" />
+              ) : isPlaying ? (
                 <Pause size={28} fill="currentColor" />
               ) : (
                 <Play size={28} fill="currentColor" className="ml-1" />

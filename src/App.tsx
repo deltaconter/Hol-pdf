@@ -65,6 +65,7 @@ export default function App() {
   const [hasValidSession, setHasValidSession] = useState(false);
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [isLibraryLoading, setIsLibraryLoading] = useState(false);
+  const [voiceReturnScreen, setVoiceReturnScreen] = useState<'audio' | 'reader' | 'profile'>('audio');
 
   const currentScreenRef = React.useRef<AppScreen>(currentScreen);
   currentScreenRef.current = currentScreen;
@@ -579,6 +580,10 @@ export default function App() {
             onBack={() => setCurrentScreen('home')}
             onNavigate={setCurrentScreen}
             onOpenAudio={handleOpenAudio}
+            onOpenVoiceSelector={() => {
+              setVoiceReturnScreen('reader');
+              setCurrentScreen('voices');
+            }}
             onUpdateProgressPage={handleActiveDocProgress}
             onOpenUpload={() => setIsImportModalOpen(true)}
           />
@@ -590,7 +595,10 @@ export default function App() {
             currentVoice={currentVoice}
             onBack={() => setCurrentScreen('home')}
             onNavigate={setCurrentScreen}
-            onOpenVoiceSelector={() => setCurrentScreen('voices')}
+            onOpenVoiceSelector={() => {
+              setVoiceReturnScreen('audio');
+              setCurrentScreen('voices');
+            }}
             onOpenAskTheBook={handleOpenAskTheBook}
             onUpdateProgressPage={handleActiveDocProgress}
             onOpenUpload={() => setIsImportModalOpen(true)}
@@ -604,7 +612,7 @@ export default function App() {
               setCurrentVoice(voice);
               setUserProfile((prev) => ({ ...prev, currentVoiceId: voice.id }));
             }}
-            onBack={() => setCurrentScreen('audio')}
+            onBack={() => setCurrentScreen(voiceReturnScreen)}
             userProfile={userProfile}
             onOpenPremium={PREMIUM_ENABLED ? () => setIsPremiumModalOpen(true) : undefined}
           />
@@ -650,7 +658,10 @@ export default function App() {
             isAuthenticated={hasValidSession}
             onNavigate={setCurrentScreen}
             onOpenUpload={() => setIsImportModalOpen(true)}
-            onOpenVoiceSelector={() => setCurrentScreen('voices')}
+            onOpenVoiceSelector={() => {
+              setVoiceReturnScreen('profile');
+              setCurrentScreen('voices');
+            }}
             onUpdateUserProfile={(updated) =>
               setUserProfile((prev) => ({ ...prev, ...updated }))
             }

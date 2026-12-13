@@ -70,6 +70,7 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
   const [remainingQuestions, setRemainingQuestions] = useState<number | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const speechHandleRef = useRef<SpeechChunkHandle | null>(null);
+  const speechGenRef = useRef<number>(0);
 
   // Suggested prompt pills
   const presetPrompts = [
@@ -104,11 +105,13 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
   // Clean audio on close / unmount
   useEffect(() => {
     if (!isOpen) {
+      speechGenRef.current += 1;
       speechHandleRef.current?.cancel();
       speechHandleRef.current = null;
       setSpeakingMessageId(null);
     }
     return () => {
+      speechGenRef.current += 1;
       speechHandleRef.current?.cancel();
       speechHandleRef.current = null;
     };
@@ -267,12 +270,20 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
 
   const handleSpeak = (id: string, text: string) => {
     if (speakingMessageId === id) {
+      speechGenRef.current += 1;
       speechHandleRef.current?.cancel();
       speechHandleRef.current = null;
       setSpeakingMessageId(null);
       return;
     }
 
+    const mainState = continuousPlayback.getState();
+    if (mainState.status === 'playing' || mainState.status === 'loading') {
+      continuousPlayback.pause();
+    }
+
+    speechGenRef.current += 1;
+    const myGen = speechGenRef.current;
     speechHandleRef.current?.cancel();
     speechHandleRef.current = null;
     setSpeakingMessageId(id);
@@ -285,10 +296,12 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
       voice: getCurrentVoice(),
       speed: continuousPlayback.getState().speed,
       onEnd: () => {
+        if (myGen !== speechGenRef.current) return;
         speechHandleRef.current = null;
         setSpeakingMessageId(null);
       },
       onError: () => {
+        if (myGen !== speechGenRef.current) return;
         speechHandleRef.current = null;
         setSpeakingMessageId(null);
       },

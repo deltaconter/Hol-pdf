@@ -32,11 +32,16 @@ import {
   MessageSquare,
   AlertCircle,
   Loader2,
+  RotateCw,
 } from 'lucide-react';
 import { DocumentItem, AppScreen, VoiceOption, PageParagraph, UserProfile } from '../types';
 import { getDocumentPageContent, getDocumentFullContext } from '../utils/documentPages';
 import { getPageImage } from '../utils/documentStore';
-import { continuousPlayback, ContinuousPlaybackState } from '../utils/continuousPlayback';
+import {
+  continuousPlayback,
+  ContinuousPlaybackError,
+  ContinuousPlaybackState,
+} from '../utils/continuousPlayback';
 import { soundscapeEngine, SoundscapeType, SOUNDSCAPE_OPTIONS } from '../utils/soundscapeEngine';
 import { SoundscapeModal } from '../components/SoundscapeModal';
 import { AskTheBookModal } from '../components/AskTheBookModal';
@@ -52,6 +57,7 @@ interface ReaderScreenProps {
   onBack: () => void;
   onNavigate: (screen: AppScreen) => void;
   onOpenAudio: (doc: DocumentItem) => void;
+  onOpenVoiceSelector?: () => void;
   onUpdateProgressPage?: (page: number) => void;
   onOpenUpload?: () => void;
 }
@@ -64,6 +70,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   onBack,
   onNavigate,
   onOpenAudio,
+  onOpenVoiceSelector,
   onUpdateProgressPage,
   onOpenUpload,
 }) => {
@@ -119,6 +126,8 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
 
   // Auto-reading state from centralized engine
   const [isAutoReading, setIsAutoReading] = useState(false);
+  const [isLoadingAudio, setIsLoadingAudio] = useState(false);
+  const [playbackError, setPlaybackError] = useState<ContinuousPlaybackError | null>(null);
   const [readingParagraphIndex, setReadingParagraphIndex] = useState<number>(-1);
   const [readingSpeed, setReadingSpeed] = useState<number>(1.15);
   const [pageTransitionToast, setPageTransitionToast] = useState<string | null>(null);
@@ -191,8 +200,16 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
 
   // Synchronize with continuousPlayback engine
   useEffect(() => {
-    // Notify on external page change
-    continuousPlayback.setPageChangeCallback((newPage) => {
+    const st = continuousPlayback.getState();
+    if (
+      st.documentId &&
+      st.documentId !== document.id &&
+      (st.isPlaying || st.status === 'loading' || st.status === 'error')
+    ) {
+      continuousPlayback.stop();
+    }
+
+    const clearPageCallback = continuousPlayback.setPageChangeCallback((newPage) => {
       setCurrentPage(newPage);
       onUpdateProgressPage?.(newPage);
       setPageTransitionToast(`Page ${newPage} enchaînée sans pause`);
@@ -200,19 +217,48 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
     });
 
     const unsubscribe = continuousPlayback.subscribe((state: ContinuousPlaybackState) => {
-      setIsAutoReading(state.isPlaying && !state.isPaused);
-      setReadingParagraphIndex(state.isPlaying ? state.paragraphIndex : -1);
+      const isForThisDoc = !state.documentId || state.documentId === document.id;
+      if (!isForThisDoc) {
+        setIsAutoReading(false);
+        setIsLoadingAudio(false);
+        setPlaybackError(null);
+        setReadingParagraphIndex(-1);
+        return;
+      }
+
+      setIsAutoReading(state.status === 'playing');
+      setIsLoadingAudio(state.status === 'loading');
+      setPlaybackError(state.status === 'error' ? state.error : null);
+      setReadingParagraphIndex(
+        state.isPlaying || state.status === 'loading' || state.status === 'error'
+          ? state.paragraphIndex
+          : -1
+      );
       setReadingSpeed(state.speed);
-      if (state.isPlaying && state.page !== currentPageRef.current) {
+      if (
+        (state.isPlaying || state.status === 'loading' || state.status === 'error') &&
+        state.page !== currentPageRef.current
+      ) {
         setCurrentPage(state.page);
         onUpdateProgressPage?.(state.page);
       }
     });
 
     return () => {
+      clearPageCallback();
       unsubscribe();
     };
-  }, [onUpdateProgressPage]);
+  }, [document.id, onUpdateProgressPage]);
+
+  useEffect(() => {
+    const st = continuousPlayback.getState();
+    if (
+      st.documentId === document.id &&
+      (st.isPlaying || st.status === 'loading' || st.status === 'error')
+    ) {
+      continuousPlayback.setVoice(activeVoice);
+    }
+  }, [document.id, activeVoice.id]);
 
   // Keep paragraphs updated when currentPage or document changes
   useEffect(() => {
@@ -231,16 +277,21 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   }, [isAutoReading, readingParagraphIndex]);
 
   const toggleAutoReading = () => {
-    if (isAutoReading) {
-      continuousPlayback.stop();
+    if (isAutoReading || isLoadingAudio) {
+      continuousPlayback.pause();
     } else {
-      continuousPlayback.start(
-        document,
-        activeVoice,
-        currentPage,
-        Math.max(0, readingParagraphIndex),
-        readingSpeed
-      );
+      const st = continuousPlayback.getState();
+      if (st.documentId === document.id && (st.status === 'paused' || st.status === 'error')) {
+        continuousPlayback.togglePlayPause();
+      } else {
+        continuousPlayback.start(
+          document,
+          activeVoice,
+          currentPage,
+          Math.max(0, readingParagraphIndex),
+          readingSpeed
+        );
+      }
     }
   };
 
@@ -251,7 +302,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
     }
 
     // Direct jump to this paragraph without interruption
-    if (isAutoReading) {
+    if (isAutoReading || isLoadingAudio) {
       continuousPlayback.jumpToParagraph(idx);
     } else {
       continuousPlayback.start(document, activeVoice, currentPage, idx, readingSpeed);
@@ -449,11 +500,21 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
             className={`px-3 py-1.5 rounded-lg font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer shadow-sm ${
               isAutoReading
                 ? 'bg-red-600 text-white hover:bg-red-500 shadow-[0_0_12px_rgba(239,68,68,0.4)]'
+                : isLoadingAudio
+                ? 'bg-slate-700 text-white hover:bg-slate-600'
                 : 'bg-white text-slate-900 hover:bg-slate-100'
             }`}
           >
-            {isAutoReading ? <Pause size={14} /> : <Play size={14} />}
-            <span>{isAutoReading ? 'Pause audio' : 'Écouter la page'}</span>
+            {isLoadingAudio ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : isAutoReading ? (
+              <Pause size={14} />
+            ) : (
+              <Play size={14} />
+            )}
+            <span>
+              {isLoadingAudio ? 'Chargement...' : isAutoReading ? 'Pause audio' : 'Écouter la page'}
+            </span>
           </button>
 
           <button
@@ -500,6 +561,42 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Discrete synthesis interruption notice */}
+      {playbackError && (
+        <div
+          role="status"
+          className="mx-4 mt-2 px-3 py-2 rounded-xl bg-rose-950/80 border border-rose-500/40 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-100 z-10 shadow-sm"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle size={14} className="text-rose-400 flex-shrink-0" />
+            <span className="font-medium">{playbackError.message}</span>
+          </div>
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            <button
+              type="button"
+              onClick={() => continuousPlayback.retry()}
+              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+            >
+              <RotateCw size={11} />
+              <span>Réessayer</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (onOpenVoiceSelector) {
+                  onOpenVoiceSelector();
+                } else {
+                  onNavigate('voices');
+                }
+              }}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer transition-colors"
+            >
+              Changer de voix
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Highlighter Color Picker Tray (when highlight mode is toggled) */}
       {highlightMode && (

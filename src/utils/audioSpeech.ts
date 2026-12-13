@@ -1,6 +1,7 @@
 import { VoiceOption } from '../types';
 import { getDefaultVoiceOption } from './browserVoices';
-import { speakChunked, SpeechChunkHandle } from './speechText';
+import { BrowserEngine } from './tts/BrowserEngine';
+import type { TTSEngine } from './tts/engine';
 
 export interface SpeechState {
   isPlaying: boolean;
@@ -10,7 +11,12 @@ export interface SpeechState {
 }
 
 class SpeechController {
-  private activeSpeechHandle: SpeechChunkHandle | null = null;
+  private engine: TTSEngine = new BrowserEngine();
+  private sessionCounter = 0;
+  private activeSessionId = 0;
+  private activeFragmentId = '';
+  private fragmentSettled = false;
+
   private isSpeaking = false;
   private isPaused = false;
   private listeners: ((state: SpeechState) => void)[] = [];
@@ -21,12 +27,12 @@ class SpeechController {
   // Multi-paragraph queue
   private currentParagraphs: string[] = [];
   private currentParagraphIndex = 0;
+  private currentChunkIndex = 0;
   private currentVoice: VoiceOption | null = null;
   private currentSpeed = 1.15;
   private currentVolume = 0.8;
   private onParagraphChangeCallback?: (index: number) => void;
   private onPageEndCallback?: () => void;
-  private fallbackTimer: number | null = null;
 
   public subscribe(fn: (state: SpeechState) => void) {
     this.listeners.push(fn);
@@ -46,22 +52,16 @@ class SpeechController {
     );
   }
 
-  private clearFallbackTimer() {
-    if (this.fallbackTimer) {
-      window.clearTimeout(this.fallbackTimer);
-      this.fallbackTimer = null;
-    }
-  }
-
-  private cancelActiveSpeech() {
-    if (this.activeSpeechHandle) {
-      this.activeSpeechHandle.cancel();
-      this.activeSpeechHandle = null;
-    }
+  private invalidateSession() {
+    this.sessionCounter += 1;
+    this.activeSessionId = this.sessionCounter;
+    this.activeFragmentId = '';
+    this.fragmentSettled = false;
+    this.engine.stop();
   }
 
   /**
-   * Speak an entire page paragraph-by-paragraph with zero pause between pages.
+   * Speak an entire page paragraph-by-paragraph.
    * When the last paragraph of the page is done, onPageEnd is called immediately.
    */
   public speakPageParagraphs(
@@ -82,32 +82,36 @@ class SpeechController {
 
     this.currentParagraphs = paragraphs;
     this.currentParagraphIndex = Math.max(0, Math.min(startIndex, paragraphs.length - 1));
+    this.currentChunkIndex = 0;
     this.currentVoice = voice;
     this.currentSpeed = speed;
     this.currentVolume = volume;
     this.onParagraphChangeCallback = onParagraphChange;
     this.onPageEndCallback = onPageEnd;
 
+    this.sessionCounter += 1;
+    this.activeSessionId = this.sessionCounter;
     this.isSpeaking = true;
     this.isPaused = false;
     this.startProgressTracker();
 
-    this.speakCurrentParagraph();
+    this.speakCurrentParagraph(0, this.activeSessionId);
   }
 
-  private speakCurrentParagraph() {
-    this.clearFallbackTimer();
-    this.cancelActiveSpeech();
+  private speakCurrentParagraph(startChunkIndex: number, expectedSessionId: number) {
+    if (expectedSessionId !== this.activeSessionId || !this.isSpeaking || this.isPaused) {
+      return;
+    }
 
     if (
       this.currentParagraphIndex < 0 ||
       this.currentParagraphIndex >= this.currentParagraphs.length
     ) {
+      this.stop(false);
       if (this.onPageEndCallback) {
-        const nextCallback = this.onPageEndCallback;
-        nextCallback();
+        this.onPageEndCallback();
       } else {
-        this.stop();
+        this.notify();
       }
       return;
     }
@@ -118,49 +122,75 @@ class SpeechController {
     }
     this.notify();
 
-    const advanceToNext = () => {
-      this.clearFallbackTimer();
-      this.activeSpeechHandle = null;
-      if (this.isSpeaking && !this.isPaused) {
-        this.currentParagraphIndex += 1;
-        this.speakCurrentParagraph();
-      }
-    };
+    const voice = this.currentVoice || getDefaultVoiceOption();
+    const fragmentId = `sc-${expectedSessionId}-p${this.currentParagraphIndex}`;
+    this.activeFragmentId = fragmentId;
+    this.fragmentSettled = false;
+    this.currentChunkIndex = startChunkIndex;
 
-    const startTimedSimulation = () => {
-      const wordsCount = text.split(/\s+/).filter(Boolean).length || 10;
-      const estimatedSec = Math.max(2.5, wordsCount / (2.2 * this.currentSpeed) + 0.8);
-      this.fallbackTimer = window.setTimeout(() => {
-        advanceToNext();
-      }, estimatedSec * 1000);
-    };
-
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      this.activeSpeechHandle = speakChunked({
+    this.engine.play(
+      {
         text,
-        voice: this.currentVoice || getDefaultVoiceOption(),
+        voiceId: voice.id,
+        voice,
+        language: voice.language || 'fr-FR',
         speed: this.currentSpeed,
         volume: this.currentVolume,
-        onEnd: () => {
-          advanceToNext();
+        sessionId: expectedSessionId,
+        fragmentId,
+        startChunkIndex,
+      },
+      {
+        onProgress: (info) => {
+          if (info.sessionId !== this.activeSessionId || info.fragmentId !== this.activeFragmentId) {
+            return;
+          }
+          this.currentChunkIndex = info.chunkIndex;
         },
-        onError: () => {
-          this.activeSpeechHandle = null;
+        onEnd: (info) => {
+          if (
+            info.sessionId !== this.activeSessionId ||
+            info.fragmentId !== this.activeFragmentId ||
+            this.fragmentSettled
+          ) {
+            return;
+          }
+          this.fragmentSettled = true;
           if (this.isSpeaking && !this.isPaused) {
-            startTimedSimulation();
+            this.currentParagraphIndex += 1;
+            this.currentChunkIndex = 0;
+            this.speakCurrentParagraph(0, expectedSessionId);
           }
         },
-      });
-    } else {
-      startTimedSimulation();
-    }
+        onError: (_err, info) => {
+          if (
+            info.sessionId !== this.activeSessionId ||
+            info.fragmentId !== this.activeFragmentId ||
+            this.fragmentSettled
+          ) {
+            return;
+          }
+          this.fragmentSettled = true;
+          this.currentChunkIndex = info.chunkIndex;
+          // Suspend without advancing silently
+          this.isSpeaking = false;
+          this.isPaused = false;
+          this.stopProgressTracker();
+          this.notify();
+        },
+      }
+    );
   }
 
   public skipToParagraph(index: number) {
     if (index >= 0 && index < this.currentParagraphs.length) {
       this.currentParagraphIndex = index;
+      this.currentChunkIndex = 0;
       if (this.isSpeaking && !this.isPaused) {
-        this.speakCurrentParagraph();
+        this.sessionCounter += 1;
+        this.activeSessionId = this.sessionCounter;
+        this.engine.stop();
+        this.speakCurrentParagraph(0, this.activeSessionId);
       } else {
         if (this.onParagraphChangeCallback) {
           this.onParagraphChangeCallback(index);
@@ -194,11 +224,9 @@ class SpeechController {
   }
 
   public pause() {
-    this.clearFallbackTimer();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.pause();
-    }
+    if (!this.isSpeaking || this.isPaused) return;
     this.isPaused = true;
+    this.engine.pause();
     this.notify();
   }
 
@@ -206,22 +234,20 @@ class SpeechController {
     if (this.isPaused) {
       this.isPaused = false;
       this.isSpeaking = true;
-      if (
-        typeof window !== 'undefined' &&
-        'speechSynthesis' in window &&
-        window.speechSynthesis.paused
-      ) {
-        window.speechSynthesis.resume();
-        this.notify();
-      } else {
-        this.speakCurrentParagraph();
-      }
+      this.engine.resume();
+      this.notify();
+    } else if (!this.isSpeaking && this.currentParagraphs.length > 0) {
+      this.sessionCounter += 1;
+      this.activeSessionId = this.sessionCounter;
+      this.isSpeaking = true;
+      this.isPaused = false;
+      this.startProgressTracker();
+      this.speakCurrentParagraph(this.currentChunkIndex, this.activeSessionId);
     }
   }
 
   public stop(notifyListeners = true) {
-    this.clearFallbackTimer();
-    this.cancelActiveSpeech();
+    this.invalidateSession();
     this.isSpeaking = false;
     this.isPaused = false;
     this.stopProgressTracker();

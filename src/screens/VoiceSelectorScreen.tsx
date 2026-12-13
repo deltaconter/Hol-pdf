@@ -14,6 +14,7 @@ import {
   subscribeToVoices,
 } from '../utils/browserVoices';
 import { speakChunked, SpeechChunkHandle } from '../utils/speechText';
+import { continuousPlayback } from '../utils/continuousPlayback';
 import { VoiceOption, UserProfile } from '../types';
 import { PREMIUM_ENABLED } from '../config';
 
@@ -70,6 +71,12 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
     }
 
     stopAllAudio();
+
+    const mainPlaybackState = continuousPlayback.getState();
+    if (mainPlaybackState.status === 'playing' || mainPlaybackState.status === 'loading') {
+      continuousPlayback.pause();
+    }
+
     const currentGen = previewGenRef.current;
     setIsPlayingPreview(true);
     setPlayingVoiceId(voice.id);
