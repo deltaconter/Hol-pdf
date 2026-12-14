@@ -1,4 +1,6 @@
 import type { VoiceOption } from '../../types';
+import type { CancellationReason, PlaybackDiagnosticSource } from './playbackDiagnostics';
+import type { VoiceSelectionMode } from '../voices/voiceTypes';
 
 /**
  * Supported TTS engine backends.
@@ -24,6 +26,8 @@ export interface TTSEngineError {
   message: string;
   recoverable: boolean;
   cause?: unknown;
+  unavailableVoiceId?: string | null;
+  suggestedAlternatives?: VoiceOption[];
 }
 
 export interface TTSPlayParams {
@@ -41,6 +45,14 @@ export interface TTSPlayParams {
   naturalReading?: boolean;
   prepDurationMs?: number;
   experimentalNativeQueue?: boolean;
+  playbackSource?: PlaybackDiagnosticSource;
+  plannedPauseBeforeMs?: number | null;
+  selectionMode?: VoiceSelectionMode;
+  allowRemoteVoice?: boolean;
+  requireLocalVoice?: boolean;
+  allowUnknownOrigin?: boolean;
+  remoteConsentGranted?: boolean;
+  strictLanguageMatch?: boolean;
 }
 
 export interface TTSStartEvent {
@@ -81,6 +93,6 @@ export interface TTSEngine {
   play(params: TTSPlayParams, events?: TTSEngineEvents): void;
   pause(): void;
   resume(): void;
-  stop(): void;
+  stop(reason?: CancellationReason): void;
   dispose(): void;
 }

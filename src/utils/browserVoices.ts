@@ -1,11 +1,48 @@
 import { VoiceOption } from '../types';
+import {
+  buildVoiceCatalogFromRaw,
+  normalizeBcp47Tag,
+  toVoiceOption,
+} from './voices/voiceCatalog';
+import { loadVoicePreferences } from './voices/voicePreferences';
+import {
+  resolveVoiceForPlayback,
+  VOICE_UNAVAILABLE_MESSAGE,
+} from './voices/voiceRecommendation';
+import type {
+  VoiceResolutionResult,
+  VoiceResolutionStatus,
+  VoiceSelectionMode,
+} from './voices/voiceTypes';
 
 export type VoiceQualityLabel = 'Naturelle' | 'Bonne' | 'Standard';
+
+export interface SpeechVoiceResolutionPolicy {
+  targetLanguage?: string | null;
+  selectionMode?: VoiceSelectionMode;
+  allowRemote?: boolean;
+  requireLocal?: boolean;
+  allowUnknownOrigin?: boolean;
+  remoteConsentGranted?: boolean;
+  strictLanguageMatch?: boolean;
+}
+
+export interface SpeechVoiceResolution {
+  ok: boolean;
+  status: VoiceResolutionStatus;
+  speechVoice: SpeechSynthesisVoice | null;
+  resolvedOption: VoiceOption | null;
+  errorCode: 'voice-unavailable' | 'language-unavailable' | null;
+  errorMessage: string | null;
+  unavailableVoiceId: string | null;
+  suggestedAlternatives: VoiceOption[];
+  resolution: VoiceResolutionResult | null;
+}
 
 let cachedVoices: SpeechSynthesisVoice[] = [];
 let cachedFrenchVoices: SpeechSynthesisVoice[] | null = null;
 const listeners = new Set<(voices: SpeechSynthesisVoice[]) => void>();
-let voicesChangedBound = false;
+let boundSpeechSynthesis: SpeechSynthesis | null = null;
 
 function hasSpeechSynthesis(): boolean {
   return (
@@ -34,10 +71,15 @@ function refreshVoicesCache(): SpeechSynthesisVoice[] {
 }
 
 function ensureVoicesChangedListener(): void {
-  if (voicesChangedBound || !hasSpeechSynthesis()) return;
-  voicesChangedBound = true;
+  if (!hasSpeechSynthesis()) return;
+  const synth = window.speechSynthesis;
+  if (boundSpeechSynthesis === synth) return;
+  boundSpeechSynthesis = synth;
+  cachedVoices = [];
+  cachedFrenchVoices = null;
 
   const handleVoicesChanged = () => {
+    if (typeof window === 'undefined' || window.speechSynthesis !== synth) return;
     const updated = refreshVoicesCache();
     listeners.forEach((cb) => {
       try {
@@ -49,10 +91,10 @@ function ensureVoicesChangedListener(): void {
   };
 
   try {
-    if (typeof window.speechSynthesis.addEventListener === 'function') {
-      window.speechSynthesis.addEventListener('voiceschanged', handleVoicesChanged);
+    if (typeof synth.addEventListener === 'function') {
+      synth.addEventListener('voiceschanged', handleVoicesChanged);
     } else {
-      window.speechSynthesis.onvoiceschanged = handleVoicesChanged;
+      synth.onvoiceschanged = handleVoicesChanged;
     }
   } catch {
     // Ignore listener attachment errors
@@ -108,9 +150,15 @@ export function subscribeToVoices(
 }
 
 function getAllVoices(): SpeechSynthesisVoice[] {
+  ensureVoicesChangedListener();
   if (cachedVoices.length > 0) {
     return cachedVoices;
   }
+  return refreshVoicesCache();
+}
+
+export function getAllBrowserVoices(): SpeechSynthesisVoice[] {
+  ensureVoicesChangedListener();
   return refreshVoicesCache();
 }
 
@@ -183,6 +231,7 @@ function getRegionLabel(lang: string): string | null {
   if (normalized === 'fr-ca') return 'Canada';
   if (normalized === 'fr-be') return 'Belgique';
   if (normalized === 'fr-ch') return 'Suisse';
+  if (normalized === 'fr-cd') return 'RD Congo';
   return null;
 }
 
@@ -243,7 +292,7 @@ export function getVoiceOptions(): VoiceOption[] {
     engine: 'browser',
     isPremiumOnly: false,
     isGeminiHd: false,
-    language: 'Français',
+    language: voice.lang || 'fr-FR',
     rate: 1,
     pitch: 1,
   }));
@@ -262,46 +311,164 @@ export function getDefaultVoiceOption(): VoiceOption {
     engine: 'browser',
     isPremiumOnly: false,
     isGeminiHd: false,
-    language: 'Français',
+    language: 'fr-FR',
     rate: 1,
     pitch: 1,
+  };
+}
+
+function resolveUtteranceLang(rawLang?: string | null): string {
+  const parsed = normalizeBcp47Tag(rawLang);
+  if (parsed.baseLang === 'und') return 'fr-FR';
+  if (parsed.region) return `${parsed.baseLang}-${parsed.region}`;
+  if (parsed.baseLang === 'fr') return 'fr-FR';
+  if (parsed.baseLang === 'en') return 'en-US';
+  if (parsed.baseLang === 'es') return 'es-ES';
+  if (parsed.baseLang === 'de') return 'de-DE';
+  if (parsed.baseLang === 'it') return 'it-IT';
+  if (parsed.baseLang === 'pt') return 'pt-PT';
+  return parsed.lang;
+}
+
+export function resolveSpeechVoice(
+  option?: VoiceOption | null,
+  policy: SpeechVoiceResolutionPolicy = {}
+): SpeechVoiceResolution {
+  ensureVoicesChangedListener();
+  const allVoices = refreshVoicesCache();
+  const prefs = loadVoicePreferences();
+  const catalog = buildVoiceCatalogFromRaw(allVoices, prefs);
+
+  const explicitId =
+    option?.id && option.id !== 'default' ? option.id : null;
+  const selectionMode: VoiceSelectionMode =
+    policy.selectionMode ?? (explicitId ? 'explicit' : 'automatic');
+  const targetLanguage =
+    policy.targetLanguage !== undefined
+      ? policy.targetLanguage
+      : option?.language || null;
+
+  const hasSavedPreferences =
+    Boolean(prefs.preferredVoiceId && prefs.preferredVoiceId !== 'default') ||
+    Object.keys(prefs.preferredByLanguage).length > 0;
+
+  // Backward-compatible automatic browser-default allowance when no voices list is exposed
+  // (e.g. headless environments or empty initial list) AND no explicit/preferred voice or local policy is set.
+  if (
+    allVoices.length === 0 &&
+    !explicitId &&
+    selectionMode === 'automatic' &&
+    !policy.requireLocal &&
+    !hasSavedPreferences
+  ) {
+    return {
+      ok: true,
+      status: 'resolved',
+      speechVoice: null,
+      resolvedOption: option ?? getDefaultVoiceOption(),
+      errorCode: null,
+      errorMessage: null,
+      unavailableVoiceId: null,
+      suggestedAlternatives: [],
+      resolution: null,
+    };
+  }
+
+  const resolution = resolveVoiceForPlayback({
+    catalog,
+    targetLanguage,
+    preferences: prefs,
+    explicitVoiceId: explicitId,
+    selectionMode,
+    allowRemote: policy.allowRemote,
+    requireLocal: policy.requireLocal,
+    allowUnknownOrigin: policy.allowUnknownOrigin,
+    remoteConsentGranted: policy.remoteConsentGranted,
+    strictLanguageMatch: policy.strictLanguageMatch,
+  });
+
+  const suggestedAlternatives = resolution.suggestedAlternatives.map(toVoiceOption);
+
+  if (!resolution.canSpeak || !resolution.resolvedVoice) {
+    return {
+      ok: false,
+      status: resolution.status,
+      speechVoice: null,
+      resolvedOption: null,
+      errorCode: resolution.errorCode || 'voice-unavailable',
+      errorMessage: resolution.errorMessage || VOICE_UNAVAILABLE_MESSAGE,
+      unavailableVoiceId: resolution.unavailableSavedId || explicitId || null,
+      suggestedAlternatives,
+      resolution,
+    };
+  }
+
+  const matchedVoice =
+    allVoices.find(
+      (v) =>
+        (v.voiceURI || v.name) === resolution.resolvedVoice!.id ||
+        v.voiceURI === resolution.resolvedVoice!.voiceURI ||
+        v.name === resolution.resolvedVoice!.rawName
+    ) || null;
+
+  if (!matchedVoice) {
+    return {
+      ok: false,
+      status: 'voice-unavailable',
+      speechVoice: null,
+      resolvedOption: null,
+      errorCode: 'voice-unavailable',
+      errorMessage: VOICE_UNAVAILABLE_MESSAGE,
+      unavailableVoiceId: resolution.resolvedVoice.id,
+      suggestedAlternatives,
+      resolution,
+    };
+  }
+
+  return {
+    ok: true,
+    status: 'resolved',
+    speechVoice: matchedVoice,
+    resolvedOption: toVoiceOption(resolution.resolvedVoice),
+    errorCode: null,
+    errorMessage: null,
+    unavailableVoiceId: null,
+    suggestedAlternatives: [],
+    resolution,
   };
 }
 
 export function findSpeechVoice(
   option?: VoiceOption | null
 ): SpeechSynthesisVoice | null {
-  const frenchVoices = getFrenchVoices();
-  if (frenchVoices.length === 0) {
-    return null;
-  }
+  ensureVoicesChangedListener();
+  const allVoices = refreshVoicesCache();
 
   if (option?.id && option.id !== 'default') {
-    const matched = frenchVoices.find(
-      (v) => v.voiceURI === option.id || v.name === option.id
+    return (
+      allVoices.find((v) => v.voiceURI === option.id || v.name === option.id) ||
+      null
     );
-    if (matched) {
-      return matched;
-    }
   }
 
-  return frenchVoices[0] || null;
+  return resolveSpeechVoice(option, { selectionMode: 'automatic' }).speechVoice;
 }
 
-export function createUtterance(
+function buildUtteranceFromResolvedVoice(
   text: string,
-  option: VoiceOption | null | undefined,
+  voice: SpeechSynthesisVoice | null,
+  fallbackLanguage: string | null | undefined,
   speed: number,
   volume: number
 ): SpeechSynthesisUtterance {
   const utterance = new SpeechSynthesisUtterance(text);
-  const voice = findSpeechVoice(option);
 
   if (voice) {
     utterance.voice = voice;
-    utterance.lang = voice.lang || 'fr-FR';
+    utterance.lang = voice.lang || resolveUtteranceLang(fallbackLanguage);
   } else {
-    utterance.lang = 'fr-FR';
+    utterance.voice = null;
+    utterance.lang = resolveUtteranceLang(fallbackLanguage);
   }
 
   const normalizedSpeed = Number.isFinite(speed) ? speed : 1.15;
@@ -313,3 +480,44 @@ export function createUtterance(
 
   return utterance;
 }
+
+export function createUtterance(
+  text: string,
+  option: VoiceOption | null | undefined,
+  speed: number,
+  volume: number
+): SpeechSynthesisUtterance {
+  const voice = findSpeechVoice(option);
+  return buildUtteranceFromResolvedVoice(
+    text,
+    voice,
+    option?.language,
+    speed,
+    volume
+  );
+}
+
+export function createCheckedUtterance(
+  text: string,
+  option: VoiceOption | null | undefined,
+  speed: number,
+  volume: number,
+  policy: SpeechVoiceResolutionPolicy = {}
+): {
+  resolution: SpeechVoiceResolution;
+  utterance: SpeechSynthesisUtterance | null;
+} {
+  const resolution = resolveSpeechVoice(option, policy);
+  if (!resolution.ok) {
+    return { resolution, utterance: null };
+  }
+  const utterance = buildUtteranceFromResolvedVoice(
+    text,
+    resolution.speechVoice,
+    resolution.resolvedOption?.language || option?.language,
+    speed,
+    volume
+  );
+  return { resolution, utterance };
+}
+

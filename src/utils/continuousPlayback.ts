@@ -1,10 +1,15 @@
 import { VoiceOption, DocumentItem } from '../types';
 import { getDocumentPageContent } from './documentPages';
-import { getVoiceOptions, getDefaultVoiceOption } from './browserVoices';
+import { getDefaultVoiceOption } from './browserVoices';
+import {
+  resolveVoiceOptionForPlayback,
+  VOICE_UNAVAILABLE_MESSAGE,
+} from './voices/voiceRecommendation';
 import { loadStoredProfile } from './profileStorage';
 import { BrowserEngine } from './tts/BrowserEngine';
 import type { TTSEngine, TTSErrorCode } from './tts/engine';
 import {
+  type CancellationReason,
   classifyStartupLatency,
   playbackDiagnostics,
   type StartupLatencyClass,
@@ -32,6 +37,8 @@ export interface ContinuousPlaybackError {
   code: TTSErrorCode;
   message: string;
   recoverable: boolean;
+  unavailableVoiceId?: string | null;
+  suggestedAlternatives?: VoiceOption[];
 }
 
 export interface PendingAdvance {
@@ -100,6 +107,7 @@ export class ContinuousPlaybackEngine {
   private isSlowVoiceStartup = false;
   private startupLatencyClass: StartupLatencyClass | null = null;
   private speakRequestedAtMs: number | null = null;
+  private lastTransitionPlannedPauseMs: number | null = null;
   private isAdvancing = false;
 
   constructor(engine?: TTSEngine, options?: { readingConfig?: Partial<NaturalReadingConfig> }) {
@@ -122,7 +130,7 @@ export class ContinuousPlaybackEngine {
 
   public setEngine(nextEngine: TTSEngine): void {
     const previousEngine = this.engine;
-    this.invalidateActiveSession();
+    this.invalidateActiveSession('superseded');
     this.stopWatchdog();
     if (previousEngine && previousEngine !== nextEngine) {
       previousEngine.dispose();
@@ -217,7 +225,7 @@ export class ContinuousPlaybackEngine {
     this.clearSlowStartupTimer();
   }
 
-  private invalidateActiveSession(): number {
+  private invalidateActiveSession(reason: CancellationReason = 'superseded'): number {
     this.sessionCounter += 1;
     this.activeSessionId = this.sessionCounter;
     this.activeFragmentId = '';
@@ -230,31 +238,45 @@ export class ContinuousPlaybackEngine {
     this.isSlowVoiceStartup = false;
     this.startupLatencyClass = null;
     this.speakRequestedAtMs = null;
+    this.lastTransitionPlannedPauseMs = null;
     this.clearTimers();
-    this.engine.stop();
+    this.engine.stop(reason);
     return this.activeSessionId;
   }
 
   /**
-   * Synchronizes active voice with stored user profile when needed.
+   * Synchronizes active voice with stored user profile when needed without silently replacing missing voices.
    */
   private syncVoiceFromProfile() {
     try {
       const profile = loadStoredProfile();
-      const options = getVoiceOptions();
-      if (profile?.currentVoiceId) {
-        if (!this.voice || this.voice.id !== profile.currentVoiceId) {
-          const matched = options.find((v) => v.id === profile.currentVoiceId);
-          if (matched) {
-            this.voice = matched;
-          } else if (!this.voice) {
-            this.voice = getDefaultVoiceOption();
+      if (profile?.currentVoiceId && profile.currentVoiceId !== 'default') {
+        if (!this.voice || this.voice.id === 'default') {
+          const { voiceOption } = resolveVoiceOptionForPlayback({
+            explicitVoiceId: profile.currentVoiceId,
+            targetLanguage: null,
+          });
+          if (voiceOption) {
+            this.voice = voiceOption;
+          } else {
+            this.voice = {
+              id: profile.currentVoiceId,
+              name: profile.currentVoiceId,
+              tone: 'Standard',
+              engine: 'browser',
+              isPremiumOnly: false,
+              isGeminiHd: false,
+              language: 'fr-FR',
+              rate: 1,
+              pitch: 1,
+            };
           }
         }
-      } else if (!this.voice || this.voice.id === 'default') {
-        if (!this.voice) {
-          this.voice = getDefaultVoiceOption();
-        }
+      } else if (!this.voice) {
+        const { voiceOption } = resolveVoiceOptionForPlayback({
+          selectionMode: 'automatic',
+        });
+        this.voice = voiceOption || getDefaultVoiceOption();
       }
     } catch {
       if (!this.voice) {
@@ -279,7 +301,17 @@ export class ContinuousPlaybackEngine {
     const previousVoiceId = this.voice?.id;
     this.voice = voice;
 
-    if (previousVoiceId === voice.id) {
+    if (previousVoiceId === voice.id && this.status !== 'error') {
+      return;
+    }
+
+    if (
+      this.status === 'error' &&
+      this.document &&
+      (this.error?.code === 'voice-unavailable' || this.error?.code === 'language-unavailable')
+    ) {
+      this.error = null;
+      this.retry();
       return;
     }
 
@@ -288,7 +320,7 @@ export class ContinuousPlaybackEngine {
       if (!this.pendingAdvance && this.engineStartedForCurrentFragment) {
         this.needsRestartOnResume = true;
         this.engineStartedForCurrentFragment = false;
-        this.engine.stop();
+        this.engine.stop('voice-change');
       }
       this.notify();
       return;
@@ -298,7 +330,7 @@ export class ContinuousPlaybackEngine {
       const pending = this.pendingAdvance;
       if (pending) {
         // Previous paragraph already finished: commit transition to next paragraph/page instead of repeating
-        const newSessionId = this.invalidateActiveSession();
+        const newSessionId = this.invalidateActiveSession('voice-change');
         this.applyPendingAdvance(pending);
         this.error = null;
         this.status = 'loading';
@@ -308,7 +340,7 @@ export class ContinuousPlaybackEngine {
       }
 
       const preservedFragment = this.currentFragmentIndex;
-      const newSessionId = this.invalidateActiveSession();
+      const newSessionId = this.invalidateActiveSession('voice-change');
       this.error = null;
       this.status = 'loading';
       this.notify();
@@ -347,7 +379,9 @@ export class ContinuousPlaybackEngine {
     speed: number = 1.15,
     volume: number = 0.85
   ) {
-    const newSessionId = this.invalidateActiveSession();
+    const reason: CancellationReason =
+      this.document && this.document.id !== document.id ? 'document-change' : 'superseded';
+    const newSessionId = this.invalidateActiveSession(reason);
     this.stopWatchdog();
 
     this.document = document;
@@ -377,7 +411,7 @@ export class ContinuousPlaybackEngine {
 
     const pending = this.pendingAdvance;
     const resumeFragment = pending ? 0 : this.currentFragmentIndex;
-    const newSessionId = this.invalidateActiveSession();
+    const newSessionId = this.invalidateActiveSession('superseded');
     if (pending) {
       this.applyPendingAdvance(pending);
     }
@@ -399,7 +433,7 @@ export class ContinuousPlaybackEngine {
       if (!this.pendingAdvance && this.engineStartedForCurrentFragment) {
         this.needsRestartOnResume = true;
         this.engineStartedForCurrentFragment = false;
-        this.engine.stop();
+        this.engine.stop('speed-change');
       }
       this.notify();
       return;
@@ -408,7 +442,7 @@ export class ContinuousPlaybackEngine {
     if (this.status === 'playing' || this.status === 'loading') {
       const pending = this.pendingAdvance;
       if (pending) {
-        const newSessionId = this.invalidateActiveSession();
+        const newSessionId = this.invalidateActiveSession('speed-change');
         this.applyPendingAdvance(pending);
         this.error = null;
         this.status = 'loading';
@@ -418,7 +452,7 @@ export class ContinuousPlaybackEngine {
       }
 
       const preservedFragment = this.currentFragmentIndex;
-      const newSessionId = this.invalidateActiveSession();
+      const newSessionId = this.invalidateActiveSession('speed-change');
       this.error = null;
       this.status = 'loading';
       this.notify();
@@ -439,7 +473,7 @@ export class ContinuousPlaybackEngine {
 
     const wasActive = this.status === 'playing' || this.status === 'loading';
     const wasPaused = this.status === 'paused';
-    const newSessionId = this.invalidateActiveSession();
+    const newSessionId = this.invalidateActiveSession('navigation');
 
     this.currentPage = page;
     this.currentParagraphIndex = Math.max(0, paragraphIdx);
@@ -608,7 +642,7 @@ export class ContinuousPlaybackEngine {
   }
 
   public stop() {
-    this.invalidateActiveSession();
+    this.invalidateActiveSession('user-stop');
     this.stopWatchdog();
     playbackDiagnostics.resetTimeline();
     this.error = null;
@@ -618,7 +652,7 @@ export class ContinuousPlaybackEngine {
   }
 
   public dispose() {
-    this.invalidateActiveSession();
+    this.invalidateActiveSession('user-stop');
     this.stopWatchdog();
     playbackDiagnostics.resetTimeline();
     this.engine.dispose();
@@ -766,6 +800,7 @@ export class ContinuousPlaybackEngine {
 
       this.pendingAdvance = null;
       this.applyPendingAdvance(pending);
+      this.lastTransitionPlannedPauseMs = transitionDelayMs;
       this.status = 'loading';
       this.notify();
       this.speakCurrent(0, expectedSessionId);
@@ -885,6 +920,9 @@ export class ContinuousPlaybackEngine {
       this.notify();
     }, slowThresholdMs);
 
+    const plannedPauseBeforeMs = this.lastTransitionPlannedPauseMs;
+    this.lastTransitionPlannedPauseMs = null;
+
     this.engine.play(
       {
         text: plan.spokenText,
@@ -901,6 +939,9 @@ export class ContinuousPlaybackEngine {
         naturalReading: resolvedConfig.enabled,
         prepDurationMs,
         experimentalNativeQueue: resolvedConfig.experimentalNativeQueue,
+        playbackSource: 'main',
+        plannedPauseBeforeMs,
+        selectionMode: activeVoice.id === 'default' ? 'automatic' : 'explicit',
       },
       {
         onStart: (info) => {
@@ -991,10 +1032,16 @@ export class ContinuousPlaybackEngine {
           this.engine.stop();
           this.isAdvancing = false;
           this.status = 'error';
+          const errorMessage =
+            err.code === 'voice-unavailable' || err.code === 'language-unavailable'
+              ? err.message || VOICE_UNAVAILABLE_MESSAGE
+              : INTERRUPTED_MESSAGE;
           this.error = {
             code: err.code,
-            message: INTERRUPTED_MESSAGE,
+            message: errorMessage,
             recoverable: err.recoverable,
+            unavailableVoiceId: err.unavailableVoiceId ?? null,
+            suggestedAlternatives: err.suggestedAlternatives,
           };
           this.notify();
         },

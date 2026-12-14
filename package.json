@@ -14,7 +14,8 @@
     "lint": "tsc --noEmit",
     "test:playback": "tsx --test tests/playbackStabilization.test.ts",
     "test:reading": "tsx --test tests/naturalReading.test.ts",
-    "test:continuity": "tsx --test tests/playbackContinuity.test.ts"
+    "test:continuity": "tsx --test tests/playbackContinuity.test.ts",
+    "test:voices": "tsx --test tests/smartVoice.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.32.0",

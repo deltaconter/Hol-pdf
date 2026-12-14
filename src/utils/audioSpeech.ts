@@ -1,5 +1,6 @@
 import { VoiceOption } from '../types';
 import { getDefaultVoiceOption } from './browserVoices';
+import { resolveVoiceOptionForPlayback } from './voices/voiceRecommendation';
 import { BrowserEngine } from './tts/BrowserEngine';
 import type { TTSEngine } from './tts/engine';
 
@@ -122,7 +123,10 @@ class SpeechController {
     }
     this.notify();
 
-    const voice = this.currentVoice || getDefaultVoiceOption();
+    const voice =
+      this.currentVoice ||
+      resolveVoiceOptionForPlayback({ selectionMode: 'automatic' }).voiceOption ||
+      getDefaultVoiceOption();
     const fragmentId = `sc-${expectedSessionId}-p${this.currentParagraphIndex}`;
     this.activeFragmentId = fragmentId;
     this.fragmentSettled = false;
@@ -139,6 +143,7 @@ class SpeechController {
         sessionId: expectedSessionId,
         fragmentId,
         startChunkIndex,
+        selectionMode: voice.id === 'default' ? 'automatic' : 'explicit',
       },
       {
         onProgress: (info) => {

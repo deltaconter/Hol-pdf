@@ -19,7 +19,8 @@ import {
   RotateCw,
 } from 'lucide-react';
 import { geminiService, AskBookResult } from '../utils/geminiService';
-import { getVoiceOptions, getDefaultVoiceOption } from '../utils/browserVoices';
+import { getDefaultVoiceOption } from '../utils/browserVoices';
+import { resolveVoiceOptionForPlayback } from '../utils/voices/voiceRecommendation';
 import { speakChunked, SpeechChunkHandle } from '../utils/speechText';
 import { continuousPlayback } from '../utils/continuousPlayback';
 import { loadStoredProfile } from '../utils/profileStorage';
@@ -68,6 +69,7 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
   const [quotaExceeded, setQuotaExceeded] = useState(false);
   const [quotaLimit, setQuotaLimit] = useState<number>(5);
   const [remainingQuestions, setRemainingQuestions] = useState<number | null>(null);
+  const [speechNotice, setSpeechNotice] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const speechHandleRef = useRef<SpeechChunkHandle | null>(null);
   const speechGenRef = useRef<number>(0);
@@ -109,6 +111,7 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
       speechHandleRef.current?.cancel();
       speechHandleRef.current = null;
       setSpeakingMessageId(null);
+      setSpeechNotice(null);
     }
     return () => {
       speechGenRef.current += 1;
@@ -261,11 +264,30 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
 
   const getCurrentVoice = (): VoiceOption => {
     const voiceId = userProfile?.currentVoiceId || loadStoredProfile()?.currentVoiceId;
-    if (voiceId) {
-      const matched = getVoiceOptions().find((v) => v.id === voiceId);
-      if (matched) return matched;
+    if (voiceId && voiceId !== 'default') {
+      const { resolution, voiceOption } = resolveVoiceOptionForPlayback({
+        explicitVoiceId: voiceId,
+        targetLanguage: null,
+      });
+      if (resolution.canSpeak && voiceOption) {
+        return voiceOption;
+      }
+      return {
+        id: voiceId,
+        name: voiceId,
+        tone: 'Standard',
+        engine: 'browser',
+        isPremiumOnly: false,
+        isGeminiHd: false,
+        language: '',
+        rate: 1,
+        pitch: 1,
+      };
     }
-    return getDefaultVoiceOption();
+    const { voiceOption } = resolveVoiceOptionForPlayback({
+      selectionMode: 'automatic',
+    });
+    return voiceOption || getDefaultVoiceOption();
   };
 
   const handleSpeak = (id: string, text: string) => {
@@ -287,23 +309,30 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
     speechHandleRef.current?.cancel();
     speechHandleRef.current = null;
     setSpeakingMessageId(id);
+    setSpeechNotice(null);
 
     // Strip markdown chars for clean voice
     const cleanSpeech = markdownToPlainText(text, { forSpeech: true }).replace(/[«»]/g, ' ');
+    const chosenVoice = getCurrentVoice();
 
     speechHandleRef.current = speakChunked({
       text: cleanSpeech,
-      voice: getCurrentVoice(),
+      voiceId: chosenVoice.id,
+      voice: chosenVoice,
+      selectionMode: chosenVoice.id === 'default' ? 'automatic' : 'explicit',
       speed: continuousPlayback.getState().speed,
       onEnd: () => {
         if (myGen !== speechGenRef.current) return;
         speechHandleRef.current = null;
         setSpeakingMessageId(null);
       },
-      onError: () => {
+      onError: (err) => {
         if (myGen !== speechGenRef.current) return;
         speechHandleRef.current = null;
         setSpeakingMessageId(null);
+        if (err.code === 'voice-unavailable' || err.code === 'language-unavailable') {
+          setSpeechNotice(err.message);
+        }
       },
     });
   };
@@ -553,6 +582,22 @@ export const AskTheBookModal: React.FC<AskTheBookModalProps> = ({
 
         {/* Input Bar */}
         <div className="p-3 bg-[#080d1a] border-t border-slate-800 space-y-2">
+          {speechNotice && (
+            <div className="px-3 py-2 rounded-xl bg-rose-950/70 border border-rose-500/40 text-rose-100 text-[11px] font-medium flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle size={14} className="text-rose-400 shrink-0" />
+                <span>{speechNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSpeechNotice(null)}
+                className="text-rose-300 hover:text-white cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
           {quotaExceeded && (
             <div className="px-3 py-2 rounded-xl bg-amber-950/60 border border-amber-500/40 text-amber-200 text-[11px] font-medium flex items-center gap-2">
               <AlertCircle size={14} className="text-amber-400 shrink-0" />

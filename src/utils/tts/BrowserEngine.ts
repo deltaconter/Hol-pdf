@@ -1,5 +1,10 @@
 import type { VoiceOption } from '../../types';
-import { getDefaultVoiceOption, getVoiceOptions } from '../browserVoices';
+import { findCatalogVoiceOptionById } from '../voices/voiceCatalog';
+import {
+  LANGUAGE_UNAVAILABLE_MESSAGE,
+  resolveVoiceOptionForPlayback,
+  VOICE_UNAVAILABLE_MESSAGE,
+} from '../voices/voiceRecommendation';
 import { speakChunked, SpeechChunkHandle, SpeechErrorDetail } from '../speechText';
 import type {
   TTSEngine,
@@ -9,7 +14,7 @@ import type {
   TTSErrorCode,
   TTSPlayParams,
 } from './engine';
-import { playbackDiagnostics } from './playbackDiagnostics';
+import { CancellationReason, playbackDiagnostics } from './playbackDiagnostics';
 
 const KNOWN_SPEECH_ERROR_CODES = new Set<TTSErrorCode>([
   'canceled',
@@ -37,10 +42,17 @@ export function classifySpeechError(rawError: unknown): TTSEngineError {
     ? (rawCode as TTSErrorCode)
     : 'unknown';
 
+  const fallbackMsg =
+    code === 'voice-unavailable'
+      ? VOICE_UNAVAILABLE_MESSAGE
+      : code === 'language-unavailable'
+      ? LANGUAGE_UNAVAILABLE_MESSAGE
+      : 'La lecture vocale a été interrompue.';
+
   const message =
     typeof detail?.message === 'string' && detail.message.trim()
       ? detail.message
-      : 'La lecture vocale a été interrompue.';
+      : fallbackMsg;
 
   const recoverable = code !== 'unavailable';
 
@@ -49,6 +61,8 @@ export function classifySpeechError(rawError: unknown): TTSEngineError {
     message,
     recoverable,
     cause: rawError,
+    unavailableVoiceId: detail?.unavailableVoiceId ?? null,
+    suggestedAlternatives: detail?.suggestedAlternatives,
   };
 }
 
@@ -64,21 +78,57 @@ export class BrowserEngine implements TTSEngine {
   private lastEvents: TTSEngineEvents | undefined = undefined;
 
   private resolveVoice(params: TTSPlayParams): VoiceOption {
-    if (params.voice) {
+    if (params.voice && (params.voice.id !== 'default' || !params.voiceId || params.voiceId === 'default')) {
       return params.voice;
     }
 
     if (params.voiceId && params.voiceId !== 'default') {
-      const matched = getVoiceOptions().find((v) => v.id === params.voiceId);
+      const matched = findCatalogVoiceOptionById(params.voiceId);
       if (matched) return matched;
+      // Preserve explicit ID so speakChunked refuses silent replacement and reports voice-unavailable
+      return {
+        id: params.voiceId,
+        name: params.voiceId,
+        tone: 'Standard',
+        engine: 'browser',
+        isPremiumOnly: false,
+        isGeminiHd: false,
+        language: params.language || '',
+        rate: 1,
+        pitch: 1,
+      };
     }
 
-    return getDefaultVoiceOption();
+    const { voiceOption } = resolveVoiceOptionForPlayback({
+      targetLanguage: params.language || null,
+      selectionMode: params.selectionMode ?? 'automatic',
+      allowRemote: params.allowRemoteVoice,
+      requireLocal: params.requireLocalVoice,
+      allowUnknownOrigin: params.allowUnknownOrigin,
+      remoteConsentGranted: params.remoteConsentGranted,
+      strictLanguageMatch: params.strictLanguageMatch,
+    });
+
+    if (voiceOption) {
+      return voiceOption;
+    }
+
+    return {
+      id: 'default',
+      name: 'Voix du navigateur',
+      tone: 'Standard',
+      engine: 'browser',
+      isPremiumOnly: false,
+      isGeminiHd: false,
+      language: params.language || 'fr-FR',
+      rate: 1,
+      pitch: 1,
+    };
   }
 
-  private clearActiveHandle() {
+  private clearActiveHandle(reason: CancellationReason = 'user-stop') {
     if (this.activeHandle) {
-      this.activeHandle.cancel();
+      this.activeHandle.cancel(reason);
       this.activeHandle = null;
     }
   }
@@ -89,7 +139,7 @@ export class BrowserEngine implements TTSEngine {
     this.playGeneration += 1;
     const myGen = this.playGeneration;
 
-    this.clearActiveHandle();
+    this.clearActiveHandle('superseded');
     this.isPausedState = false;
     this.currentChunkIndex = Math.max(0, params.startChunkIndex ?? 0);
     this.lastParams = params;
@@ -100,7 +150,15 @@ export class BrowserEngine implements TTSEngine {
 
     this.activeHandle = speakChunked({
       text: params.text,
+      voiceId: params.voiceId,
       voice: resolvedVoice,
+      targetLanguage: params.language,
+      selectionMode: params.selectionMode,
+      allowRemoteVoice: params.allowRemoteVoice,
+      requireLocalVoice: params.requireLocalVoice,
+      allowUnknownOrigin: params.allowUnknownOrigin,
+      remoteConsentGranted: params.remoteConsentGranted,
+      strictLanguageMatch: params.strictLanguageMatch,
       speed: params.speed,
       volume: params.volume,
       startChunkIndex: this.currentChunkIndex,
@@ -111,6 +169,8 @@ export class BrowserEngine implements TTSEngine {
       fragmentId: params.fragmentId,
       prepDurationMs: params.prepDurationMs,
       experimentalQueueNext: params.experimentalNativeQueue,
+      playbackSource: params.playbackSource ?? 'main',
+      plannedPauseBeforeMs: params.plannedPauseBeforeMs ?? null,
       onChunkPrepared: (chunkIndex) => {
         if (this.isDisposed || myGen !== this.playGeneration) return;
         this.currentChunkIndex = chunkIndex;
@@ -196,15 +256,17 @@ export class BrowserEngine implements TTSEngine {
     }
   }
 
-  public stop(): void {
+  public stop(reason: CancellationReason = 'user-stop'): void {
     this.playGeneration += 1;
     this.isPausedState = false;
-    this.clearActiveHandle();
-    playbackDiagnostics.resetTimeline();
+    this.clearActiveHandle(reason);
+    if (!this.lastParams || (this.lastParams.playbackSource ?? 'main') === 'main') {
+      playbackDiagnostics.resetTimeline();
+    }
   }
 
   public dispose(): void {
-    this.stop();
+    this.stop('user-stop');
     this.isDisposed = true;
     this.lastParams = null;
     this.lastEvents = undefined;

@@ -46,6 +46,7 @@ import { soundscapeEngine, SoundscapeType, SOUNDSCAPE_OPTIONS } from '../utils/s
 import { SoundscapeModal } from '../components/SoundscapeModal';
 import { AskTheBookModal } from '../components/AskTheBookModal';
 import { PremiumModal } from '../components/PremiumModal';
+import { AdaptiveVoiceBanner } from '../components/AdaptiveVoiceBanner';
 import { getDefaultVoiceOption } from '../utils/browserVoices';
 import { PREMIUM_ENABLED } from '../config';
 
@@ -58,7 +59,9 @@ interface ReaderScreenProps {
   onNavigate: (screen: AppScreen) => void;
   onOpenAudio: (doc: DocumentItem) => void;
   onOpenVoiceSelector?: () => void;
+  onOpenVoiceComparator?: (suggestedVoiceIds?: string[]) => void;
   onUpdateProgressPage?: (page: number) => void;
+  onSelectVoice?: (voice: VoiceOption) => void;
   onOpenUpload?: () => void;
 }
 
@@ -71,7 +74,9 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   onNavigate,
   onOpenAudio,
   onOpenVoiceSelector,
+  onOpenVoiceComparator,
   onUpdateProgressPage,
+  onSelectVoice,
   onOpenUpload,
 }) => {
   if (!document) {
@@ -136,6 +141,8 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   const [showAskTheBook, setShowAskTheBook] = useState(false);
   const [showPremiumModal, setShowPremiumModal] = useState(false);
   const [soundscapeType, setSoundscapeType] = useState<SoundscapeType>(soundscapeEngine.getCurrentType());
+  const [playbackStatus, setPlaybackStatus] = useState<string>(() => continuousPlayback.getState().status);
+  const [diagnosticsRefreshTick, setDiagnosticsRefreshTick] = useState(0);
 
   useEffect(() => {
     return soundscapeEngine.subscribe((type) => {
@@ -228,10 +235,14 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
         return;
       }
 
+      setPlaybackStatus(state.status);
       setIsAutoReading(state.status === 'playing');
       setIsLoadingAudio(state.status === 'loading');
       setIsSlowVoiceStartup(state.status === 'loading' && state.isSlowVoiceStartup);
       setPlaybackError(state.status === 'error' ? state.error : null);
+      if (state.status === 'playing' || state.status === 'completed') {
+        setDiagnosticsRefreshTick((n) => n + 1);
+      }
       setReadingParagraphIndex(
         state.isPlaying || state.status === 'loading' || state.status === 'error'
           ? state.paragraphIndex
@@ -571,41 +582,104 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
         </div>
       </div>
 
-      {/* Discrete synthesis interruption notice */}
+      {/* Discrete synthesis interruption / voice unavailability notice */}
       {playbackError && (
         <div
           role="status"
-          className="mx-4 mt-2 px-3 py-2 rounded-xl bg-rose-950/80 border border-rose-500/40 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-100 z-10 shadow-sm"
+          className="mx-4 mt-2 px-3 py-2 rounded-xl bg-rose-950/80 border border-rose-500/40 space-y-2 text-xs text-rose-100 z-10 shadow-sm"
         >
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertCircle size={14} className="text-rose-400 flex-shrink-0" />
-            <span className="font-medium">{playbackError.message}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle size={14} className="text-rose-400 flex-shrink-0" />
+              <span className="font-medium">{playbackError.message}</span>
+            </div>
+            <div className="flex items-center gap-1.5 flex-shrink-0">
+              {(playbackError.code === 'voice-unavailable' ||
+                playbackError.code === 'language-unavailable') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onOpenVoiceSelector) {
+                      onOpenVoiceSelector();
+                    } else {
+                      onNavigate('voices');
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold cursor-pointer transition-colors"
+                >
+                  Choisir une autre voix
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => continuousPlayback.retry()}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                  playbackError.code === 'voice-unavailable' ||
+                  playbackError.code === 'language-unavailable'
+                    ? 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                    : 'bg-rose-600 hover:bg-rose-500 text-white'
+                }`}
+              >
+                <RotateCw size={11} />
+                <span>Réessayer</span>
+              </button>
+              {playbackError.code !== 'voice-unavailable' &&
+                playbackError.code !== 'language-unavailable' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onOpenVoiceSelector) {
+                        onOpenVoiceSelector();
+                      } else {
+                        onNavigate('voices');
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer transition-colors"
+                  >
+                    Changer de voix
+                  </button>
+                )}
+            </div>
           </div>
-          <div className="flex items-center gap-1.5 flex-shrink-0">
-            <button
-              type="button"
-              onClick={() => continuousPlayback.retry()}
-              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
-            >
-              <RotateCw size={11} />
-              <span>Réessayer</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (onOpenVoiceSelector) {
-                  onOpenVoiceSelector();
-                } else {
-                  onNavigate('voices');
-                }
-              }}
-              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer transition-colors"
-            >
-              Changer de voix
-            </button>
-          </div>
+          {playbackError.suggestedAlternatives &&
+            playbackError.suggestedAlternatives.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-rose-500/20">
+                <span className="text-[10px] text-rose-200/80">Alternatives :</span>
+                {playbackError.suggestedAlternatives.slice(0, 3).map((alt) => (
+                  <button
+                    key={alt.id}
+                    type="button"
+                    onClick={() => {
+                      onSelectVoice?.(alt);
+                      continuousPlayback.setVoice(alt);
+                    }}
+                    className="px-2 py-0.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-rose-400/30 text-[10px] font-medium text-rose-100 cursor-pointer transition-colors"
+                  >
+                    {alt.name}
+                  </button>
+                ))}
+              </div>
+            )}
         </div>
       )}
+
+      {/* Discrete adaptive voice performance recommendation */}
+      <AdaptiveVoiceBanner
+        currentVoice={activeVoice}
+        playbackStatus={playbackStatus}
+        hasActiveError={Boolean(playbackError)}
+        refreshSignal={diagnosticsRefreshTick}
+        className="mx-4 mt-2 z-10"
+        onCompareVoices={(ids) => {
+          if (onOpenVoiceComparator) {
+            onOpenVoiceComparator(ids);
+          } else if (onOpenVoiceSelector) {
+            onOpenVoiceSelector();
+          } else {
+            onNavigate('voices');
+          }
+        }}
+      />
 
       {/* Highlighter Color Picker Tray (when highlight mode is toggled) */}
       {highlightMode && (

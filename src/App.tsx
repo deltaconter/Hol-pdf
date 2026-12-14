@@ -15,14 +15,19 @@ import { HistoryScreen } from './screens/HistoryScreen';
 import { ImportModal } from './components/ImportModal';
 import { PremiumModal } from './components/PremiumModal';
 import { AskTheBookModal } from './components/AskTheBookModal';
-import { getDocumentFullContext } from './utils/documentPages';
+import { getDocumentFullContext, getDocumentPageContent } from './utils/documentPages';
 import { speechController } from './utils/audioSpeech';
 import {
-  getVoiceOptions,
   getDefaultVoiceOption,
   ensureVoicesLoaded,
   subscribeToVoices,
 } from './utils/browserVoices';
+import {
+  findCatalogVoiceOptionById,
+  removeStoredVoicePreferences,
+  resolveVoiceOptionForPlayback,
+  setVoicePreferencesUser,
+} from './utils/voices';
 import { continuousPlayback } from './utils/continuousPlayback';
 import { PREMIUM_ENABLED } from './config';
 import {
@@ -66,6 +71,8 @@ export default function App() {
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [isLibraryLoading, setIsLibraryLoading] = useState(false);
   const [voiceReturnScreen, setVoiceReturnScreen] = useState<'audio' | 'reader' | 'profile'>('audio');
+  const [comparatorInitialVoiceIds, setComparatorInitialVoiceIds] = useState<string[] | undefined>(undefined);
+  const [openComparatorOnMount, setOpenComparatorOnMount] = useState(false);
 
   const currentScreenRef = React.useRef<AppScreen>(currentScreen);
   currentScreenRef.current = currentScreen;
@@ -81,27 +88,63 @@ export default function App() {
     currentVoiceIdPrefRef.current = userProfile.currentVoiceId || '';
   }, [userProfile.currentVoiceId]);
 
+  const resolveAppVoice = React.useCallback(
+    (preferredId?: string | null, previousVoice?: VoiceOption): VoiceOption => {
+      const cleanPref = preferredId && preferredId !== 'default' ? preferredId : null;
+      if (cleanPref) {
+        const { resolution, voiceOption } = resolveVoiceOptionForPlayback({
+          explicitVoiceId: cleanPref,
+          targetLanguage: previousVoice?.language || null,
+        });
+        if (resolution.canSpeak && voiceOption) {
+          return voiceOption;
+        }
+        // Preserve saved preference ID cleanly when voice is unavailable or temporarily absent
+        if (previousVoice && previousVoice.id === cleanPref) {
+          return previousVoice;
+        }
+        return {
+          id: cleanPref,
+          name: cleanPref,
+          tone: 'Standard',
+          engine: 'browser',
+          isPremiumOnly: false,
+          isGeminiHd: false,
+          language: previousVoice?.language || 'fr-FR',
+          rate: 1,
+          pitch: 1,
+        };
+      }
+
+      if (previousVoice && previousVoice.id !== 'default') {
+        const stillAvailable = findCatalogVoiceOptionById(previousVoice.id);
+        if (stillAvailable) return stillAvailable;
+        return previousVoice;
+      }
+
+      const { voiceOption } = resolveVoiceOptionForPlayback({
+        targetLanguage: previousVoice?.language || null,
+        selectionMode: 'automatic',
+      });
+      return voiceOption || getDefaultVoiceOption();
+    },
+    []
+  );
+
+  const handleSelectVoice = React.useCallback((voice: VoiceOption) => {
+    setCurrentVoice(voice);
+    setUserProfile((prev) => ({ ...prev, currentVoiceId: voice.id }));
+  }, []);
+
   React.useEffect(() => {
     const syncLoadedVoices = () => {
-      const options = getVoiceOptions();
-      if (options.length === 0) return;
-
       const prefId = currentVoiceIdPrefRef.current;
-      setCurrentVoice((prev) => {
-        if (prefId) {
-          const matched = options.find((v) => v.id === prefId);
-          if (matched) return matched;
-        }
-        if (!prev || prev.id === 'default' || !options.some((v) => v.id === prev.id)) {
-          return getDefaultVoiceOption();
-        }
-        return prev;
-      });
+      setCurrentVoice((prev) => resolveAppVoice(prefId, prev));
     };
 
     void ensureVoicesLoaded().then(syncLoadedVoices);
     return subscribeToVoices(syncLoadedVoices);
-  }, []);
+  }, [resolveAppVoice]);
 
   const saveDebounceTimers = React.useRef<
     Map<string, { timer: ReturnType<typeof setTimeout>; doc: DocumentItem }>
@@ -250,6 +293,7 @@ export default function App() {
           setHasValidSession(true);
           setStorageUser(normalizedNext);
           setProfileStorageUser(normalizedNext);
+          setVoicePreferencesUser(normalizedNext);
 
           try {
             await adoptLegacyStorageForUser(normalizedNext);
@@ -292,11 +336,7 @@ export default function App() {
                 : sessionName,
           };
 
-          const options = getVoiceOptions();
-          const restoredVoice =
-            (mergedProfile.currentVoiceId
-              ? options.find((v) => v.id === mergedProfile.currentVoiceId)
-              : undefined) || getDefaultVoiceOption();
+          const restoredVoice = resolveAppVoice(mergedProfile.currentVoiceId);
           setCurrentVoice(restoredVoice);
           setUserProfile(mergedProfile);
         } else {
@@ -306,6 +346,7 @@ export default function App() {
           setIsLibraryLoading(false);
           setStorageUser(null);
           setProfileStorageUser(null);
+          setVoicePreferencesUser(null);
 
           if (shouldNavigateToLogin && currentUserIdRef.current === null) {
             setCurrentScreen('login');
@@ -313,7 +354,7 @@ export default function App() {
         }
       });
     },
-    [flushPendingDocumentSaves, ensurePersistentStorageOnce]
+    [flushPendingDocumentSaves, ensurePersistentStorageOnce, resolveAppVoice]
   );
 
   // If user is on login screen and a valid session becomes active, navigate to home
@@ -582,9 +623,17 @@ export default function App() {
             onOpenAudio={handleOpenAudio}
             onOpenVoiceSelector={() => {
               setVoiceReturnScreen('reader');
+              setOpenComparatorOnMount(false);
+              setCurrentScreen('voices');
+            }}
+            onOpenVoiceComparator={(ids) => {
+              setVoiceReturnScreen('reader');
+              setComparatorInitialVoiceIds(ids);
+              setOpenComparatorOnMount(true);
               setCurrentScreen('voices');
             }}
             onUpdateProgressPage={handleActiveDocProgress}
+            onSelectVoice={handleSelectVoice}
             onOpenUpload={() => setIsImportModalOpen(true)}
           />
         );
@@ -597,26 +646,43 @@ export default function App() {
             onNavigate={setCurrentScreen}
             onOpenVoiceSelector={() => {
               setVoiceReturnScreen('audio');
+              setOpenComparatorOnMount(false);
+              setCurrentScreen('voices');
+            }}
+            onOpenVoiceComparator={(ids) => {
+              setVoiceReturnScreen('audio');
+              setComparatorInitialVoiceIds(ids);
+              setOpenComparatorOnMount(true);
               setCurrentScreen('voices');
             }}
             onOpenAskTheBook={handleOpenAskTheBook}
             onUpdateProgressPage={handleActiveDocProgress}
+            onSelectVoice={handleSelectVoice}
             onOpenUpload={() => setIsImportModalOpen(true)}
           />
         );
-      case 'voices':
+      case 'voices': {
+        const excerptText = activeDocument
+          ? getDocumentPageContent(activeDocument, activeDocument.progressPage || 1)
+              .paragraphs.map((p) => p.text)
+              .join(' ')
+              .slice(0, 420)
+          : null;
         return (
           <VoiceSelectorScreen
             selectedVoice={currentVoice}
-            onSelectVoice={(voice) => {
-              setCurrentVoice(voice);
-              setUserProfile((prev) => ({ ...prev, currentVoiceId: voice.id }));
-            }}
+            onSelectVoice={handleSelectVoice}
             onBack={() => setCurrentScreen(voiceReturnScreen)}
             userProfile={userProfile}
             onOpenPremium={PREMIUM_ENABLED ? () => setIsPremiumModalOpen(true) : undefined}
+            activeDocumentExcerpt={excerptText}
+            targetLanguage={currentVoice.language}
+            initialCompareVoiceIds={comparatorInitialVoiceIds}
+            openComparatorOnMount={openComparatorOnMount}
+            onConsumeComparatorOpen={() => setOpenComparatorOnMount(false)}
           />
         );
+      }
       case 'library':
         return (
           <LibraryScreen
@@ -680,6 +746,7 @@ export default function App() {
               if (targetId) {
                 void deleteUserStorage(targetId);
                 removeStoredProfile(targetId);
+                removeStoredVoicePreferences(targetId);
               }
               lastActiveUserIdRef.current = null;
               currentUserIdRef.current = null;
@@ -687,6 +754,7 @@ export default function App() {
               skipNextProfileCacheRef.current = true;
               setStorageUser(null);
               setProfileStorageUser(null);
+              setVoicePreferencesUser(null);
               setCurrentUserId(null);
               setDocuments([]);
               setActiveDocument(null);
