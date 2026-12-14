@@ -56,33 +56,42 @@ function getBaseTargetMsForEnding(
 
 /**
  * Computes additional silence after an intra-paragraph segment boundary.
- * Never double-stacks with native browser pauses at commas/colons/semicolons/periods.
+ * Avoids stacking JS delays on regular sentence/comma boundaries so native voice prosody leads.
  */
 export function computeSegmentExtraPauseMs(input: SegmentPauseInput): number {
   const config = input.config || getNaturalReadingConfig();
-  if (!config.enabled || !config.enableNaturalBreathing) {
+  if (
+    !config.enabled ||
+    !config.enableNaturalBreathing ||
+    !config.enableIntraParagraphExtraPauses ||
+    config.extraPauseScale <= 0
+  ) {
     return 0;
   }
 
-  // Paragraph-end pause is handled by the controller's pendingAdvance transition timer
+  // Paragraph-end pause is handled exclusively by the controller's pendingAdvance transition timer
   if (input.isParagraphEnd) {
     return 0;
   }
 
-  // Internal commas/colons/semicolons/periods rely primarily on native prosody;
-  // only stronger expressive endings add a measured extra breath between separate segments.
+  // Regular periods, commas, colons, semicolons inside the same paragraph rely on native TTS prosody
+  // to avoid introducing unnecessary silence + remote synthesis stalls between sentences.
   if (
     input.endingPunctuation === 'comma' ||
+    input.endingPunctuation === 'colon' ||
+    input.endingPunctuation === 'semicolon' ||
+    input.endingPunctuation === 'period' ||
     input.endingPunctuation === 'none'
   ) {
     return 0;
   }
 
+  // Only stronger expressive boundaries (question, exclamation, ellipsis) when split across utterances
   const targetTotal = getBaseTargetMsForEnding(input.endingPunctuation, config);
-  const netExtra = Math.max(0, targetTotal - config.nativeBrowserPauseCreditMs);
+  const netExtra = Math.max(0, Math.min(180, targetTotal - config.nativeBrowserPauseCreditMs - 80));
   if (netExtra === 0) return 0;
 
-  return Math.round(netExtra * getSpeedPauseFactor(input.speed));
+  return Math.round(netExtra * getSpeedPauseFactor(input.speed) * config.extraPauseScale);
 }
 
 export function resolveTransitionContext(input: {
@@ -92,7 +101,11 @@ export function resolveTransitionContext(input: {
 }): TransitionContextKind {
   const { fromPlan, toPlan, pageChanged } = input;
 
-  if (fromPlan?.continuesOntoNextPage || toPlan?.isCrossPageContinuation || toPlan?.structureType === 'continuation') {
+  if (
+    fromPlan?.continuesOntoNextPage ||
+    toPlan?.isCrossPageContinuation ||
+    toPlan?.structureType === 'continuation'
+  ) {
     return 'continuation';
   }
 
@@ -128,14 +141,18 @@ export function resolveTransitionContext(input: {
 }
 
 /**
- * Replaces the rigid 280 ms transition delay with a contextual breathing duration,
- * while preserving exact 280 ms legacy timing when compatibility mode is enabled.
+ * Computes one unified contextual breathing delay per paragraph/page boundary,
+ * preventing sentence + fragment + paragraph pause stacking.
  */
 export function computeParagraphTransitionDelayMs(input: TransitionDelayInput): number {
   const config = input.config || getNaturalReadingConfig();
 
   if (!config.enabled || !config.enableNaturalBreathing || config.useLegacyTransitionDelay) {
     return config.legacyTransitionDelayMs;
+  }
+
+  if (config.extraPauseScale <= 0) {
+    return 0;
   }
 
   const context = resolveTransitionContext({
@@ -146,7 +163,7 @@ export function computeParagraphTransitionDelayMs(input: TransitionDelayInput): 
 
   const targets = config.pauseTargetsMs;
   const nativeCredit = config.nativeBrowserPauseCreditMs;
-  const factor = getSpeedPauseFactor(input.speed);
+  const factor = getSpeedPauseFactor(input.speed) * config.extraPauseScale;
 
   let desiredTotalMs: number;
   switch (context) {
@@ -175,7 +192,6 @@ export function computeParagraphTransitionDelayMs(input: TransitionDelayInput): 
       break;
   }
 
-  // Factor in extra expressiveness from the ending punctuation of the preceding paragraph
   if (input.fromPlan?.endingPunctuation === 'ellipsis') {
     desiredTotalMs = Math.max(desiredTotalMs, targets.ellipsis + 80);
   } else if (

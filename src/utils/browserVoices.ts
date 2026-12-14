@@ -3,6 +3,7 @@ import { VoiceOption } from '../types';
 export type VoiceQualityLabel = 'Naturelle' | 'Bonne' | 'Standard';
 
 let cachedVoices: SpeechSynthesisVoice[] = [];
+let cachedFrenchVoices: SpeechSynthesisVoice[] | null = null;
 const listeners = new Set<(voices: SpeechSynthesisVoice[]) => void>();
 let voicesChangedBound = false;
 
@@ -17,12 +18,14 @@ function hasSpeechSynthesis(): boolean {
 function refreshVoicesCache(): SpeechSynthesisVoice[] {
   if (!hasSpeechSynthesis()) {
     cachedVoices = [];
+    cachedFrenchVoices = null;
     return cachedVoices;
   }
   try {
     const list = window.speechSynthesis.getVoices();
     if (Array.isArray(list)) {
       cachedVoices = list;
+      cachedFrenchVoices = null;
     }
   } catch {
     // Ignore browser speechSynthesis errors
@@ -148,6 +151,9 @@ function getQualityLabel(voice: SpeechSynthesisVoice): VoiceQualityLabel {
 export function getFrenchVoices(): SpeechSynthesisVoice[] {
   ensureVoicesChangedListener();
   const all = getAllVoices();
+  if (cachedFrenchVoices !== null && cachedVoices.length > 0) {
+    return cachedFrenchVoices;
+  }
   const seenUris = new Set<string>();
   const french: SpeechSynthesisVoice[] = [];
 
@@ -159,11 +165,16 @@ export function getFrenchVoices(): SpeechSynthesisVoice[] {
     french.push(voice);
   }
 
-  return french.sort((a, b) => {
+  french.sort((a, b) => {
     const diff = scoreVoice(b) - scoreVoice(a);
     if (diff !== 0) return diff;
     return (a.name || '').localeCompare(b.name || '', 'fr');
   });
+
+  if (cachedVoices.length > 0) {
+    cachedFrenchVoices = french;
+  }
+  return french;
 }
 
 function getRegionLabel(lang: string): string | null {

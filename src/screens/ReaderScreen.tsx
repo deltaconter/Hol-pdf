@@ -127,6 +127,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   // Auto-reading state from centralized engine
   const [isAutoReading, setIsAutoReading] = useState(false);
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
+  const [isSlowVoiceStartup, setIsSlowVoiceStartup] = useState(false);
   const [playbackError, setPlaybackError] = useState<ContinuousPlaybackError | null>(null);
   const [readingParagraphIndex, setReadingParagraphIndex] = useState<number>(-1);
   const [readingSpeed, setReadingSpeed] = useState<number>(1.15);
@@ -221,6 +222,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
       if (!isForThisDoc) {
         setIsAutoReading(false);
         setIsLoadingAudio(false);
+        setIsSlowVoiceStartup(false);
         setPlaybackError(null);
         setReadingParagraphIndex(-1);
         return;
@@ -228,6 +230,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
 
       setIsAutoReading(state.status === 'playing');
       setIsLoadingAudio(state.status === 'loading');
+      setIsSlowVoiceStartup(state.status === 'loading' && state.isSlowVoiceStartup);
       setPlaybackError(state.status === 'error' ? state.error : null);
       setReadingParagraphIndex(
         state.isPlaying || state.status === 'loading' || state.status === 'error'
@@ -513,7 +516,13 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
               <Play size={14} />
             )}
             <span>
-              {isLoadingAudio ? 'Chargement...' : isAutoReading ? 'Pause audio' : 'Écouter la page'}
+              {isLoadingAudio
+                ? isSlowVoiceStartup
+                  ? 'Préparation de la voix...'
+                  : 'Chargement...'
+                : isAutoReading
+                ? 'Pause audio'
+                : 'Écouter la page'}
             </span>
           </button>
 

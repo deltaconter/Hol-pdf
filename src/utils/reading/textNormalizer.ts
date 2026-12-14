@@ -152,7 +152,14 @@ const PROTECTED_COMPOUND_SUFFIXES = new Set([
 export function isFrenchLanguage(language?: string): boolean {
   if (!language) return true;
   const normalized = language.trim().toLowerCase();
-  return normalized === 'fr' || normalized.startsWith('fr-') || normalized.startsWith('fr_');
+  return (
+    normalized === 'fr' ||
+    normalized.startsWith('fr-') ||
+    normalized.startsWith('fr_') ||
+    normalized.startsWith('français') ||
+    normalized.startsWith('francais') ||
+    normalized === 'french'
+  );
 }
 
 export function repairLineBrokenHyphens(text: string): string {

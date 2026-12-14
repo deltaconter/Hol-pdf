@@ -2,6 +2,8 @@ import type {
   EngineFragmentLimits,
   NaturalReadingConfig,
   TTSEngineProfile,
+  UtteranceLimits,
+  UtteranceProfile,
 } from './readingTypes';
 
 export const NATURAL_READING_CONFIG: NaturalReadingConfig = {
@@ -16,6 +18,31 @@ export const NATURAL_READING_CONFIG: NaturalReadingConfig = {
   useLegacyTransitionDelay: false,
   legacyTransitionDelayMs: 280,
   nativeBrowserPauseCreditMs: 200,
+  utteranceGroupingEnabled: true,
+  utteranceProfile: 'balanced',
+  utteranceLimits: {
+    conservative: {
+      softMaxLength: 180,
+      hardMaxLength: 220,
+    },
+    balanced: {
+      softMaxLength: 280,
+      hardMaxLength: 350,
+    },
+    extended: {
+      softMaxLength: 400,
+      hardMaxLength: 500,
+    },
+  },
+  enableIntraParagraphExtraPauses: true,
+  extraPauseScale: 1.0,
+  enableTextLookahead: true,
+  experimentalNativeQueue: false,
+  latencyThresholdsMs: {
+    fastMs: 500,
+    moderateMs: 1500,
+    slowMs: 3000,
+  },
   engineLimits: {
     browser: {
       maxFragmentLength: 220,
@@ -41,12 +68,12 @@ export const NATURAL_READING_CONFIG: NaturalReadingConfig = {
     question: 420,
     exclamation: 420,
     ellipsis: 540,
-    paragraph: 620,
-    dialogue: 500,
-    listItem: 460,
-    subtitle: 840,
-    chapter: 1200,
-    pageChange: 680,
+    paragraph: 480,
+    dialogue: 440,
+    listItem: 420,
+    subtitle: 720,
+    chapter: 960,
+    pageChange: 560,
     continuation: 95,
   },
 };
@@ -57,6 +84,12 @@ let configVersion = 1;
 function cloneConfig(cfg: NaturalReadingConfig): NaturalReadingConfig {
   return {
     ...cfg,
+    utteranceLimits: {
+      conservative: { ...cfg.utteranceLimits.conservative },
+      balanced: { ...cfg.utteranceLimits.balanced },
+      extended: { ...cfg.utteranceLimits.extended },
+    },
+    latencyThresholdsMs: { ...cfg.latencyThresholdsMs },
     engineLimits: {
       browser: { ...cfg.engineLimits.browser },
       local: { ...cfg.engineLimits.local },
@@ -74,6 +107,24 @@ export function mergeNaturalReadingConfig(
   return {
     ...base,
     ...overrides,
+    utteranceLimits: {
+      conservative: {
+        ...base.utteranceLimits.conservative,
+        ...overrides.utteranceLimits?.conservative,
+      },
+      balanced: {
+        ...base.utteranceLimits.balanced,
+        ...overrides.utteranceLimits?.balanced,
+      },
+      extended: {
+        ...base.utteranceLimits.extended,
+        ...overrides.utteranceLimits?.extended,
+      },
+    },
+    latencyThresholdsMs: {
+      ...base.latencyThresholdsMs,
+      ...overrides.latencyThresholdsMs,
+    },
     engineLimits: {
       browser: {
         ...base.engineLimits.browser,
@@ -123,3 +174,11 @@ export function getEngineFragmentLimits(
 ): EngineFragmentLimits {
   return config.engineLimits[profile] || config.engineLimits.browser;
 }
+
+export function getUtteranceLimits(
+  profile: UtteranceProfile = activeConfig.utteranceProfile,
+  config: NaturalReadingConfig = activeConfig
+): UtteranceLimits {
+  return config.utteranceLimits[profile] || config.utteranceLimits.conservative;
+}
+

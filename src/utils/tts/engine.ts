@@ -39,6 +39,8 @@ export interface TTSPlayParams {
   chunks?: string[];
   chunkPausesMs?: number[];
   naturalReading?: boolean;
+  prepDurationMs?: number;
+  experimentalNativeQueue?: boolean;
 }
 
 export interface TTSStartEvent {

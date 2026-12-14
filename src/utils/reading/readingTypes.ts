@@ -1,5 +1,7 @@
 export type TTSEngineProfile = 'browser' | 'local' | 'studio';
 
+export type UtteranceProfile = 'conservative' | 'balanced' | 'extended';
+
 export type ParagraphStructureType =
   | 'title'
   | 'subtitle'
@@ -52,6 +54,22 @@ export interface SpeechSegment {
   isCrossPageContinuation?: boolean;
 }
 
+export interface SpeechUtteranceUnit {
+  id: string;
+  utteranceIndex: number;
+  spokenText: string;
+  sourceSegments: SpeechSegment[];
+  sourceSegmentIndices: number[];
+  page: number;
+  paragraphIndex: number;
+  sourceStart: number;
+  sourceEnd: number;
+  endingPunctuation: EndingPunctuationType;
+  recommendedExtraPauseMs: number;
+  characters: number;
+  words: number;
+}
+
 export type MarginSkipReason =
   | 'isolated-page-number'
   | 'repeated-header'
@@ -72,6 +90,7 @@ export interface ParagraphReadingPlan {
   isCrossPageContinuation: boolean;
   continuesOntoNextPage: boolean;
   segments: SpeechSegment[];
+  utterances: SpeechUtteranceUnit[];
   transitionToNextMs: number;
   transitionContext: TransitionContextKind;
 }
@@ -80,6 +99,17 @@ export interface EngineFragmentLimits {
   maxFragmentLength: number;
   softTargetLength: number;
   minFragmentLength: number;
+}
+
+export interface UtteranceLimits {
+  softMaxLength: number;
+  hardMaxLength: number;
+}
+
+export interface LatencyThresholdsConfig {
+  fastMs: number;
+  moderateMs: number;
+  slowMs: number;
 }
 
 export interface PauseTargetsConfig {
@@ -111,6 +141,14 @@ export interface NaturalReadingConfig {
   useLegacyTransitionDelay: boolean;
   legacyTransitionDelayMs: number;
   nativeBrowserPauseCreditMs: number;
+  utteranceGroupingEnabled: boolean;
+  utteranceProfile: UtteranceProfile;
+  utteranceLimits: Record<UtteranceProfile, UtteranceLimits>;
+  enableIntraParagraphExtraPauses: boolean;
+  extraPauseScale: number;
+  enableTextLookahead: boolean;
+  experimentalNativeQueue: boolean;
+  latencyThresholdsMs: LatencyThresholdsConfig;
   engineLimits: Record<TTSEngineProfile, EngineFragmentLimits>;
   pauseTargetsMs: PauseTargetsConfig;
 }

@@ -3,6 +3,7 @@ import { createUtterance } from './browserVoices';
 import { normalizeForReading } from './reading/textNormalizer';
 import { segmentTextNaturally } from './reading/sentenceSegmenter';
 import { getEngineFragmentLimits, getNaturalReadingConfig } from './reading/readingConfig';
+import { playbackDiagnostics, VoiceLocality } from './tts/playbackDiagnostics';
 
 export interface SpeechErrorDetail {
   code: string;
@@ -20,6 +21,10 @@ export interface SpeakChunkedOptions {
   chunks?: string[];
   chunkPausesMs?: number[];
   naturalReading?: boolean;
+  sessionId?: number | string;
+  fragmentId?: string;
+  prepDurationMs?: number;
+  experimentalQueueNext?: boolean;
   onChunkPrepared?: (index: number, total: number, chunk: string) => void;
   onChunkStart?: (index: number, total: number, chunk: string) => void;
   onEnd: () => void;
@@ -169,6 +174,15 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
     onError,
   } = options;
 
+  interface QueuedUtteranceState {
+    idx: number;
+    chunk: string;
+    utterance: SpeechSynthesisUtterance;
+    started: boolean;
+    ended: boolean;
+    errored: SpeechSynthesisErrorEvent | null;
+  }
+
   let cancelled = false;
   let paused = false;
   let finishedOrFailed = false;
@@ -177,7 +191,12 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let chunkPauseTimer: ReturnType<typeof setTimeout> | null = null;
   let currentUtterance: SpeechSynthesisUtterance | null = null;
+  let queuedNext: QueuedUtteranceState | null = null;
   let activeArmTimerFn: (() => void) | null = null;
+  const retriedConservativeForChunk = new Set<number>();
+
+  const diagSessionId = options.sessionId ?? 'direct';
+  const diagFragmentId = options.fragmentId ?? 'direct';
 
   const clearTimer = () => {
     if (fallbackTimer !== null) {
@@ -199,6 +218,15 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
     }
   };
 
+  const detachQueuedUtterance = () => {
+    if (queuedNext) {
+      queuedNext.utterance.onstart = null;
+      queuedNext.utterance.onend = null;
+      queuedNext.utterance.onerror = null;
+      queuedNext = null;
+    }
+  };
+
   const cancel = () => {
     if (cancelled) return;
     cancelled = true;
@@ -207,6 +235,7 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
     activeArmTimerFn = null;
     clearTimer();
     detachUtterance();
+    detachQueuedUtterance();
 
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -272,6 +301,7 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
     activeArmTimerFn = null;
     clearTimer();
     detachUtterance();
+    detachQueuedUtterance();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
@@ -289,6 +319,7 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
     activeArmTimerFn = null;
     clearTimer();
     detachUtterance();
+    detachQueuedUtterance();
 
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -354,41 +385,111 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
 
   const initialIdx = Math.max(0, Math.min(startChunkIndex, chunks.length - 1));
   activeChunkIndex = initialIdx;
+  const chunkPauses = options.chunkPausesMs ? [...options.chunkPausesMs] : [];
 
+  // Only cancel when speechSynthesis actually holds active/pending/paused audio.
+  // Unconditional cancel() between paragraphs tears down remote Online TTS connections.
   try {
-    window.speechSynthesis.cancel();
+    const synth = window.speechSynthesis;
+    if (synth.speaking || synth.pending || synth.paused) {
+      synth.cancel();
+    }
   } catch {
     // Ignore
   }
 
   const clampedSpeed = Math.max(0.5, Math.min(2, Number.isFinite(speed) ? speed : 1.15));
 
-  const speakIndex = (idx: number) => {
-    if (cancelled || paused || finishedOrFailed) return;
-    if (idx >= chunks.length) {
-      finishedOrFailed = true;
-      activeArmTimerFn = null;
-      clearTimer();
-      detachUtterance();
-      onEnd();
-      return;
+  const getVoiceLocality = (utt: SpeechSynthesisUtterance): VoiceLocality => {
+    if (!utt.voice) return 'unknown';
+    return utt.voice.localService === false ? 'remote' : 'local';
+  };
+
+  const countWords = (value: string): number => {
+    const parts = value.trim().split(/\s+/).filter(Boolean);
+    return parts.length || 1;
+  };
+
+  const recordSubmittedForChunk = (idx: number, chunk: string, utt: SpeechSynthesisUtterance) => {
+    playbackDiagnostics.recordSpeakSubmitted({
+      sessionId: diagSessionId,
+      fragmentId: diagFragmentId,
+      fragmentIndex: idx,
+      voiceName: utt.voice?.name || voice?.name || 'Voix par défaut',
+      language: utt.lang || voice?.language || 'fr-FR',
+      voiceLocality: getVoiceLocality(utt),
+      characters: chunk.length,
+      words: countWords(chunk),
+      prepDurationMs: idx === initialIdx ? options.prepDurationMs ?? 0 : 0,
+      plannedPauseMs: Math.max(0, Math.round(chunkPauses[idx] ?? 0)),
+    });
+  };
+
+  const tryConservativeFallback = (
+    idx: number,
+    chunk: string,
+    errCode: string,
+    resolvedLang: string
+  ): boolean => {
+    const CONSERVATIVE_MAX_LEN = 220;
+    const isRetryableChunkError =
+      errCode === 'synthesis-failed' ||
+      errCode === 'timeout' ||
+      errCode === 'audio-busy' ||
+      errCode === 'unknown';
+
+    if (
+      !isRetryableChunkError ||
+      chunk.length <= CONSERVATIVE_MAX_LEN ||
+      retriedConservativeForChunk.has(idx)
+    ) {
+      return false;
     }
 
-    activeChunkIndex = idx;
-    const chunk = chunks[idx];
-    onChunkPrepared?.(idx, chunks.length, chunk);
+    const subFragments = segmentTextNaturally(chunk, {
+      language: resolvedLang,
+      maxFragmentLength: CONSERVATIVE_MAX_LEN,
+      softTargetLength: 180,
+      minFragmentLength: 40,
+      enableIntelligentSegmentation: true,
+    })
+      .map((s) => s.text.trim())
+      .filter(Boolean);
 
-    if (cancelled || paused || finishedOrFailed) return;
+    if (subFragments.length <= 1) {
+      return false;
+    }
 
-    const utterance = createUtterance(chunk, voice, clampedSpeed, volume);
+    const origPause = chunkPauses[idx] ?? 0;
+    chunks.splice(idx, 1, ...subFragments);
+    const insertedPauses = subFragments.map((_, subIdx) =>
+      subIdx === subFragments.length - 1 ? origPause : 0
+    );
+    chunkPauses.splice(idx, 1, ...insertedPauses);
+
+    for (let k = 0; k < subFragments.length; k++) {
+      retriedConservativeForChunk.add(idx + k);
+    }
+
+    return true;
+  };
+
+  const bindActiveUtterance = (
+    idx: number,
+    chunk: string,
+    utterance: SpeechSynthesisUtterance,
+    alreadySubmitted: boolean,
+    initialStarted: boolean
+  ) => {
     currentUtterance = utterance;
     let settled = false;
-    let chunkStarted = false;
+    let chunkStarted = initialStarted;
     let extensionsUsed = 0;
     const maxExtensions = 2;
 
-    const wordCount = chunk.split(/\s+/).filter(Boolean).length || 1;
+    const wordCount = countWords(chunk);
     const timeoutMs = Math.max(8000, (wordCount / (1.0 * clampedSpeed) + 6) * 1000);
+    const resolvedLang = utterance.lang || voice?.language || 'fr-FR';
 
     const armSafetyTimer = () => {
       clearTimer();
@@ -416,6 +517,21 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
         }
 
         settled = true;
+        playbackDiagnostics.recordOnError(diagSessionId, diagFragmentId, idx, 'timeout');
+        if (tryConservativeFallback(idx, chunk, 'timeout', resolvedLang)) {
+          activeArmTimerFn = null;
+          clearTimer();
+          detachUtterance();
+          detachQueuedUtterance();
+          try {
+            window.speechSynthesis.cancel();
+          } catch {
+            // Ignore
+          }
+          speakIndex(idx);
+          return;
+        }
+
         reportError({
           code: 'timeout',
           message: 'La synthèse vocale ne répond plus.',
@@ -425,6 +541,52 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
     };
 
     activeArmTimerFn = armSafetyTimer;
+
+    const maybePreQueueNext = () => {
+      if (!options.experimentalQueueNext) return;
+      if (queuedNext || paused || cancelled || finishedOrFailed) return;
+      const nextIdx = idx + 1;
+      if (nextIdx >= chunks.length) return;
+      const extraPauseMs = Math.max(0, Math.round(chunkPauses[idx] ?? 0));
+      if (extraPauseMs > 0) return;
+
+      const nextChunk = chunks[nextIdx];
+      const nextUtt = createUtterance(nextChunk, voice, clampedSpeed, volume);
+      const qState: QueuedUtteranceState = {
+        idx: nextIdx,
+        chunk: nextChunk,
+        utterance: nextUtt,
+        started: false,
+        ended: false,
+        errored: null,
+      };
+      queuedNext = qState;
+
+      nextUtt.onstart = () => {
+        if (cancelled || finishedOrFailed || queuedNext !== qState) return;
+        qState.started = true;
+        playbackDiagnostics.recordOnStart(diagSessionId, diagFragmentId, nextIdx);
+      };
+      nextUtt.onend = () => {
+        if (cancelled || finishedOrFailed || queuedNext !== qState) return;
+        qState.ended = true;
+        playbackDiagnostics.recordOnEnd(diagSessionId, diagFragmentId, nextIdx);
+      };
+      nextUtt.onerror = (event: SpeechSynthesisErrorEvent) => {
+        if (cancelled || finishedOrFailed || queuedNext !== qState) return;
+        qState.errored = event;
+      };
+
+      recordSubmittedForChunk(nextIdx, nextChunk, nextUtt);
+      try {
+        window.speechSynthesis.speak(nextUtt);
+      } catch (err) {
+        if (queuedNext === qState) {
+          detachQueuedUtterance();
+        }
+        void err;
+      }
+    };
 
     utterance.onstart = () => {
       if (cancelled || settled || finishedOrFailed) return;
@@ -439,8 +601,10 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
       }
       if (!chunkStarted) {
         chunkStarted = true;
+        playbackDiagnostics.recordOnStart(diagSessionId, diagFragmentId, idx);
         onChunkStart?.(idx, chunks.length, chunk);
       }
+      maybePreQueueNext();
     };
 
     utterance.onend = () => {
@@ -451,6 +615,8 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
       clearTimer();
       detachUtterance();
 
+      playbackDiagnostics.recordOnEnd(diagSessionId, diagFragmentId, idx);
+
       // Fallback for browsers with incomplete events that emit onend without prior onstart
       if (!chunkStarted && !paused) {
         chunkStarted = true;
@@ -460,14 +626,16 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
       const nextIdx = idx + 1;
       activeChunkIndex = nextIdx;
       if (nextIdx >= chunks.length) {
+        detachQueuedUtterance();
         finishedOrFailed = true;
         onEnd();
         return;
       }
 
       onChunkPrepared?.(nextIdx, chunks.length, chunks[nextIdx]);
-      const extraPauseMs = Math.max(0, Math.round(options.chunkPausesMs?.[idx] ?? 0));
+      const extraPauseMs = Math.max(0, Math.round(chunkPauses[idx] ?? 0));
       if (extraPauseMs > 0) {
+        detachQueuedUtterance();
         waitingChunkPause = true;
         if (paused || cancelled || finishedOrFailed) {
           return;
@@ -486,6 +654,49 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
         return;
       }
 
+      // Promote already-queued next utterance if experimentalQueueNext submitted it
+      if (queuedNext && queuedNext.idx === nextIdx) {
+        const promoted = queuedNext;
+        queuedNext = null;
+        if (promoted.errored) {
+          const qErrCode =
+            typeof promoted.errored?.error === 'string' && promoted.errored.error
+              ? promoted.errored.error
+              : 'synthesis-failed';
+          playbackDiagnostics.recordOnError(diagSessionId, diagFragmentId, nextIdx, qErrCode);
+          if (tryConservativeFallback(nextIdx, promoted.chunk, qErrCode, resolvedLang)) {
+            speakIndex(nextIdx);
+            return;
+          }
+          reportError({
+            code: qErrCode,
+            message: 'La lecture vocale a été interrompue.',
+            chunkIndex: nextIdx,
+            cause: promoted.errored,
+          });
+          return;
+        }
+
+        const activeRef = bindActiveUtterance(
+          nextIdx,
+          promoted.chunk,
+          promoted.utterance,
+          true,
+          promoted.started
+        );
+        if (promoted.started) {
+          onChunkStart?.(nextIdx, chunks.length, promoted.chunk);
+        }
+        if (promoted.ended) {
+          queueMicrotask(() => {
+            if (!cancelled && !finishedOrFailed && currentUtterance === promoted.utterance) {
+              activeRef.triggerOnEnd();
+            }
+          });
+        }
+        return;
+      }
+
       speakIndex(nextIdx);
     };
 
@@ -493,8 +704,20 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
       if (cancelled || settled || finishedOrFailed) return;
       if (currentUtterance !== utterance) return;
 
-      const errCode = typeof event?.error === 'string' && event.error ? event.error : 'synthesis-failed';
+      const errCode =
+        typeof event?.error === 'string' && event.error ? event.error : 'synthesis-failed';
       settled = true;
+      playbackDiagnostics.recordOnError(diagSessionId, diagFragmentId, idx, errCode);
+
+      if (tryConservativeFallback(idx, chunk, errCode, resolvedLang)) {
+        activeArmTimerFn = null;
+        clearTimer();
+        detachUtterance();
+        detachQueuedUtterance();
+        speakIndex(idx);
+        return;
+      }
+
       reportError({
         code: errCode,
         message: 'La lecture vocale a été interrompue.',
@@ -503,20 +726,64 @@ export function speakChunked(options: SpeakChunkedOptions): SpeechChunkHandle {
       });
     };
 
+    if (initialStarted) {
+      maybePreQueueNext();
+    }
+
     armSafetyTimer();
 
-    try {
-      window.speechSynthesis.speak(utterance);
-    } catch (err) {
-      if (cancelled || settled || finishedOrFailed) return;
-      settled = true;
-      reportError({
-        code: 'synthesis-failed',
-        message: 'Impossible de démarrer la synthèse vocale.',
-        chunkIndex: idx,
-        cause: err,
-      });
+    if (!alreadySubmitted) {
+      recordSubmittedForChunk(idx, chunk, utterance);
+      try {
+        window.speechSynthesis.speak(utterance);
+      } catch (err) {
+        if (cancelled || settled || finishedOrFailed) return { triggerOnEnd: () => {} };
+        settled = true;
+        playbackDiagnostics.recordOnError(diagSessionId, diagFragmentId, idx, 'synthesis-failed');
+        if (tryConservativeFallback(idx, chunk, 'synthesis-failed', resolvedLang)) {
+          activeArmTimerFn = null;
+          clearTimer();
+          detachUtterance();
+          detachQueuedUtterance();
+          speakIndex(idx);
+          return { triggerOnEnd: () => {} };
+        }
+        reportError({
+          code: 'synthesis-failed',
+          message: 'Impossible de démarrer la synthèse vocale.',
+          chunkIndex: idx,
+          cause: err,
+        });
+      }
     }
+
+    return {
+      triggerOnEnd: () => {
+        utterance.onend?.(new Event('end') as SpeechSynthesisEvent);
+      },
+    };
+  };
+
+  const speakIndex = (idx: number) => {
+    if (cancelled || paused || finishedOrFailed) return;
+    if (idx >= chunks.length) {
+      finishedOrFailed = true;
+      activeArmTimerFn = null;
+      clearTimer();
+      detachUtterance();
+      detachQueuedUtterance();
+      onEnd();
+      return;
+    }
+
+    activeChunkIndex = idx;
+    const chunk = chunks[idx];
+    onChunkPrepared?.(idx, chunks.length, chunk);
+
+    if (cancelled || paused || finishedOrFailed) return;
+
+    const utterance = createUtterance(chunk, voice, clampedSpeed, volume);
+    bindActiveUtterance(idx, chunk, utterance, false, false);
   };
 
   speakIndexRef = speakIndex;

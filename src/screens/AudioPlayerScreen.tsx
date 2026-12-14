@@ -109,6 +109,9 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
   const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>(
     () => continuousPlayback.getState().status
   );
+  const [isSlowVoiceStartup, setIsSlowVoiceStartup] = useState(
+    () => continuousPlayback.getState().isSlowVoiceStartup
+  );
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackError, setPlaybackError] = useState<ContinuousPlaybackError | null>(null);
   const [currentParagraphIndex, setCurrentParagraphIndex] = useState(0);
@@ -151,6 +154,7 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
       if (!isForThisDoc) return;
 
       setPlaybackStatus(state.status);
+      setIsSlowVoiceStartup(state.status === 'loading' && state.isSlowVoiceStartup);
       setIsPlaying(state.status === 'playing');
       setPlaybackError(state.status === 'error' ? state.error : null);
       setCurrentParagraphIndex(state.paragraphIndex);
@@ -426,7 +430,11 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
               <div className="flex items-center justify-between px-2 text-[11px] text-slate-400 font-medium">
                 <span className="flex items-center gap-1.5 text-red-400">
                   <span className={`w-2 h-2 rounded-full ${isPlaying ? 'bg-red-500 animate-ping' : 'bg-slate-600'}`} />
-                  <span>Paragraphe {currentParagraphIndex + 1} sur {pageContent.paragraphs.length}</span>
+                  <span>
+                    {playbackStatus === 'loading' && isSlowVoiceStartup
+                      ? 'Préparation de la voix...'
+                      : `Paragraphe ${currentParagraphIndex + 1} sur ${pageContent.paragraphs.length}`}
+                  </span>
                 </span>
                 <span className="px-2 py-0.5 rounded-full bg-red-950/60 border border-red-800/40 text-red-300 text-[10px]">
                   Enchaînement auto actif

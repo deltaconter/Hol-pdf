@@ -9,6 +9,7 @@ import type {
   TTSErrorCode,
   TTSPlayParams,
 } from './engine';
+import { playbackDiagnostics } from './playbackDiagnostics';
 
 const KNOWN_SPEECH_ERROR_CODES = new Set<TTSErrorCode>([
   'canceled',
@@ -106,6 +107,10 @@ export class BrowserEngine implements TTSEngine {
       chunks: params.chunks,
       chunkPausesMs: params.chunkPausesMs,
       naturalReading: params.naturalReading,
+      sessionId: params.sessionId,
+      fragmentId: params.fragmentId,
+      prepDurationMs: params.prepDurationMs,
+      experimentalQueueNext: params.experimentalNativeQueue,
       onChunkPrepared: (chunkIndex) => {
         if (this.isDisposed || myGen !== this.playGeneration) return;
         this.currentChunkIndex = chunkIndex;
@@ -195,6 +200,7 @@ export class BrowserEngine implements TTSEngine {
     this.playGeneration += 1;
     this.isPausedState = false;
     this.clearActiveHandle();
+    playbackDiagnostics.resetTimeline();
   }
 
   public dispose(): void {

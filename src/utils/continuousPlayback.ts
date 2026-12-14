@@ -5,6 +5,11 @@ import { loadStoredProfile } from './profileStorage';
 import { BrowserEngine } from './tts/BrowserEngine';
 import type { TTSEngine, TTSErrorCode } from './tts/engine';
 import {
+  classifyStartupLatency,
+  playbackDiagnostics,
+  type StartupLatencyClass,
+} from './tts/playbackDiagnostics';
+import {
   computeParagraphTransitionDelayMs,
   detectMarginSkipReason,
   getNaturalReadingConfig,
@@ -50,6 +55,8 @@ export interface ContinuousPlaybackState {
   totalPages: number;
   speed: number;
   progressPercent: number;
+  isSlowVoiceStartup: boolean;
+  startupLatencyClass: StartupLatencyClass | null;
   error: ContinuousPlaybackError | null;
 }
 
@@ -86,9 +93,13 @@ export class ContinuousPlaybackEngine {
   private listeners: PlaybackListener[] = [];
   private startTimer: ReturnType<typeof setTimeout> | null = null;
   private nextParagraphTimer: ReturnType<typeof setTimeout> | null = null;
+  private slowStartupTimer: ReturnType<typeof setTimeout> | null = null;
   private speechCheckInterval: ReturnType<typeof setInterval> | null = null;
   private onPageChangedExternal?: (page: number) => void;
 
+  private isSlowVoiceStartup = false;
+  private startupLatencyClass: StartupLatencyClass | null = null;
+  private speakRequestedAtMs: number | null = null;
   private isAdvancing = false;
 
   constructor(engine?: TTSEngine, options?: { readingConfig?: Partial<NaturalReadingConfig> }) {
@@ -170,6 +181,8 @@ export class ContinuousPlaybackEngine {
       totalPages: this.totalPages,
       speed: this.speed,
       progressPercent,
+      isSlowVoiceStartup: this.isSlowVoiceStartup,
+      startupLatencyClass: this.startupLatencyClass,
       error: this.error,
     };
   }
@@ -185,6 +198,13 @@ export class ContinuousPlaybackEngine {
     });
   }
 
+  private clearSlowStartupTimer() {
+    if (this.slowStartupTimer !== null) {
+      clearTimeout(this.slowStartupTimer);
+      this.slowStartupTimer = null;
+    }
+  }
+
   private clearTimers() {
     if (this.startTimer !== null) {
       clearTimeout(this.startTimer);
@@ -194,6 +214,7 @@ export class ContinuousPlaybackEngine {
       clearTimeout(this.nextParagraphTimer);
       this.nextParagraphTimer = null;
     }
+    this.clearSlowStartupTimer();
   }
 
   private invalidateActiveSession(): number {
@@ -206,6 +227,9 @@ export class ContinuousPlaybackEngine {
     this.pendingAdvance = null;
     this.needsRestartOnResume = false;
     this.currentPlan = null;
+    this.isSlowVoiceStartup = false;
+    this.startupLatencyClass = null;
+    this.speakRequestedAtMs = null;
     this.clearTimers();
     this.engine.stop();
     return this.activeSessionId;
@@ -536,8 +560,10 @@ export class ContinuousPlaybackEngine {
 
     this.clearTimers();
     this.isAdvancing = false;
+    this.isSlowVoiceStartup = false;
     this.status = 'paused';
     this.stopWatchdog();
+    playbackDiagnostics.resetTimeline();
 
     // Do not call engine.pause() if we are only holding a pendingAdvance between paragraphs
     if (!this.pendingAdvance && this.engineStartedForCurrentFragment) {
@@ -551,6 +577,7 @@ export class ContinuousPlaybackEngine {
     if (this.status !== 'paused' || !this.document) return;
 
     this.error = null;
+    this.isSlowVoiceStartup = false;
     this.startWatchdog();
 
     if (this.pendingAdvance) {
@@ -583,6 +610,7 @@ export class ContinuousPlaybackEngine {
   public stop() {
     this.invalidateActiveSession();
     this.stopWatchdog();
+    playbackDiagnostics.resetTimeline();
     this.error = null;
     this.currentFragmentIndex = 0;
     this.status = 'stopped';
@@ -592,6 +620,7 @@ export class ContinuousPlaybackEngine {
   public dispose() {
     this.invalidateActiveSession();
     this.stopWatchdog();
+    playbackDiagnostics.resetTimeline();
     this.engine.dispose();
     this.listeners = [];
     this.onPageChangedExternal = undefined;
@@ -696,7 +725,7 @@ export class ContinuousPlaybackEngine {
         language: activeVoice.language || 'fr-FR',
         engineProfile: this.engine.type,
         speed: this.speed,
-        config: resolvedConfig,
+        config: this.readingConfigOverrides,
       }
     );
     const transitionDelayMs = computeParagraphTransitionDelayMs({
@@ -773,6 +802,12 @@ export class ContinuousPlaybackEngine {
 
     const activeVoice = this.voice || getDefaultVoiceOption();
     const resolvedConfig = this.getResolvedReadingConfig();
+    playbackDiagnostics.setThresholds(resolvedConfig.latencyThresholdsMs);
+
+    const prepStartMs =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
     const plan = planParagraphForReading(
       this.document,
       this.currentPage,
@@ -781,9 +816,14 @@ export class ContinuousPlaybackEngine {
         language: activeVoice.language || 'fr-FR',
         engineProfile: this.engine.type,
         speed: this.speed,
-        config: resolvedConfig,
+        config: this.readingConfigOverrides,
       }
     );
+    const prepEndMs =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+    const prepDurationMs = Math.max(0, prepEndMs - prepStartMs);
 
     if (plan.skipForSpeech || !plan.spokenText) {
       const target = this.computeNextAdvanceTarget();
@@ -799,6 +839,8 @@ export class ContinuousPlaybackEngine {
 
     this.currentPlan = plan;
     this.currentFragmentIndex = Math.max(0, startChunkIndex);
+    this.isSlowVoiceStartup = false;
+    this.startupLatencyClass = null;
     this.status = 'loading';
     this.notify();
 
@@ -807,6 +849,41 @@ export class ContinuousPlaybackEngine {
     this.activeFragmentId = fragmentId;
     this.fragmentSettled = false;
     this.engineStartedForCurrentFragment = true;
+
+    const playbackUnits =
+      plan.utterances && plan.utterances.length > 0 ? plan.utterances : plan.segments;
+
+    this.speakRequestedAtMs =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+
+    this.clearSlowStartupTimer();
+    const slowThresholdMs = Math.max(50, resolvedConfig.latencyThresholdsMs?.moderateMs ?? 1500);
+    this.slowStartupTimer = setTimeout(() => {
+      this.slowStartupTimer = null;
+      if (
+        expectedSessionId !== this.activeSessionId ||
+        this.activeFragmentId !== fragmentId ||
+        this.status !== 'loading'
+      ) {
+        return;
+      }
+      const nowMs =
+        typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now();
+      const elapsed =
+        this.speakRequestedAtMs !== null
+          ? Math.max(slowThresholdMs, nowMs - this.speakRequestedAtMs)
+          : slowThresholdMs;
+      this.isSlowVoiceStartup = true;
+      this.startupLatencyClass = classifyStartupLatency(
+        elapsed,
+        resolvedConfig.latencyThresholdsMs
+      );
+      this.notify();
+    }, slowThresholdMs);
 
     this.engine.play(
       {
@@ -819,18 +896,38 @@ export class ContinuousPlaybackEngine {
         sessionId: expectedSessionId,
         fragmentId,
         startChunkIndex: this.currentFragmentIndex,
-        chunks: plan.segments.map((s) => s.spokenText),
-        chunkPausesMs: plan.segments.slice(0, -1).map((s) => s.recommendedExtraPauseMs),
+        chunks: playbackUnits.map((u) => u.spokenText),
+        chunkPausesMs: playbackUnits.slice(0, -1).map((u) => u.recommendedExtraPauseMs),
         naturalReading: resolvedConfig.enabled,
+        prepDurationMs,
+        experimentalNativeQueue: resolvedConfig.experimentalNativeQueue,
       },
       {
         onStart: (info) => {
           if (info.sessionId !== this.activeSessionId || info.fragmentId !== this.activeFragmentId) {
             return;
           }
+          this.clearSlowStartupTimer();
+          this.isSlowVoiceStartup = false;
+          if (this.speakRequestedAtMs !== null) {
+            const nowMs =
+              typeof performance !== 'undefined' && typeof performance.now === 'function'
+                ? performance.now()
+                : Date.now();
+            this.startupLatencyClass = classifyStartupLatency(
+              Math.max(0, nowMs - this.speakRequestedAtMs),
+              resolvedConfig.latencyThresholdsMs
+            );
+          }
           if (this.status === 'loading') {
             this.status = 'playing';
             this.notify();
+          } else {
+            this.notify();
+          }
+
+          if (resolvedConfig.enableTextLookahead) {
+            this.scheduleLookaheadPreparation(expectedSessionId);
           }
         },
         onProgress: (info) => {
@@ -855,6 +952,8 @@ export class ContinuousPlaybackEngine {
           ) {
             return;
           }
+          this.clearSlowStartupTimer();
+          this.isSlowVoiceStartup = false;
           this.fragmentSettled = true;
           this.engineStartedForCurrentFragment = false;
           this.advanceToNextParagraph(expectedSessionId);
@@ -874,6 +973,8 @@ export class ContinuousPlaybackEngine {
           ) {
             return;
           }
+          this.clearSlowStartupTimer();
+          this.isSlowVoiceStartup = false;
           this.fragmentSettled = true;
           this.engineStartedForCurrentFragment = false;
           this.currentFragmentIndex = info.chunkIndex;
@@ -899,6 +1000,38 @@ export class ContinuousPlaybackEngine {
         },
       }
     );
+  }
+
+  /**
+   * Non-blocking text/plan lookahead: pre-populates readingPlanner cache for next paragraph.
+   * Never claims Web Speech audio pre-caching.
+   */
+  private scheduleLookaheadPreparation(expectedSessionId: number) {
+    const doc = this.document;
+    if (!doc) return;
+    const target = this.computeNextAdvanceTarget();
+    if (!target) return;
+
+    const activeVoice = this.voice || getDefaultVoiceOption();
+    const speed = this.speed;
+    const engineType = this.engine.type;
+    const configOverrides = this.readingConfigOverrides;
+
+    queueMicrotask(() => {
+      if (
+        expectedSessionId !== this.activeSessionId ||
+        this.document !== doc ||
+        (this.status !== 'playing' && this.status !== 'loading')
+      ) {
+        return;
+      }
+      planParagraphForReading(doc, target.targetPage, target.targetParagraphIndex, {
+        language: activeVoice.language || 'fr-FR',
+        engineProfile: engineType,
+        speed,
+        config: configOverrides,
+      });
+    });
   }
 
   private startWatchdog() {

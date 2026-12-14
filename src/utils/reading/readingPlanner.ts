@@ -27,6 +27,7 @@ import type {
 } from './readingTypes';
 import { segmentTextNaturally } from './sentenceSegmenter';
 import { normalizeForReading } from './textNormalizer';
+import { buildSpeechUtterances } from './utterancePlanner';
 
 export interface PlanParagraphOptions {
   language?: string;
@@ -40,6 +41,13 @@ const planCache = new Map<string, ParagraphReadingPlan>();
 
 export function clearReadingPlanCache(): void {
   planCache.clear();
+}
+
+export function getReadingPlanCacheStats(): { size: number; keys: string[] } {
+  return {
+    size: planCache.size,
+    keys: Array.from(planCache.keys()),
+  };
 }
 
 function getCacheSet(key: string, value: ParagraphReadingPlan): void {
@@ -308,26 +316,30 @@ export function planParagraphForReading(
   const engineProfile = options.engineProfile || 'browser';
   const speed = options.speed ?? 1.15;
 
+  const overrideSignature = options.config ? JSON.stringify(options.config) : 'default';
   const cacheKey = [
     document.id,
     `v${getNaturalReadingConfigVersion()}`,
     resolvedConfig.enabled ? 'on' : 'off',
     resolvedConfig.useLegacyTransitionDelay ? 'leg' : 'nat',
+    resolvedConfig.utteranceGroupingEnabled ? resolvedConfig.utteranceProfile : 'ungrouped',
+    resolvedConfig.enableIntraParagraphExtraPauses
+      ? resolvedConfig.extraPauseScale.toFixed(2)
+      : 'nopause',
     `p${page}`,
     `i${paragraphIndex}`,
     language,
     engineProfile,
     speed.toFixed(2),
+    overrideSignature,
   ].join('::');
 
-  if (!options.config) {
-    const cached = planCache.get(cacheKey);
-    if (cached) {
-      // Touch entry for LRU behavior
-      planCache.delete(cacheKey);
-      planCache.set(cacheKey, cached);
-      return cached;
-    }
+  const cached = planCache.get(cacheKey);
+  if (cached) {
+    // Touch entry for LRU behavior
+    planCache.delete(cacheKey);
+    planCache.set(cacheKey, cached);
+    return cached;
   }
 
   const pageContent = getDocumentPageContent(document, page);
@@ -358,6 +370,7 @@ export function planParagraphForReading(
       isCrossPageContinuation: false,
       continuesOntoNextPage: false,
       segments: [],
+      utterances: [],
       transitionToNextMs: resolvedConfig.legacyTransitionDelayMs,
       transitionContext: 'paragraph',
     };
@@ -389,6 +402,11 @@ export function planParagraphForReading(
       isCrossPageContinuation: false,
       continuesOntoNextPage: false,
       segments: legacy.segments,
+      utterances: buildSpeechUtterances(legacy.segments, {
+        config: resolvedConfig,
+        structureType: 'paragraph',
+        maxLengthOverride: limits.maxFragmentLength,
+      }),
       transitionToNextMs: resolvedConfig.legacyTransitionDelayMs,
       transitionContext: 'paragraph',
     };
@@ -452,6 +470,7 @@ export function planParagraphForReading(
       isCrossPageContinuation,
       continuesOntoNextPage,
       segments: [],
+      utterances: [],
       transitionToNextMs: resolvedConfig.legacyTransitionDelayMs,
       transitionContext: 'paragraph',
     };
@@ -512,6 +531,11 @@ export function planParagraphForReading(
 
   const endingPunctuation = detectEndingPunctuation(normalizedForSpeech);
 
+  const utterances = buildSpeechUtterances(segments, {
+    config: resolvedConfig,
+    structureType,
+  });
+
   const plan: ParagraphReadingPlan = {
     id: planId,
     documentId: document.id,
@@ -525,6 +549,7 @@ export function planParagraphForReading(
     isCrossPageContinuation,
     continuesOntoNextPage,
     segments,
+    utterances,
     transitionToNextMs: 0,
     transitionContext: 'paragraph',
   };
@@ -540,9 +565,7 @@ export function planParagraphForReading(
     config: resolvedConfig,
   });
 
-  if (!options.config) {
-    getCacheSet(cacheKey, plan);
-  }
+  getCacheSet(cacheKey, plan);
 
   return plan;
 }
