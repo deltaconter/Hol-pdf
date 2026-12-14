@@ -63,6 +63,13 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: [
+            '**/neural-runtime/**',
+            '**/cmaps/**',
+            '**/kokoro.worker*',
+            '**/ort*',
+            '**/uccharan*',
+          ],
           navigateFallbackDenylist: [/^\/api\//, /^\/privacy\.html$/, /^\/terms\.html$/, /^\/about\.html$/],
           maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
           runtimeCaching: [
@@ -94,6 +101,20 @@ export default defineConfig(() => {
                 },
               },
             },
+            {
+              urlPattern: /\/neural-runtime\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'holpdf-neural-runtime-v1',
+                expiration: {
+                  maxEntries: 12,
+                  maxAgeSeconds: 60 * 60 * 24 * 180,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
           ],
         },
         devOptions: {
@@ -102,6 +123,9 @@ export default defineConfig(() => {
         },
       }),
     ],
+    worker: {
+      format: 'es',
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),

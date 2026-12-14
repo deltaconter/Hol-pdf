@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -19,6 +19,15 @@ import {
 } from 'lucide-react';
 import { speakChunked, type SpeechChunkHandle } from '../utils/speechText';
 import { continuousPlayback } from '../utils/continuousPlayback';
+import { speechController } from '../utils/audioSpeech';
+import { isNeuralVoiceEnabled } from '../utils/tts/local/localConfig';
+import type { LocalAudioPlayer } from '../utils/tts/local/localAudioPlayer';
+
+const LazyNeuralVoicePanel = React.lazy(() =>
+  import('../components/neural/NeuralVoicePanel').then((mod) => ({
+    default: mod.NeuralVoicePanel,
+  }))
+);
 import {
   computeComparisonSelectionSignature,
   ensureSmartVoiceCatalogLoaded,
@@ -110,6 +119,33 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
 
   const previewGenRef = useRef<number>(0);
   const previewHandleRef = useRef<SpeechChunkHandle | null>(null);
+  const neuralPlayerRef = useRef<LocalAudioPlayer | null>(null);
+  const catalogStartRef = useRef<HTMLElement | null>(null);
+
+  const stopPreviewAudio = useCallback(() => {
+    previewGenRef.current += 1;
+    previewHandleRef.current?.cancel('user-stop');
+    previewHandleRef.current = null;
+    setIsPlayingPreview(false);
+    setPlayingVoiceId(null);
+  }, []);
+
+  const stopExternalAudioForNeural = useCallback(() => {
+    stopPreviewAudio();
+    voiceComparator.stop();
+    speechController.stop();
+    const mainPlaybackState = continuousPlayback.getState();
+    if (mainPlaybackState.status === 'playing' || mainPlaybackState.status === 'loading') {
+      continuousPlayback.pause();
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore browser cancel errors
+      }
+    }
+  }, [stopPreviewAudio]);
 
   useEffect(() => {
     void ensureSmartVoiceCatalogLoaded().then((loaded) => {
@@ -129,12 +165,11 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
       unsubCatalog();
       unsubPrefs();
       unsubComparator();
-      previewGenRef.current += 1;
-      previewHandleRef.current?.cancel('user-stop');
-      previewHandleRef.current = null;
+      stopPreviewAudio();
+      neuralPlayerRef.current?.stop();
       voiceComparator.close({ restoreMainPlayback: false });
     };
-  }, []);
+  }, [stopPreviewAudio]);
 
   useEffect(() => {
     if (openComparatorOnMount) {
@@ -146,20 +181,13 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
     }
   }, [openComparatorOnMount, initialCompareVoiceIds, onConsumeComparatorOpen]);
 
-  const stopPreviewAudio = () => {
-    previewGenRef.current += 1;
-    previewHandleRef.current?.cancel('user-stop');
-    previewHandleRef.current = null;
-    setIsPlayingPreview(false);
-    setPlayingVoiceId(null);
-  };
-
   const handleListenSample = (voiceOption: VoiceOption) => {
     if (isPlayingPreview && playingVoiceId === voiceOption.id) {
       stopPreviewAudio();
       return;
     }
 
+    neuralPlayerRef.current?.stop();
     voiceComparator.stop();
     stopPreviewAudio();
 
@@ -320,6 +348,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
   };
 
   const handleOpenComparator = () => {
+    neuralPlayerRef.current?.stop();
     stopPreviewAudio();
     if (selectedCompareVoices.length < 2) {
       const seed: string[] = [];
@@ -350,6 +379,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
     !needsRemoteConsent || consentedSelectionKey === currentConsentKey;
 
   const handleStartComparison = () => {
+    neuralPlayerRef.current?.stop();
     stopPreviewAudio();
     voiceComparator.startComparison({
       voices: selectedCompareVoices,
@@ -533,6 +563,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
             type="button"
             onClick={() => {
               stopPreviewAudio();
+              neuralPlayerRef.current?.stop();
               voiceComparator.close({ restoreMainPlayback: false });
               onBack();
             }}
@@ -708,6 +739,21 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
             </div>
           )}
 
+          {/* Experimental Holpdf Neural Voice (lazy-loaded & isolated in Phase 4.1) */}
+          {isNeuralVoiceEnabled() && !hasActiveFilter && (
+            <Suspense fallback={null}>
+              <LazyNeuralVoicePanel
+                selectedBrowserVoice={selectedVoice}
+                selectedBrowserVoiceIsLocal={currentVoiceEntry?.voice.localService === true}
+                onStopExternalSpeech={stopExternalAudioForNeural}
+                onFallbackToStandardVoices={() => {
+                  catalogStartRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
+                playerRefOut={neuralPlayerRef}
+              />
+            </Suspense>
+          )}
+
           {/* Section 1: Voix actuelle */}
           {currentVoiceEntry && !hasActiveFilter && (
             <section className="space-y-2">
@@ -743,7 +789,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
           )}
 
           {/* Section 4: Toutes les voix */}
-          <section className="space-y-2">
+          <section ref={catalogStartRef} className="space-y-2">
             <div className="flex items-center justify-between px-1">
               <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
                 {hasActiveFilter ? `Résultats (${filteredVoices.length})` : 'Toutes les voix'}

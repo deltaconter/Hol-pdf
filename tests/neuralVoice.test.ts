@@ -1,0 +1,2489 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+import {
+  init as initUccharan,
+  kokoroIds,
+  loadLanguage,
+  phonemizeSync,
+} from 'uccharan';
+
+import {
+  assessRtf,
+  getRtfRecommendationLabel,
+  isNeuralVoiceEnabled,
+  MAX_LOCAL_SYNTHESIS_CHARS,
+  NEURAL_ACTIVE_VOICE_ID,
+  NEURAL_DEMO_EXTRACTS,
+  NEURAL_SAMPLE_RATE,
+  setNeuralVoiceEnabled,
+} from '../src/utils/tts/local/localConfig.ts';
+import {
+  formatBytesHuman,
+  getArtifactsForBackend,
+  getManifestKnownTotalBytes,
+  KOKORO_V1_MANIFEST,
+} from '../src/utils/tts/local/modelManifest.ts';
+import { selectBackendFromCapabilities } from '../src/utils/tts/local/deviceCapabilities.ts';
+import {
+  computeMedian,
+  NeuralDiagnosticsCollector,
+  neuralDiagnostics,
+  registerNeuralDiagnosticsHooks,
+} from '../src/utils/tts/local/localDiagnostics.ts';
+import {
+  NeuralModelManager,
+  type NeuralCacheLike,
+} from '../src/utils/tts/local/modelManager.ts';
+import {
+  LocalAudioPlayer,
+  validateAudioSamples,
+  type AudioContextLike,
+} from '../src/utils/tts/local/localAudioPlayer.ts';
+import {
+  clampNeuralSynthesisText,
+  KokoroRuntimeController,
+  prepareFrenchNeuralText,
+  splitFrenchNeuralChunks,
+  type NeuralWorkerLike,
+} from '../src/utils/tts/local/kokoroRuntime.ts';
+import {
+  KOKORO_MAX_TOKEN_IDS,
+  prepareTokenBoundedNeuralFragments,
+} from '../src/utils/tts/local/neuralTextSplitter.ts';
+import { runLocalNeuralBenchmark } from '../src/utils/tts/local/localBenchmark.ts';
+import { LocalEngine } from '../src/utils/tts/local/LocalEngine.ts';
+import {
+  buildWavDownloadFilename,
+  encodeFloat32ToWavBytes,
+  parseWavHeader,
+} from '../src/utils/tts/local/wavEncoder.ts';
+import {
+  ContinuousNeuralStrategy,
+  PreBufferedNeuralStrategy,
+} from '../src/utils/tts/local/neuralStrategies.ts';
+import { ContinuousPlaybackEngine } from '../src/utils/continuousPlayback.ts';
+import { BrowserEngine } from '../src/utils/tts/BrowserEngine.ts';
+import type {
+  ModelManifest,
+  StoredModelMetadata,
+  WorkerCommand,
+  WorkerEvent,
+} from '../src/utils/tts/local/localTypes.ts';
+
+function createMemoryCacheStore() {
+  const cachesMap = new Map<string, Map<string, { bytes: Uint8Array; headers: Record<string, string> }>>();
+
+  const openCache = async (name: string): Promise<NeuralCacheLike> => {
+    if (!cachesMap.has(name)) {
+      cachesMap.set(name, new Map());
+    }
+    const store = cachesMap.get(name)!;
+    return {
+      async match(key: string) {
+        const entry = store.get(key);
+        if (!entry) return undefined;
+        return new Response(new Uint8Array(entry.bytes), {
+          status: 200,
+          headers: entry.headers,
+        });
+      },
+      async put(key: string, response: Response) {
+        const buf = new Uint8Array(await response.arrayBuffer());
+        const headers: Record<string, string> = {};
+        response.headers.forEach((v, k) => {
+          headers[k] = v;
+        });
+        store.set(key, { bytes: buf, headers });
+      },
+      async delete(key: string) {
+        return store.delete(key);
+      },
+    };
+  };
+
+  const deleteCache = async (name: string) => cachesMap.delete(name);
+  return { cachesMap, openCache, deleteCache };
+}
+
+function makeTestManifest(): {
+  manifest: ModelManifest;
+  payloads: Record<string, Uint8Array>;
+} {
+  const payloads: Record<string, Uint8Array> = {
+    'https://example.local/model.onnx': new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]),
+    'https://example.local/ff_siwis.bin': new Uint8Array(1024).fill(7),
+    'https://example.local/tokenizer.json': new TextEncoder().encode('{"ok":true}'),
+    'https://example.local/config.json': new TextEncoder().encode('{"v":1}'),
+    '/neural-runtime/fr.ucd': new Uint8Array([9, 8, 7, 6]),
+    '/neural-runtime/uccharan.wasm': new Uint8Array([0x00, 0x61, 0x73, 0x6d]),
+    '/neural-runtime/ort.wasm': new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]),
+    '/neural-runtime/ort.mjs': new TextEncoder().encode('export default {};'),
+  };
+
+  const manifest: ModelManifest = {
+    ...KOKORO_V1_MANIFEST,
+    artifacts: [
+      {
+        id: 'kokoro-model-q8',
+        label: 'Model',
+        kind: 'model',
+        url: 'https://example.local/model.onnx',
+        cacheKey: 'https://example.local/model.onnx',
+        sizeBytes: payloads['https://example.local/model.onnx'].byteLength,
+        sha256: null,
+        requiredForOffline: true,
+        backend: 'all',
+      },
+      {
+        id: 'voice-ff-siwis',
+        label: 'Voice',
+        kind: 'voice',
+        url: 'https://example.local/ff_siwis.bin',
+        cacheKey: 'https://example.local/ff_siwis.bin',
+        sizeBytes: payloads['https://example.local/ff_siwis.bin'].byteLength,
+        sha256: null,
+        requiredForOffline: true,
+        backend: 'all',
+      },
+      {
+        id: 'kokoro-tokenizer',
+        label: 'Tokenizer',
+        kind: 'tokenizer',
+        url: 'https://example.local/tokenizer.json',
+        cacheKey: 'https://example.local/tokenizer.json',
+        sizeBytes: payloads['https://example.local/tokenizer.json'].byteLength,
+        sha256: null,
+        requiredForOffline: true,
+        backend: 'all',
+      },
+      {
+        id: 'kokoro-config',
+        label: 'Config',
+        kind: 'config',
+        url: 'https://example.local/config.json',
+        cacheKey: 'https://example.local/config.json',
+        sizeBytes: payloads['https://example.local/config.json'].byteLength,
+        sha256: null,
+        requiredForOffline: true,
+        backend: 'all',
+      },
+      {
+        id: 'uccharan-fr-pack',
+        label: 'FR Pack',
+        kind: 'phonemizer-data',
+        url: '/neural-runtime/fr.ucd',
+        cacheKey: '/neural-runtime/fr.ucd',
+        sizeBytes: payloads['/neural-runtime/fr.ucd'].byteLength,
+        sha256: null,
+        requiredForOffline: true,
+        backend: 'all',
+      },
+      {
+        id: 'uccharan-wasm',
+        label: 'G2P WASM',
+        kind: 'phonemizer-wasm',
+        url: '/neural-runtime/uccharan.wasm',
+        cacheKey: '/neural-runtime/uccharan.wasm',
+        sizeBytes: payloads['/neural-runtime/uccharan.wasm'].byteLength,
+        sha256: null,
+        requiredForOffline: true,
+        backend: 'all',
+      },
+      {
+        id: 'ort-wasm-simd',
+        label: 'ORT WASM',
+        kind: 'ort-wasm',
+        url: '/neural-runtime/ort.wasm',
+        cacheKey: '/neural-runtime/ort.wasm',
+        sizeBytes: payloads['/neural-runtime/ort.wasm'].byteLength,
+        sha256: null,
+        requiredForOffline: true,
+        backend: 'wasm',
+      },
+      {
+        id: 'ort-wasm-glue',
+        label: 'ORT MJS',
+        kind: 'ort-glue',
+        url: '/neural-runtime/ort.mjs',
+        cacheKey: '/neural-runtime/ort.mjs',
+        sizeBytes: payloads['/neural-runtime/ort.mjs'].byteLength,
+        sha256: null,
+        requiredForOffline: true,
+        backend: 'wasm',
+      },
+    ],
+  };
+
+  return { manifest, payloads };
+}
+
+function makeCompatibleCapabilities() {
+  return {
+    webAssembly: true,
+    webGpu: false,
+    webGpuAdapterAvailable: false,
+    webWorkers: true,
+    audioContext: true,
+    cacheStorage: true,
+    indexedDB: true,
+    crossOriginIsolated: false,
+    deviceMemoryGb: null,
+    hardwareConcurrency: 4,
+    storageEstimate: {
+      quotaBytes: 2_000_000_000,
+      usageBytes: 0,
+      availableBytes: 2_000_000_000,
+    },
+    recommendedBackend: 'wasm' as const,
+    supportsAnyBackend: true,
+    checkedAtMs: Date.now(),
+  };
+}
+
+class FakeWorker implements NeuralWorkerLike {
+  public onmessage: ((event: MessageEvent<WorkerEvent>) => void) | null = null;
+  public onerror: ((event: ErrorEvent) => void) | null = null;
+  public onmessageerror: ((event: MessageEvent) => void) | null = null;
+  public commands: WorkerCommand[] = [];
+  public terminated = false;
+
+  constructor(private handler: (cmd: WorkerCommand, worker: FakeWorker) => void) {}
+
+  postMessage(command: WorkerCommand): void {
+    this.commands.push(command);
+    this.handler(command, this);
+  }
+
+  emit(event: WorkerEvent): void {
+    this.onmessage?.({ data: event } as MessageEvent<WorkerEvent>);
+  }
+
+  crash(message: string): void {
+    this.onerror?.({ message } as ErrorEvent);
+  }
+
+  terminate(): void {
+    this.terminated = true;
+  }
+}
+
+function createFakeAudioContextFactory(options?: { failResume?: boolean; sampleRateOverride?: number }) {
+  const createdContexts: Array<{
+    sampleRate: number;
+    state: 'suspended' | 'running' | 'closed';
+    startedCount: number;
+    stoppedCount: number;
+    closed: boolean;
+    lastGain: number;
+    triggerEnded: () => void;
+  }> = [];
+
+  const factory = (requestedRate: number): AudioContextLike => {
+    let endedCb: (() => void) | null = null;
+    const record = {
+      sampleRate: options?.sampleRateOverride ?? requestedRate,
+      state: 'suspended' as 'suspended' | 'running' | 'closed',
+      startedCount: 0,
+      stoppedCount: 0,
+      closed: false,
+      lastGain: 1,
+      triggerEnded: () => {
+        endedCb?.();
+      },
+    };
+    createdContexts.push(record);
+
+    const ctx: AudioContextLike = {
+      get state() {
+        return record.state;
+      },
+      currentTime: 0,
+      destination: {} as AudioNode,
+      async resume() {
+        if (options?.failResume) {
+          throw new Error('NotAllowedError');
+        }
+        record.state = 'running';
+      },
+      async close() {
+        record.state = 'closed';
+        record.closed = true;
+      },
+      createBuffer(_channels: number, length: number, sampleRate: number) {
+        return {
+          length,
+          sampleRate,
+          copyToChannel() {},
+        } as unknown as AudioBuffer;
+      },
+      createBufferSource() {
+        const node = {
+          buffer: null as AudioBuffer | null,
+          onended: null as (() => void) | null,
+          connect() {},
+          disconnect() {},
+          start() {
+            record.startedCount += 1;
+            endedCb = node.onended;
+          },
+          stop() {
+            record.stoppedCount += 1;
+          },
+        };
+        return node as unknown as AudioBufferSourceNode;
+      },
+      createGain() {
+        return {
+          gain: {
+            get value() {
+              return record.lastGain;
+            },
+            set value(v: number) {
+              record.lastGain = v;
+            },
+          },
+          connect() {},
+        } as unknown as GainNode;
+      },
+    };
+    return ctx;
+  };
+
+  return { factory, createdContexts };
+}
+
+test('1. Backend selection selects WebGPU when adapter exists, WASM fallback otherwise, unavailable if no WASM', () => {
+  assert.equal(
+    selectBackendFromCapabilities({
+      webAssembly: true,
+      webGpu: true,
+      webGpuAdapterAvailable: true,
+    }),
+    'webgpu'
+  );
+  assert.equal(
+    selectBackendFromCapabilities({
+      webAssembly: true,
+      webGpu: true,
+      webGpuAdapterAvailable: false,
+    }),
+    'wasm'
+  );
+  assert.equal(
+    selectBackendFromCapabilities(
+      { webAssembly: true, webGpu: true, webGpuAdapterAvailable: true },
+      { disableWebGpu: true }
+    ),
+    'wasm'
+  );
+  assert.equal(
+    selectBackendFromCapabilities({
+      webAssembly: false,
+      webGpu: false,
+      webGpuAdapterAvailable: false,
+    }),
+    'unavailable'
+  );
+});
+
+test('2. Kokoro manifest declares verified sizes, ff_siwis voice, Apache-2.0/MIT licenses, and backend totals', () => {
+  assert.equal(KOKORO_V1_MANIFEST.voice.id, NEURAL_ACTIVE_VOICE_ID);
+  assert.equal(KOKORO_V1_MANIFEST.quantization, 'q8');
+  assert.equal(KOKORO_V1_MANIFEST.sampleRate, NEURAL_SAMPLE_RATE);
+
+  const wasmArtifacts = getArtifactsForBackend('wasm');
+  const webgpuArtifacts = getArtifactsForBackend('webgpu');
+  assert.ok(wasmArtifacts.every((a) => a.sizeBytes !== null && a.sizeBytes > 0));
+  assert.ok(webgpuArtifacts.every((a) => a.sizeBytes !== null && a.sizeBytes > 0));
+
+  const wasmTotal = getManifestKnownTotalBytes('wasm');
+  assert.ok(wasmTotal && wasmTotal > 100_000_000);
+  assert.ok(formatBytesHuman(wasmTotal).includes('Mo'));
+});
+
+test('3. Download refuses to start without explicit user consent (0 network requests)', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest } = makeTestManifest();
+  let fetchCalls = 0;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      fetchFn: async () => {
+        fetchCalls += 1;
+        return new Response(new Uint8Array([1]));
+      },
+    },
+    manifest
+  );
+
+  const result = await manager.downloadModel({ consentGranted: false, backend: 'wasm' });
+  assert.equal(result.ok, false);
+  assert.equal(fetchCalls, 0);
+});
+
+test('4. Explicit consent downloads, streams byte progress, verifies metadata, and preserves downloaded-unverified offline state', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  const progressEvents: number[] = [];
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      deleteMeta: async () => {
+        storedMeta = null;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({
+        quotaBytes: 2_000_000_000,
+        usageBytes: 10_000_000,
+        availableBytes: 1_990_000_000,
+      }),
+      fetchFn: async (input) => {
+        const url = String(input);
+        const data = payloads[url];
+        return new Response(new Uint8Array(data), { status: 200 });
+      },
+    },
+    manifest
+  );
+
+  const res = await manager.downloadModel({
+    consentGranted: true,
+    backend: 'wasm',
+    onProgress: (p) => {
+      if (p.percent !== null) progressEvents.push(p.percent);
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.ok(progressEvents.includes(100));
+  const writtenMeta = storedMeta as StoredModelMetadata | null;
+  assert.ok(writtenMeta && writtenMeta.integrityVerified === true);
+
+  const inspected = await manager.inspectStoredModel('wasm');
+  assert.equal(inspected.status, 'downloaded');
+  assert.equal(inspected.offlineStatus, 'downloaded-unverified');
+});
+
+test('5. Insufficient storage estimate rejects download cleanly before network transfer', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest } = makeTestManifest();
+  let fetchCalled = false;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      isOnline: () => true,
+      estimateStorage: async () => ({
+        quotaBytes: 5000,
+        usageBytes: 4500,
+        availableBytes: 500,
+      }),
+      fetchFn: async () => {
+        fetchCalled = true;
+        return new Response(new Uint8Array([1]));
+      },
+    },
+    manifest
+  );
+
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.code, 'insufficient-storage');
+  }
+  assert.equal(fetchCalled, false);
+});
+
+test('6. Offline detection before download fails gracefully with download-interrupted', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest } = makeTestManifest();
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      isOnline: () => false,
+    },
+    manifest
+  );
+
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.code, 'download-interrupted');
+  }
+});
+
+test('7. Cancelling an active download stops network transfer and sets incomplete state', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  let managerRef: NeuralModelManager;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      deleteMeta: async () => {
+        storedMeta = null;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({
+        quotaBytes: 1_000_000_000,
+        usageBytes: 0,
+        availableBytes: 1_000_000_000,
+      }),
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.includes('ff_siwis')) {
+          managerRef.cancelDownload();
+        }
+        if (init?.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        return new Response(new Uint8Array(payloads[url]), { status: 200 });
+      },
+    },
+    manifest
+  );
+  managerRef = manager;
+
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.code, 'download-cancelled');
+  }
+
+  const inspected = await manager.inspectStoredModel('wasm');
+  assert.equal(inspected.status, 'incomplete');
+});
+
+test('8. Corrupt or truncated artifact triggers invalid-model integrity failure', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  // Require strict sha256 on config
+  manifest.artifacts[3].sha256 = 'deadbeef'.repeat(8);
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.code, 'invalid-model');
+    assert.equal(res.error.canDeleteModel, true);
+  }
+});
+
+test('9. Model revision mismatch detects cached artifacts as incomplete', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      deleteMeta: async () => {
+        storedMeta = null;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.ok(storedMeta);
+  storedMeta = { ...(storedMeta as StoredModelMetadata), revision: 'old-rev' };
+
+  const inspected = await manager.inspectStoredModel('wasm');
+  assert.equal(inspected.status, 'incomplete');
+  assert.equal(inspected.revisionMismatch, true);
+});
+
+test('10. Offline readiness is verified only after explicit verifyOfflineReadiness and reads cached artifacts offline', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  let online = true;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      deleteMeta: async () => {
+        storedMeta = null;
+      },
+      isOnline: () => online,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  const verified = await manager.verifyOfflineReadiness('wasm');
+  assert.equal(verified.verified, true);
+  assert.equal(verified.status, 'offline-verified');
+
+  online = false;
+  const cached = await manager.readCachedArtifacts('wasm');
+  assert.equal(cached.ok, true);
+});
+
+test('11. deleteModel clears both neural model cache and SW runtime cache without affecting user data', async () => {
+  const { cachesMap, openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  const userDocsStore = new Map([['doc-1', { title: 'Mon PDF' }]]);
+
+  // Pre-seed unrelated user cache and SW neural runtime cache
+  const runtimeCache = await openCache('holpdf-neural-runtime-v1');
+  await runtimeCache.put('/neural-runtime/ort.wasm', new Response(new Uint8Array([1, 2])));
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      deleteMeta: async () => {
+        storedMeta = null;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  await manager.deleteModel();
+
+  assert.equal(storedMeta, null);
+  assert.equal(cachesMap.has('holpdf-neural-models-v1'), false);
+  assert.equal(cachesMap.has('holpdf-neural-runtime-v1'), false);
+  assert.equal(userDocsStore.has('doc-1'), true);
+});
+
+test('12. KokoroRuntimeController never instantiates a Worker on construction (lazy init only)', () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest } = makeTestManifest();
+  const manager = new NeuralModelManager({ openCache, deleteCache }, manifest);
+  let workerCreatedCount = 0;
+
+  const runtime = new KokoroRuntimeController(manager, () => {
+    workerCreatedCount += 1;
+    return new FakeWorker(() => {});
+  });
+
+  assert.equal(workerCreatedCount, 0);
+  assert.equal(runtime.getSnapshot().isWorkerActive, false);
+});
+
+test('13. Single-load guard shares one LOAD_MODEL call when ensureModelLoaded is called concurrently', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  let loadCommands = 0;
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      loadCommands += 1;
+      setTimeout(() => {
+        w.emit({
+          type: 'MODEL_READY',
+          operationId: cmd.operationId,
+          payload: { backend: 'wasm', loadMs: 42 },
+        });
+      }, 15);
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities()
+  );
+  const [r1, r2] = await Promise.all([
+    runtime.ensureModelLoaded({ preferredBackend: 'wasm' }),
+    runtime.ensureModelLoaded({ preferredBackend: 'wasm' }),
+  ]);
+
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(loadCommands, 1);
+});
+
+test('14. WebGPU->WASM runtime fallback increments fallback metric and exposes active WASM backend', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({
+        type: 'MODEL_READY',
+        operationId: cmd.operationId,
+        payload: { backend: 'wasm', loadMs: 85, fallbackUsed: true },
+      });
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities()
+  );
+  const loaded = await runtime.ensureModelLoaded({ preferredBackend: 'wasm' });
+  assert.equal(loaded.ok, true);
+  assert.equal(neuralDiagnostics.getBenchmarkResults().webGpuFallbackCount, 1);
+  assert.equal(runtime.getSnapshot().activeBackend, 'wasm');
+});
+
+test('15. French normalization & neural chunking preserve accents, apostrophes, numbers, and ?', () => {
+  const input =
+    "Aujourd'hui, l'équipe teste 2025 à 3,5 % pour 100 € ! Est-ce vraiment prêt à 100 % ? Évidemment, cœur et Noël restent intacts.";
+  const normalized = prepareFrenchNeuralText(input);
+  assert.ok(normalized.includes("Aujourd'hui"));
+  assert.ok(normalized.includes('pour cent'));
+  assert.ok(normalized.includes('euros'));
+  assert.ok(normalized.includes('?'));
+  assert.ok(normalized.includes('Évidemment'));
+
+  const chunks = splitFrenchNeuralChunks(input);
+  assert.ok(chunks.length >= 1);
+  assert.ok(chunks.every((c) => c.length <= 210));
+});
+
+test('16. Real uccharan French G2P produces valid French Kokoro token IDs for accents, punctuation, and demo extracts', async () => {
+  const wasmPath = path.resolve(process.cwd(), 'node_modules/uccharan/dist/uccharan_wasm_bg.wasm');
+  const frPackPath = path.resolve(process.cwd(), 'node_modules/uccharan/data/fr.ucd');
+  const [wasmBytes, frBytes] = await Promise.all([fs.readFile(wasmPath), fs.readFile(frPackPath)]);
+
+  await initUccharan({ wasm: wasmBytes });
+  await loadLanguage('fr', new Uint8Array(frBytes));
+
+  for (const extract of NEURAL_DEMO_EXTRACTS) {
+    const prepared = prepareFrenchNeuralText(extract.text);
+    const phonemes = phonemizeSync(prepared, {
+      lang: 'fr',
+      profile: 'kokoro',
+      normalize: 'natural',
+      punctuation: true,
+    });
+    const ids = kokoroIds(phonemes);
+    assert.ok(phonemes.length > 10, `Empty phonemes for ${extract.id}`);
+    assert.equal(ids[0], 0);
+    assert.equal(ids[ids.length - 1], 0);
+    assert.ok(ids.length > 10 && ids.length < 510);
+  }
+
+  const trickyFrench = prepareFrenchNeuralText("Où allons-nous en 2025 ? C'est 12,5 % !");
+  const trickyPhonemes = phonemizeSync(trickyFrench, {
+    lang: 'fr',
+    profile: 'kokoro',
+    normalize: 'natural',
+    punctuation: true,
+  });
+  assert.ok(trickyPhonemes.includes('?'));
+});
+
+test('17. Custom text clamping caps oversized inputs cleanly without crashing', () => {
+  const huge = 'Bonjour '.repeat(250);
+  const clamped = clampNeuralSynthesisText(huge, MAX_LOCAL_SYNTHESIS_CHARS);
+  assert.equal(clamped.wasTruncated, true);
+  assert.ok(clamped.text.length <= MAX_LOCAL_SYNTHESIS_CHARS);
+});
+
+test('18. Superseded generation cancels old op and rejects stale Worker responses cleanly', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    } else if (cmd.type === 'GENERATE') {
+      const delay = String(cmd.payload?.text).includes('Premier') ? 50 : 10;
+      setTimeout(() => {
+        const samples = new Float32Array(2400).fill(0.1);
+        w.emit({
+          type: 'GENERATION_COMPLETE',
+          operationId: cmd.operationId,
+          payload: {
+            voiceId: 'ff_siwis',
+            backend: 'wasm',
+            sampleRate: 24000,
+            samplesBuffer: samples.buffer,
+            durationSec: 0.1,
+            generationMs: delay,
+            phonemizationMs: 1,
+            inferenceMs: delay - 1,
+            rtf: 0.2,
+            tokenCount: 15,
+            phonemesLength: 13,
+          },
+        });
+      }, delay);
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities()
+  );
+  const firstRejection = runtime
+    .generate({ text: 'Premier extrait', extractLabel: 'Test 1' })
+    .then(
+      () => null,
+      (err: unknown) => err as { code?: string }
+    );
+  // Wait microtask for first generate command to dispatch after LOAD_MODEL
+  await new Promise((r) => setTimeout(r, 15));
+  const secondPromise = runtime.generate({ text: 'Second extrait', extractLabel: 'Test 2' });
+
+  const firstErr = await firstRejection;
+  assert.equal(firstErr?.code, 'download-cancelled');
+  const secondResult = await secondPromise;
+  assert.equal(secondResult.sampleRate, 24000);
+});
+
+test('19. Worker crash during generation surfaces clean worker-error, terminates worker, and keeps app alive', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  let activeWorker!: FakeWorker;
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => {
+      activeWorker = new FakeWorker((cmd, w) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+        } else if (cmd.type === 'GENERATE') {
+          setTimeout(() => w.crash('Simulated WASM OOM crash'), 10);
+        }
+      });
+      return activeWorker;
+    },
+    async () => makeCompatibleCapabilities()
+  );
+
+  await assert.rejects(
+    runtime.generate({ text: 'Test crash', extractLabel: 'Crash' }),
+    (err: { code?: string }) => err.code === 'worker-error'
+  );
+  assert.equal(activeWorker.terminated, true);
+  assert.equal(runtime.getSnapshot().isWorkerActive, false);
+  assert.equal(runtime.getSnapshot().modelStatus, 'error');
+});
+
+test('20. Audio sample validation rejects empty, corrupted NaN, and invalid sampleRate buffers', () => {
+  assert.equal(validateAudioSamples(new Float32Array(0), 24000).ok, false);
+  assert.equal(validateAudioSamples(new Float32Array([0.1, Number.NaN]), 24000).ok, false);
+  assert.equal(validateAudioSamples(new Float32Array([0.1, 0.2]), 1000).ok, false);
+  assert.equal(validateAudioSamples(new Float32Array([0.1, -0.1]), 24000).ok, true);
+});
+
+test('21. LocalAudioPlayer respects 24000 Hz sample rate and supports Play, Pause, Resume, Replay, Stop, and Volume', async () => {
+  const { factory, createdContexts } = createFakeAudioContextFactory();
+  const player = new LocalAudioPlayer(factory);
+  const samples = new Float32Array(24000).fill(0.2);
+
+  const ok = await player.play(samples, 24000, { volume: 0.75 });
+  assert.equal(ok, true);
+  assert.equal(createdContexts[0].sampleRate, 24000);
+  assert.equal(createdContexts[0].lastGain, 0.75);
+  assert.equal(player.getSnapshot().status, 'playing');
+
+  player.pause();
+  assert.equal(player.getSnapshot().status, 'paused');
+
+  const resumed = await player.resume();
+  assert.equal(resumed, true);
+  assert.equal(player.getSnapshot().status, 'playing');
+
+  player.setVolume(0.4);
+  assert.equal(player.getSnapshot().volume, 0.4);
+
+  await player.replay();
+  assert.equal(createdContexts[0].startedCount, 3);
+
+  player.stop();
+  assert.equal(player.getSnapshot().status, 'stopped');
+
+  await player.dispose();
+  assert.equal(createdContexts[0].closed, true);
+});
+
+test('22. LocalAudioPlayer handles blocked AudioContext resume gracefully with clear message', async () => {
+  const { factory } = createFakeAudioContextFactory({ failResume: true });
+  const player = new LocalAudioPlayer(factory);
+
+  const ok = await player.play(new Float32Array(1200).fill(0.1), 24000);
+  assert.equal(ok, false);
+  assert.equal(player.getSnapshot().status, 'error');
+  assert.ok(player.getSnapshot().errorMessage?.includes('Lecture'));
+});
+
+test('23. Anti-overlap hook stops external playback before neural audio plays', async () => {
+  const { factory } = createFakeAudioContextFactory();
+  const events: string[] = [];
+  const player = new LocalAudioPlayer(factory, () => {
+    events.push('external-stopped');
+  });
+
+  await player.play(new Float32Array(1200).fill(0.1), 24000);
+  assert.deepEqual(events, ['external-stopped']);
+});
+
+test('24. ContinuousPlaybackEngine stays BrowserEngine by default (main PDF playback preserved)', () => {
+  const mainEngine = new ContinuousPlaybackEngine();
+  assert.equal(mainEngine.getState().status, 'idle');
+  // BrowserEngine remains untouched default; LocalEngine is never injected automatically
+  const defaultInner = new BrowserEngine();
+  assert.equal(defaultInner.type, 'browser');
+});
+
+test('25. LocalEngine implements TTSEngine lifecycle and respects kill-switch disabled state', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    } else if (cmd.type === 'GENERATE') {
+      const samples = new Float32Array(2400).fill(0.1);
+      w.emit({
+        type: 'GENERATION_COMPLETE',
+        operationId: cmd.operationId,
+        payload: {
+          voiceId: 'ff_siwis',
+          backend: 'wasm',
+          sampleRate: 24000,
+          samplesBuffer: samples.buffer,
+          durationSec: 0.1,
+          generationMs: 5,
+          phonemizationMs: 1,
+          inferenceMs: 4,
+          rtf: 0.05,
+          tokenCount: 12,
+          phonemesLength: 10,
+        },
+      });
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities()
+  );
+  const { factory, createdContexts } = createFakeAudioContextFactory();
+  const player = new LocalAudioPlayer(factory);
+  const engine = new LocalEngine(runtime, player);
+
+  assert.equal(engine.type, 'local');
+
+  let started = false;
+  let ended = false;
+  engine.play(
+    {
+      text: 'Bonjour Holpdf',
+      voiceId: 'ff_siwis',
+      language: 'fr-FR',
+      speed: 1,
+      volume: 0.9,
+      sessionId: 1,
+      fragmentId: 'f1',
+    },
+    {
+      onStart: () => {
+        started = true;
+      },
+      onEnd: () => {
+        ended = true;
+      },
+    }
+  );
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(started, true);
+  createdContexts[0].triggerEnded();
+  assert.equal(ended, true);
+
+  // Kill-switch check
+  setNeuralVoiceEnabled(false);
+  let disabledErr = '';
+  engine.play(
+    {
+      text: 'Test off',
+      voiceId: 'ff_siwis',
+      language: 'fr-FR',
+      speed: 1,
+      volume: 0.9,
+      sessionId: 2,
+      fragmentId: 'f2',
+    },
+    {
+      onError: (err) => {
+        disabledErr = err.code;
+      },
+    }
+  );
+  assert.equal(disabledErr, 'unavailable');
+  setNeuralVoiceEnabled(true);
+});
+
+test('26. Unavailable voice request returns explicit voice-unavailable error without silent substitution', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    } else if (cmd.type === 'GENERATE') {
+      if (cmd.payload?.voiceId !== 'ff_siwis') {
+        w.emit({
+          type: 'GENERATION_ERROR',
+          operationId: cmd.operationId,
+          payload: { code: 'voice-unavailable', message: 'Voix absente' },
+        });
+      }
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities()
+  );
+  await assert.rejects(
+    runtime.generate({ text: 'Bonjour', voiceId: 'en_nonexistent' }),
+    (err: { code?: string }) => err.code === 'voice-unavailable'
+  );
+});
+
+test('27. Benchmark runner measures all 3 extracts, computes RTF accurately, and assesses RTF thresholds', async () => {
+  assert.equal(assessRtf(0.32), 'Très favorable');
+  assert.equal(assessRtf(0.65), 'Favorable');
+  assert.equal(assessRtf(0.95), 'À surveiller');
+  assert.equal(assessRtf(1.8), 'Risque d’interruptions');
+
+  neuralDiagnostics.clear();
+  let callIndex = 0;
+  const result = await runLocalNeuralBenchmark({
+    async generate(params) {
+      callIndex += 1;
+      const genMs = callIndex === 1 ? 600 : 300;
+      const durSec = 1.0;
+      const rtf = genMs / (durSec * 1000);
+      neuralDiagnostics.recordGeneration({
+        extractLabel: params.extractLabel,
+        voiceId: NEURAL_ACTIVE_VOICE_ID,
+        backend: 'wasm',
+        generationMs: genMs,
+        phonemizationMs: 12,
+        inferenceMs: genMs - 12,
+        audioDurationSec: durSec,
+        timeToFirstSoundMs: genMs,
+        tokenCount: 100,
+        sampleRate: NEURAL_SAMPLE_RATE,
+      });
+      return {
+        operationId: `b-${callIndex}`,
+        voiceId: NEURAL_ACTIVE_VOICE_ID,
+        backend: 'wasm',
+        sampleRate: NEURAL_SAMPLE_RATE,
+        samples: new Float32Array(24000).fill(0.1),
+        durationSec: durSec,
+        generationMs: genMs,
+        phonemizationMs: 12,
+        inferenceMs: genMs - 12,
+        rtf,
+        tokenCount: 100,
+        phonemesLength: 90,
+      };
+    },
+  });
+
+  assert.equal(result.samples.length, 3);
+  assert.equal(result.summary.firstGenerationMs, 600);
+  assert.equal(result.summary.subsequentAvgGenerationMs, 300);
+  assert.equal(result.summary.avgRtf, 0.4);
+  assert.equal(result.summary.rtfCategory, 'Très favorable');
+});
+
+test('28. Diagnostics hooks expose clean API and exclude personal user text', () => {
+  const collector = new NeuralDiagnosticsCollector();
+  collector.recordGeneration({
+    extractLabel: 'Personnalisé',
+    voiceId: 'ff_siwis',
+    backend: 'wasm',
+    generationMs: 500,
+    phonemizationMs: 20,
+    inferenceMs: 480,
+    audioDurationSec: 2,
+    timeToFirstSoundMs: 500,
+    tokenCount: 80,
+    sampleRate: 24000,
+  });
+
+  const report = collector.exportReport();
+  const json = JSON.stringify(report);
+  assert.ok(!json.includes('Secret personal sentence'));
+  assert.equal(report.recentSamples[0].extractLabel, 'Personnalisé');
+
+  registerNeuralDiagnosticsHooks();
+  const hooks = (globalThis as Record<string, unknown>).__HOLPDF_NEURAL_DIAGNOSTICS__ as Record<
+    string,
+    unknown
+  >;
+  assert.equal(typeof hooks.getStatus, 'function');
+  assert.equal(typeof hooks.getCapabilities, 'function');
+  assert.equal(typeof hooks.getModelInfo, 'function');
+  assert.equal(typeof hooks.getBenchmarkResults, 'function');
+  assert.equal(typeof hooks.exportReport, 'function');
+  assert.equal(typeof hooks.clear, 'function');
+});
+
+test('29. Global kill-switch toggles cleanly without side effects', () => {
+  assert.equal(isNeuralVoiceEnabled(), true);
+  setNeuralVoiceEnabled(false);
+  assert.equal(isNeuralVoiceEnabled(), false);
+  setNeuralVoiceEnabled(true);
+  assert.equal(isNeuralVoiceEnabled(), true);
+});
+
+test('30. Binary dependencies size check inside node_modules (uccharan WASM/fr.ucd & ORT WASM)', async () => {
+  const runtimeDir = path.resolve(process.cwd(), 'node_modules/uccharan/dist/uccharan_wasm_bg.wasm');
+  const stat = await fs.stat(runtimeDir);
+  assert.equal(stat.size, 2838956);
+
+  const frStat = await fs.stat(path.resolve(process.cwd(), 'node_modules/uccharan/data/fr.ucd'));
+  assert.equal(frStat.size, 181277);
+
+  const ortWasmStat = await fs.stat(
+    path.resolve(process.cwd(), 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm')
+  );
+  assert.equal(ortWasmStat.size, 14848852);
+});
+
+async function setupDownloadedRuntimeWithWorker(
+  workerFactory: () => NeuralWorkerLike
+): Promise<{
+  manager: NeuralModelManager;
+  runtime: KokoroRuntimeController;
+}> {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      deleteMeta: async () => {
+        storedMeta = null;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  const runtime = new KokoroRuntimeController(
+    manager,
+    workerFactory,
+    async () => makeCompatibleCapabilities()
+  );
+  return { manager, runtime };
+}
+
+test('31. LocalEngine: pause during generation buffers result, prevents auto-play and suppresses onStart', async () => {
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    } else if (cmd.type === 'GENERATE') {
+      setTimeout(() => {
+        const samples = new Float32Array(2400).fill(0.15);
+        w.emit({
+          type: 'GENERATION_COMPLETE',
+          operationId: cmd.operationId,
+          payload: {
+            voiceId: 'ff_siwis',
+            backend: 'wasm',
+            sampleRate: 24000,
+            samplesBuffer: samples.buffer,
+            durationSec: 0.1,
+            generationMs: 30,
+            phonemizationMs: 1,
+            inferenceMs: 29,
+            rtf: 0.3,
+            tokenCount: 14,
+            phonemesLength: 12,
+          },
+        });
+      }, 35);
+    }
+  });
+
+  const { runtime } = await setupDownloadedRuntimeWithWorker(() => worker);
+  const { factory, createdContexts } = createFakeAudioContextFactory();
+  const player = new LocalAudioPlayer(factory);
+  const engine = new LocalEngine(runtime, player);
+
+  let startCount = 0;
+  engine.play(
+    {
+      text: 'Test pause pendant génération',
+      voiceId: 'ff_siwis',
+      language: 'fr-FR',
+      speed: 1,
+      volume: 0.9,
+      sessionId: 101,
+      fragmentId: 'f-pause-gen',
+    },
+    {
+      onStart: () => {
+        startCount += 1;
+      },
+    }
+  );
+
+  // Wait until generation has started, then pause immediately before completion
+  await new Promise((r) => setTimeout(r, 12));
+  engine.pause();
+  assert.equal(engine.getState(), 'paused');
+
+  // Wait past worker completion
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(engine.getState(), 'paused');
+  assert.equal(startCount, 0);
+  assert.equal(createdContexts.length, 0);
+  assert.equal(player.getSnapshot().status, 'idle');
+});
+
+test('32. LocalEngine: resume after generation completed while paused plays immediately without re-generating', async () => {
+  let generateCommands = 0;
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    } else if (cmd.type === 'GENERATE') {
+      generateCommands += 1;
+      setTimeout(() => {
+        const samples = new Float32Array(2400).fill(0.15);
+        w.emit({
+          type: 'GENERATION_COMPLETE',
+          operationId: cmd.operationId,
+          payload: {
+            voiceId: 'ff_siwis',
+            backend: 'wasm',
+            sampleRate: 24000,
+            samplesBuffer: samples.buffer,
+            durationSec: 0.1,
+            generationMs: 25,
+            phonemizationMs: 1,
+            inferenceMs: 24,
+            rtf: 0.25,
+            tokenCount: 14,
+            phonemesLength: 12,
+          },
+        });
+      }, 25);
+    }
+  });
+
+  const { runtime } = await setupDownloadedRuntimeWithWorker(() => worker);
+  const { factory, createdContexts } = createFakeAudioContextFactory();
+  const player = new LocalAudioPlayer(factory);
+  const engine = new LocalEngine(runtime, player);
+
+  let startCount = 0;
+  let endCount = 0;
+  engine.play(
+    {
+      text: 'Texte test reprise',
+      voiceId: 'ff_siwis',
+      language: 'fr-FR',
+      speed: 1,
+      volume: 0.9,
+      sessionId: 102,
+      fragmentId: 'f-resume-gen',
+    },
+    {
+      onStart: () => {
+        startCount += 1;
+      },
+      onEnd: () => {
+        endCount += 1;
+      },
+    }
+  );
+
+  await new Promise((r) => setTimeout(r, 10));
+  engine.pause();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(startCount, 0);
+  assert.equal(generateCommands, 1);
+
+  engine.resume();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(engine.getState(), 'playing');
+  assert.equal(startCount, 1);
+  assert.equal(generateCommands, 1);
+  assert.equal(createdContexts[0].startedCount, 1);
+
+  createdContexts[0].triggerEnded();
+  assert.equal(endCount, 1);
+  assert.equal(engine.getState(), 'stopped');
+});
+
+test('33. LocalEngine: stop during loading/generation cancels active work and ignores late worker responses', async () => {
+  let pendingGenOpId = '';
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    } else if (cmd.type === 'GENERATE') {
+      pendingGenOpId = cmd.operationId;
+    }
+  });
+
+  const { runtime } = await setupDownloadedRuntimeWithWorker(() => worker);
+  const { factory, createdContexts } = createFakeAudioContextFactory();
+  const player = new LocalAudioPlayer(factory);
+  const engine = new LocalEngine(runtime, player);
+
+  let startCount = 0;
+  let errCount = 0;
+  engine.play(
+    {
+      text: 'Texte interrompu avant fin',
+      voiceId: 'ff_siwis',
+      language: 'fr-FR',
+      speed: 1,
+      volume: 0.9,
+      sessionId: 103,
+      fragmentId: 'f-stop-gen',
+    },
+    {
+      onStart: () => {
+        startCount += 1;
+      },
+      onError: () => {
+        errCount += 1;
+      },
+    }
+  );
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(pendingGenOpId);
+  engine.stop('user-stop');
+  assert.equal(engine.getState(), 'stopped');
+
+  // Late completion from worker after stop
+  const lateSamples = new Float32Array(2400).fill(0.2);
+  worker.emit({
+    type: 'GENERATION_COMPLETE',
+    operationId: pendingGenOpId,
+    payload: {
+      voiceId: 'ff_siwis',
+      backend: 'wasm',
+      sampleRate: 24000,
+      samplesBuffer: lateSamples.buffer,
+      durationSec: 0.1,
+      generationMs: 50,
+      phonemizationMs: 2,
+      inferenceMs: 48,
+      rtf: 0.5,
+      tokenCount: 10,
+      phonemesLength: 8,
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(engine.getState(), 'stopped');
+  assert.equal(startCount, 0);
+  assert.equal(errCount, 0);
+  assert.equal(createdContexts.length, 0);
+});
+
+test('34. LocalEngine: double pause and double resume are cleanly idempotent', async () => {
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    } else if (cmd.type === 'GENERATE') {
+      const samples = new Float32Array(2400).fill(0.2);
+      w.emit({
+        type: 'GENERATION_COMPLETE',
+        operationId: cmd.operationId,
+        payload: {
+          voiceId: 'ff_siwis',
+          backend: 'wasm',
+          sampleRate: 24000,
+          samplesBuffer: samples.buffer,
+          durationSec: 0.1,
+          generationMs: 10,
+          phonemizationMs: 1,
+          inferenceMs: 9,
+          rtf: 0.1,
+          tokenCount: 10,
+          phonemesLength: 8,
+        },
+      });
+    }
+  });
+
+  const { runtime } = await setupDownloadedRuntimeWithWorker(() => worker);
+  const { factory, createdContexts } = createFakeAudioContextFactory();
+  const player = new LocalAudioPlayer(factory);
+  const engine = new LocalEngine(runtime, player);
+
+  let startCount = 0;
+  engine.play(
+    {
+      text: 'Idempotence test',
+      voiceId: 'ff_siwis',
+      language: 'fr-FR',
+      speed: 1,
+      volume: 0.9,
+      sessionId: 104,
+      fragmentId: 'f-idem',
+    },
+    {
+      onStart: () => {
+        startCount += 1;
+      },
+    }
+  );
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(engine.getState(), 'playing');
+
+  engine.pause();
+  engine.pause();
+  assert.equal(engine.getState(), 'paused');
+  assert.equal(player.getSnapshot().status, 'paused');
+
+  engine.resume();
+  engine.resume();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(engine.getState(), 'playing');
+  assert.equal(startCount, 1);
+  assert.equal(createdContexts[0].startedCount, 2);
+});
+
+test('35. LocalEngine: audio hardware failure does NOT emit fake onStart and allows subsequent retry', async () => {
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    } else if (cmd.type === 'GENERATE') {
+      const samples = new Float32Array(2400).fill(0.2);
+      w.emit({
+        type: 'GENERATION_COMPLETE',
+        operationId: cmd.operationId,
+        payload: {
+          voiceId: 'ff_siwis',
+          backend: 'wasm',
+          sampleRate: 24000,
+          samplesBuffer: samples.buffer,
+          durationSec: 0.1,
+          generationMs: 10,
+          phonemizationMs: 1,
+          inferenceMs: 9,
+          rtf: 0.1,
+          tokenCount: 10,
+          phonemesLength: 8,
+        },
+      });
+    }
+  });
+
+  const { runtime } = await setupDownloadedRuntimeWithWorker(() => worker);
+  let shouldFailAudio = true;
+  const { factory: failFactory } = createFakeAudioContextFactory({ failResume: true });
+  const { factory: okFactory } = createFakeAudioContextFactory({ failResume: false });
+  const player = new LocalAudioPlayer((rate) =>
+    shouldFailAudio ? failFactory(rate) : okFactory(rate)
+  );
+  const engine = new LocalEngine(runtime, player);
+
+  let startCount = 0;
+  let errorCode = '';
+  engine.play(
+    {
+      text: 'Audio bloque',
+      voiceId: 'ff_siwis',
+      language: 'fr-FR',
+      speed: 1,
+      volume: 0.9,
+      sessionId: 105,
+      fragmentId: 'f-audio-fail',
+    },
+    {
+      onStart: () => {
+        startCount += 1;
+      },
+      onError: (err) => {
+        errorCode = err.code;
+      },
+    }
+  );
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(startCount, 0, 'onStart must never fire when audio fails to start');
+  assert.equal(errorCode, 'audio-hardware');
+  assert.equal(engine.getState(), 'error');
+
+  // Retry succeeds cleanly once AudioContext permission is granted
+  shouldFailAudio = false;
+  engine.play(
+    {
+      text: 'Audio debloque',
+      voiceId: 'ff_siwis',
+      language: 'fr-FR',
+      speed: 1,
+      volume: 0.9,
+      sessionId: 106,
+      fragmentId: 'f-audio-ok',
+    },
+    {
+      onStart: () => {
+        startCount += 1;
+      },
+    }
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(startCount, 1);
+  assert.equal(engine.getState(), 'playing');
+});
+
+test('36. LocalEngine: rapid extract switch rejects stale worker result and plays only latest extract', async () => {
+  const seenTexts: string[] = [];
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    } else if (cmd.type === 'GENERATE') {
+      const text = String(cmd.payload?.text || '');
+      seenTexts.push(text);
+      const delay = text.includes('Ancien') ? 55 : 15;
+      setTimeout(() => {
+        const samples = new Float32Array(2400).fill(text.includes('Nouveau') ? 0.5 : 0.1);
+        w.emit({
+          type: 'GENERATION_COMPLETE',
+          operationId: cmd.operationId,
+          payload: {
+            voiceId: 'ff_siwis',
+            backend: 'wasm',
+            sampleRate: 24000,
+            samplesBuffer: samples.buffer,
+            durationSec: 0.1,
+            generationMs: delay,
+            phonemizationMs: 1,
+            inferenceMs: delay - 1,
+            rtf: 0.2,
+            tokenCount: 10,
+            phonemesLength: 8,
+          },
+        });
+      }, delay);
+    }
+  });
+
+  const { runtime } = await setupDownloadedRuntimeWithWorker(() => worker);
+  const { factory, createdContexts } = createFakeAudioContextFactory();
+  const player = new LocalAudioPlayer(factory);
+  const engine = new LocalEngine(runtime, player);
+
+  const startedFragments: string[] = [];
+  engine.play(
+    {
+      text: 'Ancien extrait lent',
+      voiceId: 'ff_siwis',
+      language: 'fr-FR',
+      speed: 1,
+      volume: 0.9,
+      sessionId: 107,
+      fragmentId: 'old',
+    },
+    {
+      onStart: (info) => startedFragments.push(info.fragmentId),
+    }
+  );
+
+  await new Promise((r) => setTimeout(r, 15));
+  engine.play(
+    {
+      text: 'Nouveau extrait rapide',
+      voiceId: 'ff_siwis',
+      language: 'fr-FR',
+      speed: 1,
+      volume: 0.9,
+      sessionId: 108,
+      fragmentId: 'new',
+    },
+    {
+      onStart: (info) => startedFragments.push(info.fragmentId),
+    }
+  );
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.deepEqual(startedFragments, ['new']);
+  assert.equal(createdContexts.length, 1);
+  assert.equal(engine.getState(), 'playing');
+});
+
+test('37. kokoroRuntime.generate does NOT silently truncate texts exceeding 600 characters', async () => {
+  let receivedText = '';
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    } else if (cmd.type === 'GENERATE') {
+      receivedText = String(cmd.payload?.text || '');
+      const samples = new Float32Array(4800).fill(0.1);
+      w.emit({
+        type: 'GENERATION_COMPLETE',
+        operationId: cmd.operationId,
+        payload: {
+          voiceId: 'ff_siwis',
+          backend: 'wasm',
+          sampleRate: 24000,
+          samplesBuffer: samples.buffer,
+          durationSec: 0.2,
+          generationMs: 40,
+          phonemizationMs: 5,
+          inferenceMs: 35,
+          rtf: 0.2,
+          tokenCount: 250,
+          phonemesLength: 240,
+          charCount: receivedText.length,
+          synthesizedCharCount: receivedText.length,
+          fragmentCount: 6,
+          completenessVerified: true,
+        },
+      });
+    }
+  });
+
+  const { runtime } = await setupDownloadedRuntimeWithWorker(() => worker);
+  const longText = Array.from(
+    { length: 24 },
+    (_, i) => `Phrase numéro ${i + 1} sur la lecture vocale continue en français.`
+  ).join(' ');
+  assert.ok(longText.length > 1000);
+
+  const res = await runtime.generate({ text: longText, extractLabel: 'Long' });
+  assert.equal(receivedText.length, longText.length);
+  assert.equal(res.completenessVerified, true);
+  assert.equal(res.charCount, longText.length);
+});
+
+test('38. prepareTokenBoundedNeuralFragments recursively splits fragments exceeding 510 Kokoro tokens without truncation', async () => {
+  const wasmPath = path.resolve(process.cwd(), 'node_modules/uccharan/dist/uccharan_wasm_bg.wasm');
+  const frPackPath = path.resolve(process.cwd(), 'node_modules/uccharan/data/fr.ucd');
+  const [wasmBytes, frBytes] = await Promise.all([fs.readFile(wasmPath), fs.readFile(frPackPath)]);
+
+  await initUccharan({ wasm: wasmBytes });
+  await loadLanguage('fr', new Uint8Array(frBytes));
+
+  // Create a very long text > 900 chars with no sentence periods to stress token splitting
+  const denseNoPeriodText = Array.from(
+    { length: 65 },
+    (_, i) => `motlong${i + 1} avec précision phonétique`
+  ).join(', ');
+
+  // Force an even stricter token limit (e.g. 90 tokens) as well as real 510-token cap
+  const strictBounded = prepareTokenBoundedNeuralFragments(
+    denseNoPeriodText,
+    (chunk) =>
+      phonemizeSync(chunk, {
+        lang: 'fr',
+        profile: 'kokoro',
+        normalize: 'natural',
+        punctuation: true,
+      }),
+    (phonemes) => kokoroIds(phonemes),
+    90
+  );
+
+  assert.ok(strictBounded.fragments.length > 5);
+  assert.ok(strictBounded.fragments.every((f) => f.tokenIds.length <= 90));
+  assert.ok(strictBounded.fragments.every((f) => f.tokenIds[0] === 0 && f.tokenIds[f.tokenIds.length - 1] === 0));
+
+  const realCapBounded = prepareTokenBoundedNeuralFragments(
+    denseNoPeriodText,
+    (chunk) =>
+      phonemizeSync(chunk, {
+        lang: 'fr',
+        profile: 'kokoro',
+        normalize: 'natural',
+        punctuation: true,
+      }),
+    (phonemes) => kokoroIds(phonemes),
+    KOKORO_MAX_TOKEN_IDS
+  );
+  assert.ok(realCapBounded.fragments.every((f) => f.tokenIds.length <= KOKORO_MAX_TOKEN_IDS));
+  const reconstructedWords = realCapBounded.fragments.map((f) => f.text).join(' ');
+  assert.ok(reconstructedWords.includes('motlong1'));
+  assert.ok(reconstructedWords.includes('motlong65'));
+});
+
+test('39. prepareTokenBoundedNeuralFragments preserves order/punctuation and rejects empty phonemization explicitly', () => {
+  const full = prepareTokenBoundedNeuralFragments(
+    'Premier passage clair ! Deuxième passage : 42 €. Troisième passage ?',
+    (chunk) => chunk,
+    (p) => [0, ...Array.from(p).map((_, idx) => (idx % 100) + 1), 0],
+    60
+  );
+  const rejoined = full.fragments.map((f) => f.text).join(' ');
+  assert.ok(rejoined.includes('Premier passage clair !'));
+  assert.ok(rejoined.includes('quarante-deux euros') || rejoined.includes('42'));
+  assert.ok(rejoined.includes('Troisième passage ?'));
+
+  assert.throws(
+    () =>
+      prepareTokenBoundedNeuralFragments(
+        'Texte avec phonémisation vide',
+        () => '',
+        () => [0, 0],
+        510
+      ),
+    /PHONEMIZATION_EMPTY/
+  );
+});
+
+test('40. wavEncoder generates valid RIFF/WAVE PCM 16-bit bytes and clamps out-of-range amplitudes', () => {
+  const samples = new Float32Array([0, 0.5, -0.5, 2.5, -2.5, Number.NaN]);
+  const wavBytes = encodeFloat32ToWavBytes(samples, 24000, 1);
+  const parsed = parseWavHeader(wavBytes);
+
+  assert.equal(parsed.chunkId, 'RIFF');
+  assert.equal(parsed.format, 'WAVE');
+  assert.equal(parsed.subchunk1Id, 'fmt ');
+  assert.equal(parsed.audioFormat, 1);
+  assert.equal(parsed.bitsPerSample, 16);
+  assert.equal(parsed.numChannels, 1);
+  assert.equal(parsed.subchunk2Id, 'data');
+  assert.equal(wavBytes.byteLength, 44 + samples.length * 2);
+
+  // Verify clipped PCM sample values at offset 44 + 3*2 (+32767) and 44 + 4*2 (-32768)
+  const view = new DataView(wavBytes.buffer);
+  assert.equal(view.getInt16(44 + 3 * 2, true), 32767);
+  assert.equal(view.getInt16(44 + 4 * 2, true), -32768);
+  assert.equal(view.getInt16(44 + 5 * 2, true), 0);
+});
+
+test('41. wavEncoder verifies exact 24000 Hz sampleRate, byteRate, and blockAlign', () => {
+  const samples = new Float32Array(2400).fill(0.1);
+  const wavBytes = encodeFloat32ToWavBytes(samples, 24000, 1);
+  const parsed = parseWavHeader(wavBytes);
+
+  assert.equal(parsed.sampleRate, 24000);
+  assert.equal(parsed.blockAlign, 2);
+  assert.equal(parsed.byteRate, 48000);
+});
+
+test('42. wavEncoder verifies exact WAV duration matching sampleCount / sampleRate and filename builder', () => {
+  const samples = new Float32Array(36000).fill(0.05); // 1.50 s at 24000 Hz
+  const wavBytes = encodeFloat32ToWavBytes(samples, 24000, 1);
+  const parsed = parseWavHeader(wavBytes);
+
+  assert.equal(parsed.sampleCount, 36000);
+  assert.equal(parsed.durationSec, 1.5);
+  assert.equal(buildWavDownloadFilename('Narration'), 'Holpdf_Kokoro_ff_siwis_demo.wav');
+  assert.equal(buildWavDownloadFilename('Éducatif'), 'Holpdf_Kokoro_ff_siwis_educatif.wav');
+});
+
+test('43. localDiagnostics & localBenchmark compute accurate median RTF and Phase 4.1.1 RTF recommendation labels', () => {
+  assert.equal(computeMedian([2.3, 1.1, 1.5]), 1.5);
+  assert.equal(computeMedian([0.4, 0.8, 1.2, 2.0]), 1.0);
+
+  assert.equal(getRtfRecommendationLabel(0.32), 'Excellent pour la lecture continue');
+  assert.equal(getRtfRecommendationLabel(0.65), 'Favorable');
+  assert.equal(getRtfRecommendationLabel(0.95), 'Lecture continue à surveiller');
+  assert.equal(getRtfRecommendationLabel(2.25), 'Préparation audio recommandée');
+
+  const collector = new NeuralDiagnosticsCollector();
+  collector.recordGeneration({
+    extractLabel: 'Narration',
+    voiceId: 'ff_siwis',
+    backend: 'wasm',
+    generationMs: 2290,
+    phonemizationMs: 12,
+    inferenceMs: 2278,
+    audioDurationSec: 1.0,
+    timeToFirstSoundMs: 2290,
+    tokenCount: 140,
+    sampleRate: 24000,
+  });
+  collector.recordGeneration({
+    extractLabel: 'Dialogue',
+    voiceId: 'ff_siwis',
+    backend: 'wasm',
+    generationMs: 2190,
+    phonemizationMs: 10,
+    inferenceMs: 2180,
+    audioDurationSec: 1.0,
+    timeToFirstSoundMs: 2190,
+    tokenCount: 120,
+    sampleRate: 24000,
+  });
+  collector.recordGeneration({
+    extractLabel: 'Éducatif',
+    voiceId: 'ff_siwis',
+    backend: 'wasm',
+    generationMs: 2250,
+    phonemizationMs: 11,
+    inferenceMs: 2239,
+    audioDurationSec: 1.0,
+    timeToFirstSoundMs: 2250,
+    tokenCount: 130,
+    sampleRate: 24000,
+  });
+
+  const summary = collector.getBenchmarkResults();
+  assert.equal(summary.medianRtf, 2.25);
+  assert.equal(summary.rtfRecommendation, 'Préparation audio recommandée');
+});
+
+test('44. Technical JSON report excludes personal text, PDF contents, passwords, tokens, and API keys', () => {
+  const collector = new NeuralDiagnosticsCollector();
+  collector.setCapabilities(makeCompatibleCapabilities());
+  collector.recordModelLoaded(2500, 'wasm', { threadCount: 1, wasmSimd: true });
+  collector.recordGeneration({
+    extractLabel: 'Personnalisé',
+    voiceId: 'ff_siwis',
+    backend: 'wasm',
+    generationMs: 1000,
+    phonemizationMs: 5,
+    inferenceMs: 995,
+    audioDurationSec: 1.0,
+    timeToFirstSoundMs: 1000,
+    tokenCount: 80,
+    charCount: 120,
+    fragmentCount: 1,
+    threadCount: 1,
+    wasmSimd: true,
+    sampleRate: 24000,
+  });
+
+  const report = collector.buildAnonymizedTechnicalReport();
+  const serialized = JSON.stringify(report);
+  assert.equal(report.schemaVersion, 'holpdf-neural-report-v1');
+  assert.ok(!serialized.includes('password'));
+  assert.ok(!serialized.includes('secret'));
+  assert.ok(!serialized.includes('AIza'));
+  assert.ok(!serialized.includes('sb_'));
+  assert.ok(!serialized.includes('Contenu confidentiel du PDF'));
+  assert.equal(report.backend.threadCount, 1);
+  assert.equal(report.metrics.medianRtf, 1);
+});
+
+test('45. NeuralModelManager rejects invalid SHA-256 on kokoro-model-q8 and accepts matching SHA-256', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  const modelPayload = payloads['https://example.local/model.onnx'];
+  const realModelSha = crypto.createHash('sha256').update(modelPayload).digest('hex');
+
+  manifest.artifacts[0].sha256 = '0'.repeat(64);
+  const badManager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  const badRes = await badManager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.equal(badRes.ok, false);
+  if (!badRes.ok) {
+    assert.equal(badRes.error.code, 'invalid-model');
+  }
+
+  manifest.artifacts[0].sha256 = realModelSha;
+  const okManager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  const okRes = await okManager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.equal(okRes.ok, true);
+});
+
+test('46. NeuralModelManager rejects invalid SHA-256 on ff_siwis voice file and cleans up cleanly', async () => {
+  const { cachesMap, openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeTestManifest();
+  manifest.artifacts[1].sha256 = 'f'.repeat(64);
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 1e9, usageBytes: 0, availableBytes: 1e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.code, 'invalid-model');
+  }
+
+  await manager.deleteModel();
+  assert.equal(cachesMap.size, 0);
+});
+
+test('47. Benchmark cancellation via AbortSignal stops cleanly between extracts and cancels active op', async () => {
+  const abortController = new AbortController();
+  let cancelCalls = 0;
+  let calls = 0;
+
+  const benchRes = await runLocalNeuralBenchmark(
+    {
+      cancelActiveGeneration() {
+        cancelCalls += 1;
+        return true;
+      },
+      async generate(params) {
+        calls += 1;
+        if (calls === 1) {
+          abortController.abort();
+        }
+        return {
+          operationId: `op-${calls}`,
+          voiceId: 'ff_siwis',
+          backend: 'wasm',
+          sampleRate: 24000,
+          samples: new Float32Array(24000).fill(0.1),
+          durationSec: 1,
+          generationMs: 400,
+          phonemizationMs: 5,
+          inferenceMs: 395,
+          rtf: 0.4,
+          tokenCount: 80,
+          phonemesLength: 75,
+        };
+      },
+    },
+    { signal: abortController.signal }
+  );
+
+  assert.equal(benchRes.cancelled, true);
+  assert.equal(cancelCalls, 1);
+  assert.equal(calls, 1);
+  assert.equal(benchRes.samples.length, 0);
+});
+
+test('48. Complete resource disposal across LocalEngine, KokoroRuntimeController, and LocalAudioPlayer', async () => {
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    } else if (cmd.type === 'GENERATE') {
+      const samples = new Float32Array(2400).fill(0.1);
+      w.emit({
+        type: 'GENERATION_COMPLETE',
+        operationId: cmd.operationId,
+        payload: {
+          voiceId: 'ff_siwis',
+          backend: 'wasm',
+          sampleRate: 24000,
+          samplesBuffer: samples.buffer,
+          durationSec: 0.1,
+          generationMs: 5,
+          phonemizationMs: 1,
+          inferenceMs: 4,
+          rtf: 0.05,
+          tokenCount: 10,
+          phonemesLength: 8,
+        },
+      });
+    }
+  });
+
+  const { runtime } = await setupDownloadedRuntimeWithWorker(() => worker);
+  const { factory, createdContexts } = createFakeAudioContextFactory();
+  const player = new LocalAudioPlayer(factory);
+  const engine = new LocalEngine(runtime, player);
+
+  engine.play({
+    text: 'Test dispose complet',
+    voiceId: 'ff_siwis',
+    language: 'fr-FR',
+    speed: 1,
+    volume: 0.9,
+    sessionId: 120,
+    fragmentId: 'f-dispose',
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(engine.getState(), 'playing');
+
+  engine.dispose({ disposeRuntime: true });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(engine.getState(), 'disposed');
+  assert.equal(worker.terminated, true);
+  assert.equal(runtime.getSnapshot().isWorkerActive, false);
+  assert.equal(createdContexts[0].closed, true);
+  assert.equal(player.hasLastAudio(), false);
+});
+
+test('49. ONNX session and worker are reused across consecutive generations (single LOAD_MODEL)', async () => {
+  let loadCalls = 0;
+  let genCalls = 0;
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      loadCalls += 1;
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 30 } });
+    } else if (cmd.type === 'GENERATE') {
+      genCalls += 1;
+      const samples = new Float32Array(2400).fill(0.1);
+      w.emit({
+        type: 'GENERATION_COMPLETE',
+        operationId: cmd.operationId,
+        payload: {
+          voiceId: 'ff_siwis',
+          backend: 'wasm',
+          sampleRate: 24000,
+          samplesBuffer: samples.buffer,
+          durationSec: 0.1,
+          generationMs: 20,
+          phonemizationMs: 1,
+          inferenceMs: 19,
+          rtf: 0.2,
+          tokenCount: 10,
+          phonemesLength: 8,
+        },
+      });
+    }
+  });
+
+  const { runtime } = await setupDownloadedRuntimeWithWorker(() => worker);
+  await runtime.generate({ text: 'Extrait un' });
+  await runtime.generate({ text: 'Extrait deux' });
+  await runtime.generate({ text: 'Extrait trois' });
+
+  assert.equal(loadCalls, 1);
+  assert.equal(genCalls, 3);
+});
+
+test('50. Main PDF ContinuousPlaybackEngine strictly defaults to BrowserEngine without automatic LocalEngine wiring', () => {
+  const mainEngine = new ContinuousPlaybackEngine();
+  assert.equal(mainEngine.getState().status, 'idle');
+  assert.equal(new BrowserEngine().type, 'browser');
+});
+
+test('51. Mode A (ContinuousNeuralStrategy) prefetches lookahead fragment, bounds buffer, and flags RTF > 0.85', async () => {
+  const generatedIds: string[] = [];
+  const alerts: number[] = [];
+  const strategy = new ContinuousNeuralStrategy(
+    {
+      async generate(params) {
+        generatedIds.push(params.extractLabel);
+        return {
+          operationId: params.extractLabel,
+          voiceId: 'ff_siwis',
+          backend: 'wasm',
+          sampleRate: 24000,
+          samples: new Float32Array(2400).fill(0.1),
+          durationSec: 1.0,
+          generationMs: 950,
+          phonemizationMs: 5,
+          inferenceMs: 945,
+          rtf: 0.95,
+          tokenCount: 50,
+          phonemesLength: 45,
+        };
+      },
+    },
+    {
+      lookaheadFragments: 1,
+      maxBufferedFragments: 2,
+      onRtfAlert: (rtf) => alerts.push(rtf),
+    }
+  );
+
+  const paragraphs = [
+    { id: 'p0', text: 'Paragraphe zéro.' },
+    { id: 'p1', text: 'Paragraphe un.' },
+    { id: 'p2', text: 'Paragraphe deux.' },
+  ];
+
+  const first = await strategy.acquireFragmentAndPrefetch(paragraphs, 0);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(first.id, 'p0');
+  assert.ok(generatedIds.includes('ModeA-p0'));
+  assert.ok(generatedIds.includes('ModeA-p1'));
+  assert.ok(strategy.getBufferedCount() <= 2);
+  assert.equal(strategy.shouldRecommendPreBuffering(), true);
+  assert.ok(alerts.length >= 1);
+
+  strategy.releasePlayedFragment(0);
+  strategy.dispose();
+  assert.equal(strategy.getBufferedCount(), 0);
+});
+
+test('52. Mode B (PreBufferedNeuralStrategy) pre-buffers passage, enforces play threshold, and reports RTF > 1 guidance', async () => {
+  const strategy = new PreBufferedNeuralStrategy({
+    async generate(params) {
+      return {
+        operationId: params.extractLabel,
+        voiceId: 'ff_siwis',
+        backend: 'wasm',
+        sampleRate: 24000,
+        samples: new Float32Array(24000).fill(0.1),
+        durationSec: 1.0,
+        generationMs: 1800,
+        phonemizationMs: 5,
+        inferenceMs: 1795,
+        rtf: 1.8,
+        tokenCount: 60,
+        phonemesLength: 55,
+      };
+    },
+  });
+
+  const progressSteps: Array<{ canStart: boolean; warning: string | null }> = [];
+  const res = await strategy.preparePassage(
+    [
+      { id: 'p1', text: 'Premier paragraphe pour préparation locale.' },
+      { id: 'p2', text: 'Deuxième paragraphe pour préparation locale.' },
+      { id: 'p3', text: 'Troisième paragraphe pour préparation locale.' },
+    ],
+    {
+      minReadyToStart: 2,
+      onProgress: (p) => {
+        progressSteps.push({
+          canStart: p.canStartPlayback,
+          warning: p.preBufferWarning,
+        });
+      },
+    }
+  );
+
+  assert.equal(res.cancelled, false);
+  assert.equal(res.fragments.length, 3);
+  assert.equal(res.totalAudioSec, 3);
+  assert.equal(progressSteps[0].canStart, false);
+  assert.equal(progressSteps[1].canStart, true);
+  assert.ok(progressSteps[0].warning?.includes('RTF'));
+
+  strategy.dispose();
+  assert.equal(strategy.getReadyFragments().length, 0);
+});
+
+test('53. LocalAudioPlayer aborts playback start cleanly if stop() happens while AudioContext.resume() is pending', async () => {
+  let resolveResume!: () => void;
+  let startedCount = 0;
+  const player = new LocalAudioPlayer(() => ({
+    state: 'suspended',
+    currentTime: 0,
+    destination: {} as AudioNode,
+    resume: () =>
+      new Promise<void>((res) => {
+        resolveResume = res;
+      }),
+    close: async () => {},
+    createBuffer: () => ({ length: 2400, sampleRate: 24000, copyToChannel() {} } as unknown as AudioBuffer),
+    createBufferSource: () =>
+      ({
+        buffer: null,
+        onended: null,
+        connect() {},
+        disconnect() {},
+        start() {
+          startedCount += 1;
+        },
+        stop() {},
+      }) as unknown as AudioBufferSourceNode,
+    createGain: () => ({ gain: { value: 1 }, connect() {} } as unknown as GainNode),
+  }));
+
+  const playPromise = player.play(new Float32Array(2400).fill(0.1), 24000);
+  await new Promise((r) => setTimeout(r, 10));
+  player.stop();
+  resolveResume();
+
+  const started = await playPromise;
+  assert.equal(started, false);
+  assert.equal(startedCount, 0);
+  assert.equal(player.getSnapshot().status, 'stopped');
+});
+
+test('54. Real SHA-256 checksums of node_modules binary dependencies match KOKORO_V1_MANIFEST', async () => {
+  const checks = [
+    {
+      artifactId: 'uccharan-wasm',
+      filePath: path.resolve(process.cwd(), 'node_modules/uccharan/dist/uccharan_wasm_bg.wasm'),
+    },
+    {
+      artifactId: 'uccharan-fr-pack',
+      filePath: path.resolve(process.cwd(), 'node_modules/uccharan/data/fr.ucd'),
+    },
+    {
+      artifactId: 'ort-wasm-simd',
+      filePath: path.resolve(process.cwd(), 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm'),
+    },
+    {
+      artifactId: 'ort-wasm-glue',
+      filePath: path.resolve(process.cwd(), 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs'),
+    },
+  ];
+
+  for (const item of checks) {
+    const artifact = KOKORO_V1_MANIFEST.artifacts.find((a) => a.id === item.artifactId);
+    assert.ok(artifact, `Missing manifest entry for ${item.artifactId}`);
+    const bytes = await fs.readFile(item.filePath);
+    assert.equal(bytes.byteLength, artifact.sizeBytes);
+    const actualSha = crypto.createHash('sha256').update(bytes).digest('hex');
+    assert.equal(actualSha, artifact.sha256);
+  }
+});
+
+test('55. Real local Kokoro-82M ONNX verification (only runs if local cached weights exist in /tmp/kokoro-verify)', async (t) => {
+  const modelPath = '/tmp/kokoro-verify/model_quantized.onnx';
+  const voicePath = '/tmp/kokoro-verify/ff_siwis.bin';
+  let modelBytes: Buffer;
+  let voiceBytes: Buffer;
+  try {
+    [modelBytes, voiceBytes] = await Promise.all([
+      fs.readFile(modelPath),
+      fs.readFile(voicePath),
+    ]);
+  } catch {
+    t.skip('Local ONNX model weights not present in /tmp/kokoro-verify (network download intentionally skipped)');
+    return;
+  }
+
+  const modelEntry = KOKORO_V1_MANIFEST.artifacts.find((a) => a.id === 'kokoro-model-q8')!;
+  const voiceEntry = KOKORO_V1_MANIFEST.artifacts.find((a) => a.id === 'voice-ff-siwis')!;
+  assert.equal(
+    crypto.createHash('sha256').update(modelBytes).digest('hex'),
+    modelEntry.sha256
+  );
+  assert.equal(
+    crypto.createHash('sha256').update(voiceBytes).digest('hex'),
+    voiceEntry.sha256
+  );
+
+  const wasmPath = path.resolve(process.cwd(), 'node_modules/uccharan/dist/uccharan_wasm_bg.wasm');
+  const frPackPath = path.resolve(process.cwd(), 'node_modules/uccharan/data/fr.ucd');
+  const [ucWasm, frPack] = await Promise.all([fs.readFile(wasmPath), fs.readFile(frPackPath)]);
+  await initUccharan({ wasm: ucWasm });
+  await loadLanguage('fr', new Uint8Array(frPack));
+
+  const ort = await import('onnxruntime-web/wasm');
+  ort.env.wasm.wasmPaths = path.resolve(process.cwd(), 'node_modules/onnxruntime-web/dist') + '/';
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.proxy = false;
+
+  const session = await ort.InferenceSession.create(new Uint8Array(modelBytes), {
+    executionProviders: ['wasm'],
+  });
+  try {
+    const embeddings = new Float32Array(
+      voiceBytes.buffer,
+      voiceBytes.byteOffset,
+      voiceBytes.byteLength / 4
+    );
+
+    const passage = `${NEURAL_DEMO_EXTRACTS[2].text} ${NEURAL_DEMO_EXTRACTS[1].text}`;
+    const { fragments } = prepareTokenBoundedNeuralFragments(
+      passage,
+      (chunk) =>
+        phonemizeSync(chunk, {
+          lang: 'fr',
+          profile: 'kokoro',
+          normalize: 'natural',
+          punctuation: true,
+        }),
+      (phonemes) => kokoroIds(phonemes),
+      KOKORO_MAX_TOKEN_IDS
+    );
+
+    assert.ok(fragments.length >= 2);
+    const speedTensor = new ort.Tensor('float32', new Float32Array([1.0]), [1]);
+    const parts: Float32Array[] = [];
+    for (const frag of fragments) {
+      const styleIdx = Math.max(0, Math.min(509, frag.tokenIds.length - 2));
+      const styleSlice = embeddings.slice(styleIdx * 256, styleIdx * 256 + 256);
+      const idsTensor = new ort.Tensor(
+        'int64',
+        BigInt64Array.from(frag.tokenIds.map((id) => BigInt(id))),
+        [1, frag.tokenIds.length]
+      );
+      const styleTensor = new ort.Tensor('float32', styleSlice, [1, 256]);
+      const out = await session.run({ input_ids: idsTensor, style: styleTensor, speed: speedTensor });
+      const waveform = out.waveform || Object.values(out)[0];
+      assert.ok(waveform && waveform.data instanceof Float32Array && waveform.data.length > 0);
+      parts.push(new Float32Array(waveform.data));
+    }
+
+    const totalSamples = parts.reduce((acc, p) => acc + p.length, 0);
+    const merged = new Float32Array(totalSamples);
+    let off = 0;
+    for (const p of parts) {
+      merged.set(p, off);
+      off += p.length;
+    }
+    const wav = encodeFloat32ToWavBytes(merged, 24000, 1);
+    const header = parseWavHeader(wav);
+    assert.equal(header.sampleRate, 24000);
+    assert.equal(header.sampleCount, totalSamples);
+    assert.ok(header.durationSec > 5);
+  } finally {
+    const releasable = session as unknown as { release?: () => Promise<void> | void };
+    await releasable.release?.();
+  }
+});

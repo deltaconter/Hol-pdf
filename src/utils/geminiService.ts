@@ -1,6 +1,7 @@
 // Client-side helper calling our backend server endpoints (/api/gemini/*)
 // Sends current Supabase authorization token and eliminates all fake responses
 import { getCurrentSupabaseSession } from './supabaseClient';
+import { createCheckedUtterance } from './browserVoices';
 
 export interface AskBookParams {
   question: string;
@@ -231,13 +232,25 @@ export const geminiService = {
       onError?.('Le service IA est momentanément indisponible');
     }
 
-    // Fallback: Web Speech API with smooth pitch and rate
-    if ('speechSynthesis' in window) {
+    // Fallback: Web Speech API sécurisée via createCheckedUtterance (aucun remplacement silencieux)
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      const { resolution, utterance } = createCheckedUtterance(
+        text,
+        null,
+        1.0,
+        0.9,
+        { selectionMode: 'automatic', targetLanguage: 'fr-FR' }
+      );
+      if (!resolution.ok || !utterance) {
+        onError?.(resolution.errorMessage || "Aucune voix française n'est disponible.");
+        onEnd?.();
+        return;
+      }
+      utterance.pitch =
+        voiceName.toLowerCase().includes('homme') || voiceName === 'Fenrir' || voiceName === 'Puck'
+          ? 0.92
+          : 1.05;
       window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = 'fr-FR';
-      utterance.rate = 1.0;
-      utterance.pitch = voiceName.toLowerCase().includes('homme') || voiceName === 'Fenrir' || voiceName === 'Puck' ? 0.92 : 1.05;
       utterance.onend = () => onEnd?.();
       utterance.onerror = () => onEnd?.();
       window.speechSynthesis.speak(utterance);

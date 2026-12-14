@@ -481,13 +481,35 @@ function buildUtteranceFromResolvedVoice(
   return utterance;
 }
 
+/**
+ * @deprecated Utiliser `createCheckedUtterance()` afin de bloquer toute synthèse sans voix compatible
+ * et d'obtenir des informations d'erreur structurées (`voice-unavailable` / `language-unavailable`).
+ * Conservée pour compatibilité rétroactive : si `{ strict: true }` est fourni et qu'aucune voix
+ * compatible n'est trouvée, une erreur explicite est levée.
+ */
 export function createUtterance(
   text: string,
   option: VoiceOption | null | undefined,
   speed: number,
-  volume: number
+  volume: number,
+  options?: { strict?: boolean; policy?: SpeechVoiceResolutionPolicy }
 ): SpeechSynthesisUtterance {
+  const checked = createCheckedUtterance(text, option, speed, volume, options?.policy);
+  if (checked.utterance) {
+    return checked.utterance;
+  }
+
+  if (options?.strict) {
+    throw new Error(checked.resolution.errorMessage || VOICE_UNAVAILABLE_MESSAGE);
+  }
+
+  // Legacy non-throwing fallback: never substitute frenchVoices[0], bind voice = null only for direct legacy callers
   const voice = findSpeechVoice(option);
+  if (!voice && option?.id && option.id !== 'default') {
+    console.warn(
+      `[browserVoices] createUtterance() dépréciée appelée avec une voix indisponible (${option.id}). Utilisez createCheckedUtterance().`
+    );
+  }
   return buildUtteranceFromResolvedVoice(
     text,
     voice,

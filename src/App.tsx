@@ -54,6 +54,9 @@ import {
   removeStoredProfile,
 } from './utils/profileStorage';
 import { AlertTriangle, X } from 'lucide-react';
+import { registerNeuralDiagnosticsHooks } from './utils/tts/local/localDiagnostics';
+
+registerNeuralDiagnosticsHooks();
 
 const getDefaultVoice = (): VoiceOption => getDefaultVoiceOption();
 
