@@ -1,5 +1,7 @@
 export type NeuralBackend = 'webgpu' | 'wasm' | 'unavailable';
 
+export type NeuralComputeMode = 'auto' | 'webgpu' | 'wasm';
+
 export type NeuralModelStatus =
   | 'not-downloaded'
   | 'downloading'
@@ -25,11 +27,101 @@ export type NeuralErrorCode =
   | 'voice-unavailable'
   | 'worker-error'
   | 'webgpu-failed'
+  | 'gpu-device-lost'
+  | 'worker-timeout'
+  | 'generation-in-progress'
   | 'out-of-memory'
   | 'generation-failed'
   | 'invalid-audio'
+  | 'audio-blocked'
   | 'offline-unavailable'
   | 'disabled';
+
+export type GenerationPipelineStage =
+  | 'idle'
+  | 'ui-request-received'
+  | 'operation-id-assigned'
+  | 'worker-ready'
+  | 'generate-dispatched'
+  | 'worker-received'
+  | 'session-verified'
+  | 'text-normalized'
+  | 'phonemized'
+  | 'tokenized'
+  | 'embeddings-prepared'
+  | 'tensors-built'
+  | 'inference-started'
+  | 'inference-completed'
+  | 'waveform-extracted'
+  | 'buffer-validated'
+  | 'buffer-transferred'
+  | 'result-received'
+  | 'audio-context-created'
+  | 'audio-context-resumed'
+  | 'playback-started'
+  | 'playback-ended'
+  | 'cancelled'
+  | 'error';
+
+export type NeuralCancellationReason =
+  | 'user-cancel'
+  | 'component-unmount'
+  | 'generation-replaced'
+  | 'backend-change'
+  | 'benchmark-cancel'
+  | 'worker-timeout'
+  | 'worker-failure'
+  | 'runtime-dispose'
+  | 'unknown';
+
+export type AudioOutputOutcome =
+  | 'idle'
+  | 'generation-failed'
+  | 'generation-slow'
+  | 'audio-generated'
+  | 'audio-blocked'
+  | 'playback-started'
+  | 'playback-ended';
+
+export interface CancellationTraceEntry {
+  operationId: string | null;
+  reason: NeuralCancellationReason;
+  stageReached: GenerationPipelineStage;
+  elapsedMs: number;
+  backend: NeuralBackend | null;
+  origin: string;
+  timestampMs: number;
+}
+
+export interface GenerationTraceSnapshot {
+  generationOperationId: string | null;
+  generationRequestedAt: number | null;
+  generationRequestedPerfMs: number | null;
+  workerReceivedAt: number | null;
+  generationStage: GenerationPipelineStage;
+  lastCompletedStage: GenerationPipelineStage;
+  elapsedGenerationMs: number | null;
+  phonemizationStarted: boolean;
+  phonemizationCompleted: boolean;
+  tokenCount: number;
+  fragmentCount: number;
+  currentFragmentIndex: number;
+  inferenceStarted: boolean;
+  inferenceCompleted: boolean;
+  waveformProduced: boolean;
+  waveformSampleCount: number;
+  bufferTransferred: boolean;
+  audioContextState: 'none' | 'suspended' | 'running' | 'closed';
+  playbackStarted: boolean;
+  audioOutcome: AudioOutputOutcome;
+  cancellationReason: NeuralCancellationReason | null;
+  timeoutReason: string | null;
+  workerError: string | null;
+  backendUsed: NeuralBackend | null;
+  fallbackAttempted: boolean;
+  fallbackReason: string | null;
+  stageTimestampsMs: Partial<Record<GenerationPipelineStage, number>>;
+}
 
 export type ArtifactAnomalyKind =
   | 'none'
@@ -254,6 +346,8 @@ export interface NeuralSynthesisResult {
   threadCount?: number;
   wasmSimd?: boolean;
   chunksMeta?: NeuralSynthesisChunkMeta[];
+  fallbackAttempted?: boolean;
+  fallbackReason?: string | null;
 }
 
 export type RtfCategory = 'Très favorable' | 'Favorable' | 'À surveiller' | 'Risque d’interruptions';
@@ -312,6 +406,7 @@ export interface NeuralTechnicalReport {
   schemaVersion: 'holpdf-neural-report-v1';
   generatedAtIso: string;
   enabled: boolean;
+  computeMode: NeuralComputeMode;
   model: {
     modelId: string;
     version: string;
@@ -339,16 +434,45 @@ export interface NeuralTechnicalReport {
     initErrorCount: number;
     generationErrorCount: number;
     cancellationCount: number;
+    lastCancellation: CancellationTraceEntry | null;
     lastError: {
       code: NeuralErrorCode;
       message: string;
       recoverable: boolean;
+      cause?: string;
     } | null;
   };
+  // Detailed anonymized generation pipeline trace (Phase 4.1.3)
+  generationOperationId: string | null;
+  generationRequestedAt: number | null;
+  workerReceivedAt: number | null;
+  generationStage: GenerationPipelineStage;
+  lastCompletedStage: GenerationPipelineStage;
+  elapsedGenerationMs: number | null;
+  phonemizationStarted: boolean;
+  phonemizationCompleted: boolean;
+  tokenCount: number;
+  fragmentCount: number;
+  inferenceStarted: boolean;
+  inferenceCompleted: boolean;
+  waveformProduced: boolean;
+  waveformSampleCount: number;
+  bufferTransferred: boolean;
+  audioContextState: 'none' | 'suspended' | 'running' | 'closed';
+  playbackStarted: boolean;
+  audioOutcome: AudioOutputOutcome;
+  cancellationReason: NeuralCancellationReason | null;
+  timeoutReason: string | null;
+  workerError: string | null;
+  backendUsed: NeuralBackend | null;
+  fallbackAttempted: boolean;
+  fallbackReason: string | null;
+  stageTimestampsMs: Partial<Record<GenerationPipelineStage, number>>;
 }
 
 export interface NeuralDiagnosticsSnapshot {
   enabled: boolean;
+  computeMode: NeuralComputeMode;
   modelStatus: NeuralModelStatus;
   offlineStatus: NeuralOfflineStatus;
   activeBackend: NeuralBackend | null;
@@ -366,6 +490,8 @@ export interface NeuralDiagnosticsSnapshot {
   benchmark: NeuralBenchmarkSummary;
   recentSamples: NeuralBenchmarkSample[];
   lastError: NeuralErrorInfo | null;
+  generationTrace: GenerationTraceSnapshot;
+  cancellations: CancellationTraceEntry[];
 }
 
 export type WorkerCommandType =
@@ -387,6 +513,7 @@ export type WorkerEventType =
   | 'DOWNLOAD_PROGRESS'
   | 'MODEL_READY'
   | 'GENERATION_STARTED'
+  | 'GENERATION_STAGE'
   | 'GENERATION_COMPLETE'
   | 'GENERATION_ERROR'
   | 'CANCELLED'

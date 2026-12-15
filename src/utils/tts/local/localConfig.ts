@@ -16,11 +16,20 @@ export function setNeuralVoiceEnabled(enabled: boolean): void {
 
 export const NEURAL_CACHE_NAME = 'holpdf-neural-models-v1';
 export const NEURAL_METADATA_STORAGE_KEY = 'holpdf_neural_model_meta_v1';
+export const NEURAL_COMPUTE_MODE_STORAGE_KEY = 'holpdf_neural_compute_mode_v1';
 export const NEURAL_ACTIVE_VOICE_ID = 'ff_siwis';
 export const NEURAL_SAMPLE_RATE = 24000;
 export const MAX_LOCAL_SYNTHESIS_CHARS = 600;
 export const DEFAULT_LOCAL_SPEED = 1.0;
 export const DEFAULT_LOCAL_VOLUME = 0.9;
+export const DEFAULT_GENERATION_TIMEOUT_MS = 180000;
+export const QUICK_TEST_PHRASE_FR = 'Bonjour Holsen. Bienvenue dans Holpdf.';
+export const GENERATION_WAIT_THRESHOLDS_MS = {
+  preparing: 5000,
+  generatingLocally: 15000,
+  takingLonger: 30000,
+  suggestWasmFallback: 45000,
+} as const;
 
 export interface NeuralDemoExtract {
   id: 'narration' | 'dialogue' | 'educational';

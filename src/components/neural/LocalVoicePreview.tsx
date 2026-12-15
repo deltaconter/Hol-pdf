@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronUp,
+  Cpu,
   Download,
   FileJson,
   Gauge,
@@ -14,19 +15,30 @@ import {
   Square,
   Volume2,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import {
   DEFAULT_LOCAL_VOLUME,
+  GENERATION_WAIT_THRESHOLDS_MS,
   MAX_LOCAL_SYNTHESIS_CHARS,
   NEURAL_DEMO_EXTRACTS,
+  QUICK_TEST_PHRASE_FR,
   type NeuralDemoExtract,
 } from '../../utils/tts/local/localConfig';
-import { clampNeuralSynthesisText, kokoroRuntime } from '../../utils/tts/local/kokoroRuntime';
+import {
+  clampNeuralSynthesisText,
+  kokoroRuntime,
+  type BackendSwitchInspection,
+} from '../../utils/tts/local/kokoroRuntime';
 import {
   runLocalNeuralBenchmark,
   type LocalNeuralBenchmarkResult,
 } from '../../utils/tts/local/localBenchmark';
-import { neuralDiagnostics } from '../../utils/tts/local/localDiagnostics';
+import {
+  getGenerationStageLabel,
+  neuralDiagnostics,
+} from '../../utils/tts/local/localDiagnostics';
+import { formatBytesHuman } from '../../utils/tts/local/modelManifest';
 import {
   buildWavDownloadFilename,
   encodeFloat32ToWavBlob,
@@ -34,7 +46,10 @@ import {
 } from '../../utils/tts/local/wavEncoder';
 import type { LocalAudioPlayerSnapshot } from '../../utils/tts/local/localAudioPlayer';
 import type {
+  GenerationPipelineStage,
+  NeuralBackend,
   NeuralBenchmarkSummary,
+  NeuralComputeMode,
   NeuralErrorInfo,
   NeuralSynthesisResult,
 } from '../../utils/tts/local/localTypes';
@@ -44,13 +59,29 @@ import type { VoiceOption } from '../../types';
 interface LocalVoicePreviewProps {
   isModelAvailable: boolean;
   isGenerating: boolean;
+  isLoadingModel?: boolean;
+  isDownloading?: boolean;
+  computeMode?: NeuralComputeMode;
+  activeBackend?: NeuralBackend | null;
+  currentStage?: GenerationPipelineStage;
+  fragmentIndex?: number;
+  fragmentCount?: number;
+  pendingBackendSwitch?: BackendSwitchInspection | null;
   playerSnapshot: LocalAudioPlayerSnapshot;
   lastResult: NeuralSynthesisResult | null;
   error: NeuralErrorInfo | null;
   selectedBrowserVoice: VoiceOption;
   selectedBrowserVoiceIsLocal?: boolean;
-  onGenerateAndPlay: (params: { text: string; extractLabel: string }) => Promise<void>;
+  onGenerateAndPlay: (params: {
+    text: string;
+    extractLabel: string;
+    preferredBackend?: NeuralBackend;
+  }) => Promise<void>;
   onCancelGeneration: () => void;
+  onSwitchComputeMode?: (mode: NeuralComputeMode) => Promise<void>;
+  onConfirmDownloadMissingBackend?: (backend: 'webgpu' | 'wasm') => Promise<void>;
+  onCancelPendingBackendSwitch?: () => void;
+  onTryWithWasm?: () => Promise<void>;
   onPauseAudio: () => void;
   onResumeAudio: () => Promise<void>;
   onStopAudio: () => void;
@@ -62,9 +93,27 @@ interface LocalVoicePreviewProps {
   benchmarkSummary: NeuralBenchmarkSummary | null;
 }
 
+const COMPUTE_MODE_OPTIONS: Array<{
+  mode: NeuralComputeMode;
+  label: string;
+  sublabel: string;
+}> = [
+  { mode: 'auto', label: 'Automatique (recommandé)', sublabel: 'WebGPU si prêt, repli WASM' },
+  { mode: 'webgpu', label: 'WebGPU', sublabel: 'Accélération GPU navigateur' },
+  { mode: 'wasm', label: 'WebAssembly', sublabel: 'Moteur CPU stable et portable' },
+];
+
 export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   isModelAvailable,
   isGenerating,
+  isLoadingModel = false,
+  isDownloading = false,
+  computeMode = 'auto',
+  activeBackend = null,
+  currentStage = 'idle',
+  fragmentIndex = 0,
+  fragmentCount = 0,
+  pendingBackendSwitch = null,
   playerSnapshot,
   lastResult,
   error,
@@ -72,6 +121,10 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   selectedBrowserVoiceIsLocal = false,
   onGenerateAndPlay,
   onCancelGeneration,
+  onSwitchComputeMode = async () => {},
+  onConfirmDownloadMissingBackend = async () => {},
+  onCancelPendingBackendSwitch = () => {},
+  onTryWithWasm = async () => {},
   onPauseAudio,
   onResumeAudio,
   onStopAudio,
@@ -98,6 +151,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   );
   const [showAdvancedDetails, setShowAdvancedDetails] = useState(false);
   const [lastExportNotice, setLastExportNotice] = useState<string | null>(null);
+  const [liveElapsedMs, setLiveElapsedMs] = useState(0);
 
   const benchmarkAbortRef = useRef<AbortController | null>(null);
 
@@ -106,6 +160,22 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   const [abRemoteConsent, setAbRemoteConsent] = useState(false);
   const abHandleRef = useRef<SpeechChunkHandle | null>(null);
   const abGenRef = useRef(0);
+
+  const isBusy = isGenerating || isLoadingModel;
+
+  useEffect(() => {
+    if (!isBusy) {
+      setLiveElapsedMs(0);
+      return;
+    }
+    const updateElapsed = () => {
+      const trace = neuralDiagnostics.getGenerationTrace();
+      setLiveElapsedMs(trace.elapsedGenerationMs ?? 0);
+    };
+    updateElapsed();
+    const timer = setInterval(updateElapsed, 250);
+    return () => clearInterval(timer);
+  }, [isBusy]);
 
   useEffect(() => {
     return () => {
@@ -146,12 +216,24 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   };
 
   const handlePlayLocal = async () => {
+    if (isBusy || isDownloading || isBenchmarking) return;
     stopAbBrowserVoice();
     setActiveAbVoice(null);
     setLastExportNotice(null);
     await onGenerateAndPlay({
       text: activeTextInfo.text,
       extractLabel: activeTextInfo.label,
+    });
+  };
+
+  const handleQuickTest = async () => {
+    if (isBusy || isDownloading || isBenchmarking) return;
+    stopAbBrowserVoice();
+    setActiveAbVoice(null);
+    setLastExportNotice(null);
+    await onGenerateAndPlay({
+      text: QUICK_TEST_PHRASE_FR,
+      extractLabel: 'Test rapide',
     });
   };
 
@@ -192,6 +274,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   };
 
   const handlePlayCompareVoiceB = async () => {
+    if (isBusy || isDownloading || isBenchmarking) return;
     stopAbBrowserVoice();
     setActiveAbVoice('B');
     try {
@@ -205,7 +288,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   };
 
   const handleRunBenchmark = async () => {
-    if (!isModelAvailable || isBenchmarking || isGenerating) return;
+    if (!isModelAvailable || isBenchmarking || isBusy || isDownloading) return;
     stopAbBrowserVoice();
     onStopAudio();
     setLastExportNotice(null);
@@ -270,6 +353,25 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
     ? neuralDiagnostics.buildAnonymizedTechnicalReport()
     : null;
 
+  const waitMessage = useMemo(() => {
+    if (liveElapsedMs >= GENERATION_WAIT_THRESHOLDS_MS.takingLonger) {
+      return 'La première génération ou le backend WebGPU prend plus de temps que prévu.';
+    }
+    if (liveElapsedMs >= GENERATION_WAIT_THRESHOLDS_MS.preparing) {
+      return 'Génération locale en cours…';
+    }
+    return isLoadingModel ? 'Chargement du modèle en mémoire…' : 'Préparation…';
+  }, [isLoadingModel, liveElapsedMs]);
+
+  const showWasmSlowSuggestion =
+    isBusy &&
+    liveElapsedMs >= GENERATION_WAIT_THRESHOLDS_MS.suggestWasmFallback &&
+    (activeBackend === 'webgpu' || computeMode === 'webgpu' || computeMode === 'auto');
+
+  const isAudioBlockedState =
+    playerSnapshot.isBlockedByAutoplay ||
+    (playerSnapshot.status === 'error' && Boolean(lastResult) && !error);
+
   return (
     <div className="p-3 rounded-xl bg-[#090e1f]/90 border border-slate-800/80 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -287,8 +389,9 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
           <button
             key={ext.id}
             type="button"
+            disabled={isBusy}
             onClick={() => setSelectedExtractId(ext.id)}
-            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors disabled:opacity-50 ${
               selectedExtractId === ext.id
                 ? 'bg-purple-600/25 border-purple-500 text-purple-200'
                 : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
@@ -299,8 +402,9 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
         ))}
         <button
           type="button"
+          disabled={isBusy}
           onClick={() => setSelectedExtractId('custom')}
-          className={`min-h-[38px] px-2.5 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+          className={`min-h-[38px] px-2.5 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors disabled:opacity-50 ${
             selectedExtractId === 'custom'
               ? 'bg-purple-600/25 border-purple-500 text-purple-200'
               : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
@@ -327,7 +431,13 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
                 ? `Essai libre limité à ${MAX_LOCAL_SYNTHESIS_CHARS} caractères dans ce champ.`
                 : 'Traitement 100 % local (aucun envoi serveur).'}
             </span>
-            <span className={activeTextInfo.rawLength > MAX_LOCAL_SYNTHESIS_CHARS ? 'text-amber-300 font-medium' : ''}>
+            <span
+              className={
+                activeTextInfo.rawLength > MAX_LOCAL_SYNTHESIS_CHARS
+                  ? 'text-amber-300 font-medium'
+                  : ''
+              }
+            >
               {Math.min(activeTextInfo.rawLength, MAX_LOCAL_SYNTHESIS_CHARS)} /{' '}
               {MAX_LOCAL_SYNTHESIS_CHARS} car.
             </span>
@@ -341,27 +451,41 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
 
       {/* Primary Synthesis & Player Controls */}
       <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2">
-        {isGenerating ? (
+        {isBusy ? (
           <button
             type="button"
             onClick={onCancelGeneration}
             className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
-            <Loader2 size={14} className="animate-spin" />
-            <span>Génération en cours… (Annuler)</span>
+            <Loader2 size={14} className="animate-spin shrink-0" />
+            <span>Annuler la synthèse</span>
           </button>
         ) : (
-          <button
-            type="button"
-            disabled={!isModelAvailable || !activeTextInfo.text || isBenchmarking}
-            onClick={() => {
-              void handlePlayLocal();
-            }}
-            className="w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-          >
-            <Play size={14} fill="currentColor" />
-            <span>Tester la voix</span>
-          </button>
+          <>
+            <button
+              type="button"
+              disabled={!isModelAvailable || !activeTextInfo.text || isBenchmarking || isDownloading}
+              onClick={() => {
+                void handlePlayLocal();
+              }}
+              className="w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Play size={14} fill="currentColor" />
+              <span>Tester la voix</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!isModelAvailable || isBenchmarking || isDownloading}
+              onClick={() => {
+                void handleQuickTest();
+              }}
+              className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-slate-100 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Zap size={13} className="text-amber-300 shrink-0" />
+              <span>Test rapide</span>
+            </button>
+          </>
         )}
 
         {isPlaying ? (
@@ -397,7 +521,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
           </button>
         )}
 
-        {lastResult && !isGenerating && (
+        {lastResult && !isBusy && (
           <>
             <button
               type="button"
@@ -422,6 +546,71 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
         )}
       </div>
 
+      {/* Live Wait State (zero fake percentages, real pipeline stage & elapsed time) */}
+      {isBusy && (
+        <div className="p-2.5 rounded-xl bg-slate-900/90 border border-purple-500/35 space-y-2 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-slate-100">{waitMessage}</span>
+            <span className="font-mono text-purple-300 tabular-nums">
+              {(liveElapsedMs / 1000).toFixed(1)} s
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-300">
+            <span>Étape : {getGenerationStageLabel(currentStage)}</span>
+            <span>Moteur : {(activeBackend || computeMode).toUpperCase()}</span>
+            {fragmentCount > 0 && (
+              <span className="tabular-nums">
+                Fragment : {Math.max(1, fragmentIndex)} / {fragmentCount}
+              </span>
+            )}
+          </div>
+          {showWasmSlowSuggestion && (
+            <div className="pt-1 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  void onTryWithWasm();
+                }}
+                className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-100 text-[11px] font-semibold cursor-pointer"
+              >
+                Essayer avec WebAssembly
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* AudioContext Autoplay Blocked Recovery Banner */}
+      {isAudioBlockedState && lastResult && !isBusy && (
+        <div className="p-2.5 rounded-xl bg-amber-950/45 border border-amber-500/45 space-y-2 text-[11px] text-amber-100">
+          <div className="flex items-start gap-2">
+            <AlertCircle size={14} className="text-amber-300 shrink-0 mt-0.5" />
+            <span>
+              {playerSnapshot.errorMessage ||
+                "Audio généré prêt, mais le navigateur a bloqué la lecture automatique. Touchez « Réessayer la lecture »."}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                void onReplayAudio();
+              }}
+              className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600/35 hover:bg-amber-600/50 border border-amber-400/50 text-amber-50 font-semibold cursor-pointer"
+            >
+              Réessayer la lecture
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadWav}
+              className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-medium cursor-pointer"
+            >
+              Télécharger l&apos;extrait WAV
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Volume Control */}
       <label className="flex items-center gap-2.5 text-[11px] text-slate-300">
         <Volume2 size={14} className="text-slate-400 shrink-0" />
@@ -444,21 +633,42 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
         <p className="text-[11px] text-emerald-300">{lastExportNotice}</p>
       )}
 
-      {/* Real Playback / Generation Error Recovery */}
-      {(error || playerSnapshot.errorMessage) && (
+      {/* Real Synthesis / WebGPU Error Recovery */}
+      {error && (
         <div className="p-2.5 rounded-xl bg-rose-950/50 border border-rose-500/40 space-y-2 text-[11px] text-rose-200">
           <div className="flex items-start gap-2">
             <AlertCircle size={14} className="text-rose-400 shrink-0 mt-0.5" />
-            <span>{error?.message || playerSnapshot.errorMessage}</span>
+            <div className="space-y-0.5 min-w-0">
+              <p>{error.message}</p>
+              {error.cause && (
+                <p className="text-[10px] text-rose-300/80 break-all">Détail : {error.cause}</p>
+              )}
+            </div>
           </div>
           <div className="flex flex-wrap gap-2">
-            {error?.canRetry !== false && isModelAvailable && (
+            {(error.canFallbackToWasm ||
+              error.code === 'webgpu-failed' ||
+              error.code === 'gpu-device-lost' ||
+              error.code === 'worker-timeout') && (
               <button
                 type="button"
+                disabled={isDownloading || isBusy}
+                onClick={() => {
+                  void onTryWithWasm();
+                }}
+                className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600/35 hover:bg-amber-600/50 border border-amber-400/50 text-amber-50 font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Essayer avec WebAssembly (~14,2 Mo max)
+              </button>
+            )}
+            {error.canRetry !== false && isModelAvailable && (
+              <button
+                type="button"
+                disabled={isDownloading || isBusy}
                 onClick={() => {
                   void handlePlayLocal();
                 }}
-                className="min-h-[36px] px-3 py-1 rounded-lg bg-rose-600/30 border border-rose-400/40 text-rose-100 font-medium cursor-pointer"
+                className="min-h-[40px] px-3 py-1.5 rounded-lg bg-rose-600/30 border border-rose-400/40 text-rose-100 font-medium cursor-pointer disabled:opacity-50"
               >
                 Réessayer
               </button>
@@ -466,7 +676,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
             <button
               type="button"
               onClick={onFallbackToStandardVoices}
-              className="min-h-[36px] px-3 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-medium cursor-pointer"
+              className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-medium cursor-pointer"
             >
               Utiliser les voix standard
             </button>
@@ -474,7 +684,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
         </div>
       )}
 
-      {/* Last Measured Synthesis Summary (clean unboxed metrics) */}
+      {/* Last Measured Synthesis Summary */}
       {lastResult && (
         <div className="p-2.5 rounded-xl bg-slate-900/75 border border-slate-800/80 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
           <div>
@@ -499,6 +709,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
             <span className="text-slate-400 block">Moteur utilisé</span>
             <span className="font-semibold text-slate-100 uppercase">
               {lastResult.backend}
+              {lastResult.fallbackAttempted ? ' (repli)' : ''}
             </span>
           </div>
         </div>
@@ -557,7 +768,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
 
           <button
             type="button"
-            disabled={!isModelAvailable || !activeTextInfo.text || isGenerating || isBenchmarking}
+            disabled={!isModelAvailable || !activeTextInfo.text || isBusy || isBenchmarking || isDownloading}
             onClick={() => {
               void handlePlayCompareVoiceB();
             }}
@@ -569,7 +780,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
         </div>
       </div>
 
-      {/* Real Device Benchmark Runner & JSON Technical Export */}
+      {/* Real Device Benchmark Runner & JSON Technical Export (always available, even while blocked) */}
       <div className="pt-2 border-t border-slate-800/80 space-y-2">
         <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center justify-between gap-2">
           {isBenchmarking ? (
@@ -586,7 +797,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
           ) : (
             <button
               type="button"
-              disabled={!isModelAvailable || isGenerating}
+              disabled={!isModelAvailable || isBusy || isDownloading}
               onClick={() => {
                 void handleRunBenchmark();
               }}
@@ -614,7 +825,8 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
                 {benchmarkSummary.rtfRecommendation || benchmarkSummary.rtfCategory}
               </span>
               <span className="text-slate-400">
-                {benchmarkSummary.sampleCount} mesure(s){lastBenchmarkResult?.cancelled ? ' · Interrompu' : ''}
+                {benchmarkSummary.sampleCount} mesure(s)
+                {lastBenchmarkResult?.cancelled ? ' · Interrompu' : ''}
               </span>
             </div>
             <div className="flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
@@ -637,23 +849,92 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
           </div>
         )}
 
-        {/* Collapsible Advanced Technical Details */}
+        {/* Collapsible Advanced Technical Details (with Compute Engine Selector) */}
         <button
           type="button"
           onClick={() => setShowAdvancedDetails((prev) => !prev)}
-          className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] text-slate-400 hover:text-slate-200 hover:bg-slate-900/60 flex items-center justify-between cursor-pointer"
+          className="w-full min-h-[44px] px-2.5 py-1.5 rounded-lg text-[11px] text-slate-400 hover:text-slate-200 hover:bg-slate-900/60 flex items-center justify-between cursor-pointer"
         >
           <span>Détails techniques avancés</span>
           {showAdvancedDetails ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
         </button>
 
         {showAdvancedDetails && technicalSnapshot && (
-          <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-2 text-[11px] text-slate-300">
-            <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-x-3 gap-y-1 break-words">
+          <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-3 text-[11px] text-slate-300">
+            {/* Compute Engine Selector */}
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-slate-100 font-semibold">
+                <Cpu size={13} className="text-purple-300 shrink-0" />
+                <span>Moteur de calcul</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                {COMPUTE_MODE_OPTIONS.map((opt) => {
+                  const selected = computeMode === opt.mode;
+                  return (
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      disabled={isBusy || isDownloading}
+                      onClick={() => {
+                        void onSwitchComputeMode(opt.mode);
+                      }}
+                      className={`min-h-[44px] px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                        selected
+                          ? 'bg-purple-600/25 border-purple-500 text-purple-100'
+                          : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <span className="block text-[11px] font-semibold leading-tight">
+                        {opt.label}
+                      </span>
+                      <span className="block text-[10px] text-slate-400 leading-tight mt-0.5">
+                        {opt.sublabel}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {pendingBackendSwitch && !pendingBackendSwitch.readyToUse && (
+                <div className="p-2.5 rounded-lg bg-amber-950/40 border border-amber-500/40 space-y-2 text-[11px] text-amber-100">
+                  <p className="leading-snug">
+                    Les poids communs du modèle (118,9 Mo) restent conservés. Seuls{' '}
+                    {pendingBackendSwitch.missingArtifactIds.length} fichier(s) spécifique(s) à{' '}
+                    <strong className="uppercase">{pendingBackendSwitch.targetBackend}</strong> (
+                    {formatBytesHuman(pendingBackendSwitch.missingBytes)}) doivent être
+                    téléchargés.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={isDownloading}
+                      onClick={() => {
+                        const backend =
+                          pendingBackendSwitch.targetBackend === 'webgpu' ? 'webgpu' : 'wasm';
+                        void onConfirmDownloadMissingBackend(backend);
+                      }}
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600/35 hover:bg-amber-600/50 border border-amber-400/50 text-amber-50 font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      Télécharger et activer ({formatBytesHuman(pendingBackendSwitch.missingBytes)})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onCancelPendingBackendSwitch}
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-medium cursor-pointer"
+                    >
+                      Annuler
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-x-3 gap-y-1 break-words pt-2 border-t border-slate-800/70">
               <span>Modèle : {technicalSnapshot.model.modelId}</span>
               <span>Quantification : {technicalSnapshot.model.quantization}</span>
               <span>Voix : {technicalSnapshot.model.voiceId}</span>
-              <span>Backend : {technicalSnapshot.backend.activeBackend || 'non chargé'}</span>
+              <span>Backend actif : {technicalSnapshot.backend.activeBackend || 'non chargé'}</span>
+              <span>Mode calcul : {technicalSnapshot.computeMode}</span>
               <span>
                 Threads WASM : {technicalSnapshot.backend.threadCount} · SIMD :{' '}
                 {technicalSnapshot.backend.wasmSimd ? 'actif' : 'inactif'}
@@ -666,9 +947,18 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
                 Repli WebGPU : {technicalSnapshot.backend.webGpuFallbackCount}
               </span>
               <span>
+                Étape trace : {technicalSnapshot.lastCompletedStage}
+              </span>
+              <span>
+                AudioContext : {technicalSnapshot.audioContextState} · {technicalSnapshot.audioOutcome}
+              </span>
+              <span>
                 Erreurs init/synthèse : {technicalSnapshot.errors.initErrorCount}/
                 {technicalSnapshot.errors.generationErrorCount}
               </span>
+              {technicalSnapshot.cancellationReason && (
+                <span>Dernière annulation : {technicalSnapshot.cancellationReason}</span>
+              )}
             </div>
 
             {technicalSnapshot.samples.length > 0 && (

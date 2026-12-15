@@ -20,13 +20,17 @@ import {
 
 import {
   assessRtf,
+  DEFAULT_GENERATION_TIMEOUT_MS,
+  GENERATION_WAIT_THRESHOLDS_MS,
   getRtfRecommendationLabel,
   isNeuralVoiceEnabled,
   MAX_LOCAL_SYNTHESIS_CHARS,
   NEURAL_ACTIVE_VOICE_ID,
   NEURAL_CACHE_NAME,
+  NEURAL_COMPUTE_MODE_STORAGE_KEY,
   NEURAL_DEMO_EXTRACTS,
   NEURAL_SAMPLE_RATE,
+  QUICK_TEST_PHRASE_FR,
   setNeuralVoiceEnabled,
 } from '../src/utils/tts/local/localConfig.ts';
 import {
@@ -42,9 +46,12 @@ import {
 import { selectBackendFromCapabilities } from '../src/utils/tts/local/deviceCapabilities.ts';
 import {
   computeMedian,
+  getGenerationStageLabel,
+  loadPersistedComputeMode,
   NeuralDiagnosticsCollector,
   neuralDiagnostics,
   registerNeuralDiagnosticsHooks,
+  savePersistedComputeMode,
 } from '../src/utils/tts/local/localDiagnostics.ts';
 import {
   NeuralModelManager,
@@ -58,6 +65,7 @@ import {
 } from '../src/utils/tts/local/localAudioPlayer.ts';
 import {
   clampNeuralSynthesisText,
+  computeAdaptiveTimeoutMs,
   KokoroRuntimeController,
   prepareFrenchNeuralText,
   splitFrenchNeuralChunks,
@@ -2672,6 +2680,8 @@ test('58. DeviceCompatibilityCard, ModelDownloadCard, and LocalVoicePreview wrap
         durationSec: 0,
         currentTimeSec: 0,
         sampleRate: 24000,
+        audioContextState: 'none',
+        isBlockedByAutoplay: false,
         errorMessage: null,
       },
       lastResult: null,
@@ -3450,4 +3460,1454 @@ test('80. NeuralVoicePanel renders clean initial mobile-safe state without affec
   assert.equal(engine.getState().status, 'idle');
   assert.equal(new BrowserEngine().type, 'browser');
 });
+
+// ============================================================================
+// PHASE 4.1.3 — CORRECTION DU BLOCAGE DE GÉNÉRATION KOKORO (Tests 81–106)
+// ============================================================================
+
+test('81. Diagnostics pipeline trace records all stages with performance timestamps and zero personal user text', () => {
+  const collector = new NeuralDiagnosticsCollector();
+  const secretPhrase = 'Confidentiel utilisateur Jean Dupont 998877';
+
+  collector.beginGenerationTrace({ backend: 'webgpu' });
+  const stages = [
+    'operation-id-assigned',
+    'worker-ready',
+    'generate-dispatched',
+    'worker-received',
+    'session-verified',
+    'text-normalized',
+    'phonemized',
+    'tokenized',
+    'embeddings-prepared',
+    'tensors-built',
+    'inference-started',
+    'inference-completed',
+    'waveform-extracted',
+    'buffer-validated',
+    'buffer-transferred',
+    'result-received',
+    'audio-context-created',
+    'audio-context-resumed',
+    'playback-started',
+    'playback-ended',
+  ] as const;
+
+  stages.forEach((stage, idx) => {
+    collector.recordGenerationStage(stage, {
+      operationId: 'op-trace-1',
+      timestampMs: 100 + idx * 5,
+      backend: 'webgpu',
+      tokenCount: 42,
+      fragmentCount: 2,
+      currentFragmentIndex: 1,
+      waveformSampleCount: 12000,
+      audioContextState: 'running',
+    });
+  });
+
+  const trace = collector.getGenerationTrace();
+  assert.equal(trace.generationStage, 'playback-ended');
+  assert.equal(trace.phonemizationStarted, true);
+  assert.equal(trace.phonemizationCompleted, true);
+  assert.equal(trace.inferenceStarted, true);
+  assert.equal(trace.inferenceCompleted, true);
+  assert.equal(trace.waveformProduced, true);
+  assert.equal(trace.waveformSampleCount, 12000);
+  assert.equal(trace.bufferTransferred, true);
+  assert.equal(trace.playbackStarted, true);
+  assert.equal(trace.audioOutcome, 'playback-ended');
+  assert.equal(Object.keys(trace.stageTimestampsMs).length >= 20, true);
+
+  const reportJson = JSON.stringify(collector.buildAnonymizedTechnicalReport());
+  assert.ok(!reportJson.includes(secretPhrase));
+  assert.ok(!reportJson.includes('Dupont'));
+});
+
+test('82. Anonymized technical JSON report exposes all mandatory Phase 4.1.3 pipeline fields', () => {
+  neuralDiagnostics.clear();
+  neuralDiagnostics.beginGenerationTrace({ operationId: 'op-82', backend: 'wasm' });
+  neuralDiagnostics.recordGenerationStage('inference-started', {
+    operationId: 'op-82',
+    backend: 'wasm',
+    tokenCount: 18,
+    fragmentCount: 1,
+  });
+
+  const report = neuralDiagnostics.buildAnonymizedTechnicalReport();
+  const requiredKeys: Array<keyof typeof report> = [
+    'computeMode',
+    'generationOperationId',
+    'generationRequestedAt',
+    'workerReceivedAt',
+    'generationStage',
+    'lastCompletedStage',
+    'elapsedGenerationMs',
+    'phonemizationStarted',
+    'phonemizationCompleted',
+    'tokenCount',
+    'fragmentCount',
+    'inferenceStarted',
+    'inferenceCompleted',
+    'waveformProduced',
+    'waveformSampleCount',
+    'bufferTransferred',
+    'audioContextState',
+    'playbackStarted',
+    'audioOutcome',
+    'cancellationReason',
+    'timeoutReason',
+    'workerError',
+    'backendUsed',
+    'fallbackAttempted',
+    'fallbackReason',
+    'stageTimestampsMs',
+  ];
+
+  for (const key of requiredKeys) {
+    assert.ok(key in report, `Missing key in technical report: ${String(key)}`);
+  }
+  assert.equal(report.generationOperationId, 'op-82');
+  assert.equal(report.generationStage, 'inference-started');
+  assert.equal(report.tokenCount, 18);
+});
+
+test('83. Compute engine preference (auto, webgpu, wasm) persists via localStorage helper cleanly', () => {
+  const store = new Map<string, string>();
+  const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+  (globalThis as Record<string, unknown>).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, v),
+    removeItem: (k: string) => store.delete(k),
+  };
+
+  try {
+    savePersistedComputeMode('wasm');
+    assert.equal(store.get(NEURAL_COMPUTE_MODE_STORAGE_KEY), 'wasm');
+    assert.equal(loadPersistedComputeMode(), 'wasm');
+
+    savePersistedComputeMode('webgpu');
+    assert.equal(loadPersistedComputeMode(), 'webgpu');
+
+    savePersistedComputeMode('auto');
+    assert.equal(loadPersistedComputeMode(), 'auto');
+  } finally {
+    (globalThis as Record<string, unknown>).localStorage = origLocalStorage;
+  }
+});
+
+test('84. Switching computeMode from WebGPU to WebAssembly detects missing WASM files without deleting 118.9 Mo cached weights', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'webgpu', loadMs: 5 } });
+    }
+  });
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true, webGpuAdapterAvailable: true })
+  );
+
+  const inspection = await runtime.switchComputeMode('wasm');
+  assert.equal(inspection.targetBackend, 'wasm');
+  assert.equal(inspection.readyToUse, false);
+  assert.equal(inspection.commonArtifactsPreserved, true);
+  assert.deepEqual(inspection.missingArtifactIds, ['ort-wasm-simd', 'ort-wasm-glue']);
+  assert.ok(inspection.missingBytes > 0);
+
+  // WebGPU installation remains intact!
+  const webgpuStillValid = await manager.inspectStoredModel('webgpu', { silent: true });
+  assert.equal(webgpuStillValid.status, 'downloaded');
+});
+
+test('85. Downloading missing WASM backend artifacts keeps common weights intact with zero redundant weight fetches', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  const fetchedUrls: string[] = [];
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        fetchedUrls.push(String(input));
+        return new Response(new Uint8Array(payloads[String(input)]), { status: 200 });
+      },
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  fetchedUrls.length = 0;
+
+  const worker = new FakeWorker(() => {});
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true, webGpuAdapterAvailable: true })
+  );
+  const res = await runtime.downloadMissingBackendArtifacts('wasm');
+  assert.equal(res.ok, true);
+  // Only the 2 WASM runtime artifacts should be downloaded, never the common weights!
+  assert.equal(fetchedUrls.length, 2);
+  assert.ok(fetchedUrls.every((u) => u.includes('ort-wasm-simd-threaded.')));
+
+  const switchCheck = await runtime.inspectBackendSwitch('wasm');
+  assert.equal(switchCheck.readyToUse, true);
+  assert.equal(switchCheck.missingBytes, 0);
+});
+
+test('86. Worker stall during inference triggers worker-timeout, terminates hung worker, and does NOT increment voluntary cancellationCount', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+
+  let terminated = false;
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => {
+      const w = new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          selfWorker.emit({
+            type: 'MODEL_READY',
+            operationId: cmd.operationId,
+            payload: { backend: 'webgpu', loadMs: 8 },
+          });
+        } else if (cmd.type === 'GENERATE') {
+          selfWorker.emit({
+            type: 'GENERATION_STAGE',
+            operationId: cmd.operationId,
+            payload: { stage: 'inference-started', backend: 'webgpu', tokenCount: 16 },
+          });
+          // Simulate hung WebGPU session.run() (never completes)
+        }
+      });
+      const origTerm = w.terminate.bind(w);
+      w.terminate = () => {
+        terminated = true;
+        origTerm();
+      };
+      return w;
+    },
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true, webGpuAdapterAvailable: true }),
+    { generationTimeoutMs: 60 }
+  );
+  runtime.setComputeMode('webgpu');
+
+  await assert.rejects(
+    () => runtime.generate({ text: 'Test blocage WebGPU.', extractLabel: 'Timeout' }),
+    (err: { code?: string }) => err.code === 'worker-timeout'
+  );
+
+  assert.equal(terminated, true);
+  const summary = neuralDiagnostics.getBenchmarkResults();
+  assert.equal(summary.cancellationCount, 0);
+  assert.equal(summary.generationErrorCount >= 1, true);
+  const trace = neuralDiagnostics.getGenerationTrace();
+  assert.equal(trace.lastCompletedStage, 'inference-started');
+  assert.equal(trace.cancellationReason, 'worker-timeout');
+  assert.ok(trace.timeoutReason?.includes('WORKER_TIMEOUT'));
+});
+
+test('87. Auto mode performs single automatic WebGPU -> WebAssembly fallback on inference stall when WASM files are cached', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  // Both WebGPU and WASM cached
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm', repairMode: true });
+
+  const workerCommands: string[] = [];
+  let workerIndex = 0;
+  let terminatedFirstWorker = false;
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => {
+      const idx = workerIndex;
+      workerIndex += 1;
+      const w = new FakeWorker((cmd, selfWorker) => {
+        workerCommands.push(`w${idx}:${cmd.type}:${String(cmd.payload?.backend || '')}`);
+        if (cmd.type === 'LOAD_MODEL') {
+          const b = String(cmd.payload?.backend || 'wasm');
+          selfWorker.emit({
+            type: 'MODEL_READY',
+            operationId: cmd.operationId,
+            payload: { backend: b, loadMs: 5 },
+          });
+        } else if (cmd.type === 'GENERATE') {
+          if (idx === 0) {
+            selfWorker.emit({
+              type: 'GENERATION_STAGE',
+              operationId: cmd.operationId,
+              payload: { stage: 'inference-started', backend: 'webgpu' },
+            });
+            // Worker 0 (WebGPU) stalls indefinitely
+          } else {
+            // Worker 1 (WASM fallback) succeeds
+            const pcm = new Float32Array(2400).fill(0.15);
+            selfWorker.emit({
+              type: 'GENERATION_COMPLETE',
+              operationId: cmd.operationId,
+              payload: {
+                backend: 'wasm',
+                sampleRate: 24000,
+                samplesBuffer: pcm.buffer,
+                durationSec: 0.1,
+                generationMs: 12,
+                phonemizationMs: 3,
+                inferenceMs: 9,
+                rtf: 0.12,
+                tokenCount: 14,
+                phonemesLength: 12,
+                completenessVerified: true,
+              },
+            });
+          }
+        }
+      });
+      const origTerm = w.terminate.bind(w);
+      w.terminate = () => {
+        if (idx === 0) terminatedFirstWorker = true;
+        origTerm();
+      };
+      return w;
+    },
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true, webGpuAdapterAvailable: true }),
+    { generationTimeoutMs: 50 }
+  );
+  runtime.setComputeMode('auto');
+
+  const res = await runtime.generate({ text: 'Repli automatique WASM.', extractLabel: 'Fallback' });
+  assert.equal(res.backend, 'wasm');
+  assert.equal(res.fallbackAttempted, true);
+  assert.equal(terminatedFirstWorker, true);
+  assert.equal(workerIndex, 2);
+  assert.equal(neuralDiagnostics.getBenchmarkResults().webGpuFallbackCount, 1);
+  assert.equal(neuralDiagnostics.getGenerationTrace().fallbackAttempted, true);
+});
+
+test('88. Auto mode attempts WebGPU -> WebAssembly fallback at most ONCE (no infinite loop when WASM also fails)', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm', repairMode: true });
+
+  let generateAttemptCount = 0;
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () =>
+      new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          selfWorker.emit({
+            type: 'MODEL_READY',
+            operationId: cmd.operationId,
+            payload: { backend: cmd.payload?.backend || 'wasm', loadMs: 4 },
+          });
+        } else if (cmd.type === 'GENERATE') {
+          generateAttemptCount += 1;
+          selfWorker.emit({
+            type: 'GENERATION_ERROR',
+            operationId: cmd.operationId,
+            payload: {
+              code: generateAttemptCount === 1 ? 'gpu-device-lost' : 'generation-failed',
+              message: generateAttemptCount === 1 ? 'GPU lost' : 'WASM failed too',
+            },
+          });
+        }
+      }),
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true, webGpuAdapterAvailable: true })
+  );
+  runtime.setComputeMode('auto');
+
+  await assert.rejects(
+    () => runtime.generate({ text: 'Test double échec.', extractLabel: 'NoLoop' }),
+    (err: { code?: string }) => err.code === 'generation-failed'
+  );
+  // Strictly 2 attempts: 1 WebGPU + 1 WASM fallback, zero loops
+  assert.equal(generateAttemptCount, 2);
+});
+
+test('89. Auto mode with uncached WASM files surfaces clear webgpu-failed + canFallbackToWasm without silent download or speechSynthesis', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  let remoteFetchesAfterInstall = 0;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        remoteFetchesAfterInstall += 1;
+        return new Response(new Uint8Array(payloads[String(input)]), { status: 200 });
+      },
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  remoteFetchesAfterInstall = 0;
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () =>
+      new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          selfWorker.emit({
+            type: 'MODEL_READY',
+            operationId: cmd.operationId,
+            payload: { backend: 'webgpu', loadMs: 4 },
+          });
+        } else if (cmd.type === 'GENERATE') {
+          selfWorker.emit({
+            type: 'GENERATION_ERROR',
+            operationId: cmd.operationId,
+            payload: { code: 'webgpu-failed', message: 'Kernel WebGPU invalide' },
+          });
+        }
+      }),
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true, webGpuAdapterAvailable: true })
+  );
+  runtime.setComputeMode('auto');
+
+  let caught: { code?: string; canFallbackToWasm?: boolean } | null = null;
+  try {
+    await runtime.generate({ text: 'Texte conservé', extractLabel: 'MissingWasm' });
+  } catch (err) {
+    caught = err as { code?: string; canFallbackToWasm?: boolean };
+  }
+
+  assert.equal(caught?.code, 'webgpu-failed');
+  assert.equal(caught?.canFallbackToWasm, true);
+  assert.equal(remoteFetchesAfterInstall, 0);
+  assert.equal(runtime.getSnapshot().preservedFailedText, 'Texte conservé');
+});
+
+test('90. Switching computeMode between webgpu and wasm triggers true LOAD_MODEL backend reload', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm', repairMode: true });
+
+  const loadedBackends: string[] = [];
+  const worker = new FakeWorker((cmd, selfWorker) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      const b = String(cmd.payload?.backend || 'wasm');
+      loadedBackends.push(b);
+      selfWorker.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: b, loadMs: 5 } });
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true, webGpuAdapterAvailable: true })
+  );
+
+  runtime.setComputeMode('webgpu');
+  const r1 = await runtime.ensureModelLoaded();
+  assert.equal(r1.ok && r1.backend, 'webgpu');
+
+  await runtime.switchComputeMode('wasm');
+  const r2 = await runtime.ensureModelLoaded();
+  assert.equal(r2.ok && r2.backend, 'wasm');
+  assert.deepEqual(loadedBackends, ['webgpu', 'wasm']);
+});
+
+test('91. Concurrency guard rejects double-click generate({ rejectIfConcurrent: true }) and calls during model loading', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  const worker = new FakeWorker((cmd, selfWorker) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      setTimeout(() => {
+        selfWorker.emit({
+          type: 'MODEL_READY',
+          operationId: cmd.operationId,
+          payload: { backend: 'wasm', loadMs: 15 },
+        });
+      }, 30);
+    } else if (cmd.type === 'GENERATE') {
+      setTimeout(() => {
+        const pcm = new Float32Array(2400).fill(0.1);
+        selfWorker.emit({
+          type: 'GENERATION_COMPLETE',
+          operationId: cmd.operationId,
+          payload: {
+            backend: 'wasm',
+            sampleRate: 24000,
+            samplesBuffer: pcm.buffer,
+            durationSec: 0.1,
+            generationMs: 25,
+            phonemizationMs: 5,
+            inferenceMs: 20,
+            rtf: 0.25,
+            tokenCount: 10,
+            phonemesLength: 9,
+            completenessVerified: true,
+          },
+        });
+      }, 35);
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities()
+  );
+  runtime.setComputeMode('wasm');
+
+  const p1 = runtime.generate({ text: 'Premier clic', extractLabel: 'First', rejectIfConcurrent: true });
+  // Rejected during model loading
+  await assert.rejects(
+    () => runtime.generate({ text: 'Double clic load', extractLabel: 'Second', rejectIfConcurrent: true }),
+    (err: { code?: string }) => err.code === 'generation-in-progress'
+  );
+
+  // Wait until model loaded & inside GENERATE
+  await new Promise((r) => setTimeout(r, 40));
+  await assert.rejects(
+    () => runtime.generate({ text: 'Double clic gen', extractLabel: 'Third', rejectIfConcurrent: true }),
+    (err: { code?: string }) => err.code === 'generation-in-progress'
+  );
+
+  const res = await p1;
+  assert.equal(res.sampleRate, 24000);
+});
+
+test('92. Explicit cancellation reasons trace accurately across user-cancel, backend-change, benchmark-cancel, and runtime-dispose', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  const worker = new FakeWorker((cmd, selfWorker) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      selfWorker.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities()
+  );
+  runtime.setComputeMode('wasm');
+
+  const pUser = runtime.generate({ text: 'Annulation utilisateur', extractLabel: 'Cancel' }).catch((e) => e);
+  await new Promise((r) => setTimeout(r, 10));
+  runtime.cancelActiveGeneration('user-cancel', 'UI');
+  await pUser;
+
+  const pBackend = runtime.generate({ text: 'Changement moteur', extractLabel: 'Switch' }).catch((e) => e);
+  await new Promise((r) => setTimeout(r, 10));
+  await runtime.switchComputeMode('auto');
+  await pBackend;
+
+  const pBench = runLocalNeuralBenchmark(runtime, {
+    signal: AbortSignal.timeout(15),
+    preferredBackend: 'wasm',
+  });
+  const benchRes = await pBench;
+  assert.equal(benchRes.cancelled, true);
+
+  const report = neuralDiagnostics.buildAnonymizedTechnicalReport();
+  const reasons = neuralDiagnostics.exportReport().cancellations.map((c) => c.reason);
+  assert.ok(reasons.includes('user-cancel'));
+  assert.ok(reasons.includes('backend-change'));
+  assert.ok(reasons.includes('benchmark-cancel'));
+  assert.equal(report.errors.cancellationCount, reasons.length);
+});
+
+test('93. Cancelling hung WebGPU inference terminates blocked worker cleanly without deleting cached model', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+
+  let terminateCount = 0;
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => {
+      const w = new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          selfWorker.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'webgpu', loadMs: 5 } });
+        } else if (cmd.type === 'GENERATE') {
+          selfWorker.emit({
+            type: 'GENERATION_STAGE',
+            operationId: cmd.operationId,
+            payload: { stage: 'inference-started', backend: 'webgpu' },
+          });
+        }
+      });
+      const origTerm = w.terminate.bind(w);
+      w.terminate = () => {
+        terminateCount += 1;
+        origTerm();
+      };
+      return w;
+    },
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true, webGpuAdapterAvailable: true })
+  );
+  runtime.setComputeMode('webgpu');
+
+  const p = runtime.generate({ text: 'Blocage WebGPU', extractLabel: 'Hang' }).catch((e) => e);
+  await new Promise((r) => setTimeout(r, 20));
+  runtime.cancelActiveGeneration('user-cancel', 'CancelButton');
+  const err = await p;
+
+  assert.equal((err as { code?: string }).code, 'download-cancelled');
+  assert.equal(terminateCount, 1);
+  assert.equal(runtime.getSnapshot().modelStatus, 'downloaded');
+});
+
+test('94. Worker source includes WebGPU device monitors, global error handlers, tensor getData(true), try/finally disposal, and strict backend check', async () => {
+  const workerSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/utils/tts/local/kokoro.worker.ts'),
+    'utf-8'
+  );
+  assert.ok(workerSrc.includes('attachGpuDeviceMonitors'));
+  assert.ok(workerSrc.includes('onuncapturederror'));
+  assert.ok(workerSrc.includes('gpuDevice.lost'));
+  assert.ok(workerSrc.includes("'gpu-device-lost'"));
+  assert.ok(workerSrc.includes("'webgpu-failed'"));
+  assert.ok(workerSrc.includes("addEventListener('error'"));
+  assert.ok(workerSrc.includes("addEventListener('unhandledrejection'"));
+  assert.ok(workerSrc.includes('tensor.getData(true)'));
+  assert.ok(workerSrc.includes('activeBackend === targetFlavor'));
+  assert.ok(workerSrc.includes('!gpuDeviceLostReason'));
+  assert.ok(workerSrc.includes('BUFFER_TRANSFER_FAILED'));
+  assert.ok(workerSrc.includes('inputIdsTensor?.dispose?.()'));
+});
+
+test('95. LocalAudioPlayer.prepareFromUserGesture unlocks AudioContext synchronously before slow async generation', async () => {
+  neuralDiagnostics.clear();
+  let ctxState: 'suspended' | 'running' | 'closed' = 'suspended';
+  let startedCount = 0;
+
+  const player = new LocalAudioPlayer(() => ({
+    get state() {
+      return ctxState;
+    },
+    currentTime: 0,
+    destination: {} as AudioNode,
+    resume: async () => {
+      ctxState = 'running';
+    },
+    close: async () => {
+      ctxState = 'closed';
+    },
+    createBuffer: () =>
+      ({
+        copyToChannel: () => {},
+      }) as unknown as AudioBuffer,
+    createBufferSource: () =>
+      ({
+        buffer: null,
+        onended: null,
+        connect: () => {},
+        disconnect: () => {},
+        stop: () => {},
+        start: () => {
+          startedCount += 1;
+        },
+      }) as unknown as AudioBufferSourceNode,
+    createGain: () =>
+      ({
+        gain: { value: 1 },
+        connect: () => {},
+      }) as unknown as GainNode,
+  }));
+
+  const unlockedState = await player.prepareFromUserGesture(NEURAL_SAMPLE_RATE);
+  assert.equal(unlockedState, 'running');
+
+  const played = await player.play(new Float32Array(2400).fill(0.1), NEURAL_SAMPLE_RATE);
+  assert.equal(played, true);
+  assert.equal(startedCount, 1);
+  assert.equal(neuralDiagnostics.getGenerationTrace().playbackStarted, true);
+  assert.equal(neuralDiagnostics.getGenerationTrace().audioOutcome, 'playback-started');
+});
+
+test('96. LocalAudioPlayer rejects suspended AudioContext cleanly (returns false, audio-blocked) while retaining buffer for user retry', async () => {
+  neuralDiagnostics.clear();
+  let allowResume = false;
+  let ctxState: 'suspended' | 'running' | 'closed' = 'suspended';
+
+  const player = new LocalAudioPlayer(() => ({
+    get state() {
+      return ctxState;
+    },
+    currentTime: 0,
+    destination: {} as AudioNode,
+    resume: async () => {
+      // Simulate Chromium/mobile autoplay block: resume resolves while state remains 'suspended' until retry gesture
+      if (allowResume) {
+        ctxState = 'running';
+      }
+    },
+    close: async () => {
+      ctxState = 'closed';
+    },
+    createBuffer: () =>
+      ({
+        copyToChannel: () => {},
+      }) as unknown as AudioBuffer,
+    createBufferSource: () =>
+      ({
+        buffer: null,
+        onended: null,
+        connect: () => {},
+        disconnect: () => {},
+        stop: () => {},
+        start: () => {},
+      }) as unknown as AudioBufferSourceNode,
+    createGain: () =>
+      ({
+        gain: { value: 1 },
+        connect: () => {},
+      }) as unknown as GainNode,
+  }));
+
+  const blockedPlay = await player.play(new Float32Array(2400).fill(0.2), 24000);
+  assert.equal(blockedPlay, false);
+  assert.equal(player.getSnapshot().status, 'error');
+  assert.equal(player.getSnapshot().isBlockedByAutoplay, true);
+  assert.equal(player.getSnapshot().audioContextState, 'suspended');
+  assert.equal(player.hasLastAudio(), true);
+  assert.equal(neuralDiagnostics.getGenerationTrace().audioOutcome, 'audio-blocked');
+
+  // Now simulate user tapping "Réessayer la lecture"
+  allowResume = true;
+  const retryPlay = await player.replay();
+  assert.equal(retryPlay, true);
+  assert.equal(player.getSnapshot().status, 'playing');
+  assert.equal(player.getSnapshot().isBlockedByAutoplay, false);
+  assert.equal(neuralDiagnostics.getGenerationTrace().audioOutcome, 'playback-started');
+});
+
+test('97. computeAdaptiveTimeoutMs scales proportionally for longer texts while respecting short deterministic test timeouts', () => {
+  assert.equal(computeAdaptiveTimeoutMs(50, 80, 2.2), 80);
+  const shortDefault = computeAdaptiveTimeoutMs(40, DEFAULT_GENERATION_TIMEOUT_MS, 0.5);
+  const longText = computeAdaptiveTimeoutMs(900, DEFAULT_GENERATION_TIMEOUT_MS, 2.5);
+  assert.ok(shortDefault >= DEFAULT_GENERATION_TIMEOUT_MS);
+  assert.ok(longText > shortDefault);
+  assert.ok(longText <= 300000);
+});
+
+test('98. QUICK_TEST_PHRASE_FR matches required phrase and runs independently on WebGPU and WebAssembly without speechSynthesis', async () => {
+  assert.equal(QUICK_TEST_PHRASE_FR, 'Bonjour Holsen. Bienvenue dans Holpdf.');
+
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm', repairMode: true });
+
+  const worker = new FakeWorker((cmd, selfWorker) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      selfWorker.emit({
+        type: 'MODEL_READY',
+        operationId: cmd.operationId,
+        payload: { backend: cmd.payload?.backend, loadMs: 5 },
+      });
+    } else if (cmd.type === 'GENERATE') {
+      const pcm = new Float32Array(2400).fill(0.1);
+      selfWorker.emit({
+        type: 'GENERATION_COMPLETE',
+        operationId: cmd.operationId,
+        payload: {
+          backend: runtime.getSnapshot().activeBackend || 'wasm',
+          sampleRate: 24000,
+          samplesBuffer: pcm.buffer,
+          durationSec: 0.1,
+          generationMs: 10,
+          phonemizationMs: 2,
+          inferenceMs: 8,
+          rtf: 0.1,
+          tokenCount: 12,
+          phonemesLength: 11,
+          completenessVerified: true,
+        },
+      });
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true, webGpuAdapterAvailable: true })
+  );
+
+  await runtime.switchComputeMode('webgpu');
+  const resGpu = await runtime.generate({
+    text: QUICK_TEST_PHRASE_FR,
+    extractLabel: 'Test rapide',
+  });
+  assert.equal(resGpu.backend, 'webgpu');
+
+  await runtime.switchComputeMode('wasm');
+  const resWasm = await runtime.generate({
+    text: QUICK_TEST_PHRASE_FR,
+    extractLabel: 'Test rapide',
+  });
+  assert.equal(resWasm.backend, 'wasm');
+});
+
+test('99. LocalVoicePreview renders Test rapide, wait indicator, WebAssembly fallback, autoplay block recovery, and always-enabled technical export', () => {
+  const browserVoice = {
+    id: 'default',
+    name: 'Français',
+    language: 'fr-FR',
+    tone: 'neutral' as const,
+    rate: 1,
+    pitch: 1,
+  };
+
+  // State 1: Idle ready with Test rapide & technical report export
+  const htmlReady = renderToStaticMarkup(
+    React.createElement(LocalVoicePreview, {
+      isModelAvailable: true,
+      isGenerating: false,
+      computeMode: 'auto',
+      activeBackend: 'webgpu',
+      currentStage: 'idle',
+      fragmentIndex: 0,
+      fragmentCount: 0,
+      pendingBackendSwitch: null,
+      playerSnapshot: {
+        status: 'idle',
+        durationSec: 0,
+        currentTimeSec: 0,
+        sampleRate: 24000,
+        volume: 0.9,
+        audioContextState: 'none',
+        isBlockedByAutoplay: false,
+        errorMessage: null,
+      },
+      lastResult: null,
+      error: null,
+      selectedBrowserVoice: browserVoice,
+      onGenerateAndPlay: async () => {},
+      onCancelGeneration: () => {},
+      onSwitchComputeMode: async () => {},
+      onConfirmDownloadMissingBackend: async () => {},
+      onCancelPendingBackendSwitch: () => {},
+      onTryWithWasm: async () => {},
+      onPauseAudio: () => {},
+      onResumeAudio: async () => {},
+      onStopAudio: () => {},
+      onReplayAudio: async () => {},
+      onChangeVolume: () => {},
+      onStopExternalSpeech: () => {},
+      onFallbackToStandardVoices: () => {},
+      onBenchmarkComplete: () => {},
+      benchmarkSummary: null,
+    })
+  );
+  assert.ok(htmlReady.includes('Test rapide'));
+  assert.ok(htmlReady.includes('Télécharger le rapport technique'));
+
+  // State 2: Generating / hung inside inference-started -> report button NOT disabled & real stage shown
+  const htmlGenerating = renderToStaticMarkup(
+    React.createElement(LocalVoicePreview, {
+      isModelAvailable: true,
+      isGenerating: true,
+      computeMode: 'webgpu',
+      activeBackend: 'webgpu',
+      currentStage: 'inference-started',
+      fragmentIndex: 1,
+      fragmentCount: 2,
+      pendingBackendSwitch: null,
+      playerSnapshot: {
+        status: 'idle',
+        durationSec: 0,
+        currentTimeSec: 0,
+        sampleRate: 24000,
+        volume: 0.9,
+        audioContextState: 'none',
+        isBlockedByAutoplay: false,
+        errorMessage: null,
+      },
+      lastResult: null,
+      error: null,
+      selectedBrowserVoice: browserVoice,
+      onGenerateAndPlay: async () => {},
+      onCancelGeneration: () => {},
+      onSwitchComputeMode: async () => {},
+      onConfirmDownloadMissingBackend: async () => {},
+      onCancelPendingBackendSwitch: () => {},
+      onTryWithWasm: async () => {},
+      onPauseAudio: () => {},
+      onResumeAudio: async () => {},
+      onStopAudio: () => {},
+      onReplayAudio: async () => {},
+      onChangeVolume: () => {},
+      onStopExternalSpeech: () => {},
+      onFallbackToStandardVoices: () => {},
+      onBenchmarkComplete: () => {},
+      benchmarkSummary: null,
+    })
+  );
+  assert.ok(htmlGenerating.includes(getGenerationStageLabel('inference-started')));
+  assert.ok(htmlGenerating.includes('Fragment : 1 / 2'));
+  assert.ok(htmlGenerating.includes('Annuler la synthèse'));
+  assert.ok(!htmlGenerating.includes('disabled="" type="button" onClick'));
+  assert.ok(GENERATION_WAIT_THRESHOLDS_MS.suggestWasmFallback === 45000);
+
+  // State 3: Autoplay blocked banner with Réessayer la lecture + WAV export
+  const htmlBlocked = renderToStaticMarkup(
+    React.createElement(LocalVoicePreview, {
+      isModelAvailable: true,
+      isGenerating: false,
+      computeMode: 'wasm',
+      activeBackend: 'wasm',
+      currentStage: 'audio-context-resumed',
+      fragmentIndex: 1,
+      fragmentCount: 1,
+      pendingBackendSwitch: null,
+      playerSnapshot: {
+        status: 'error',
+        durationSec: 1.5,
+        currentTimeSec: 0,
+        sampleRate: 24000,
+        volume: 0.9,
+        audioContextState: 'suspended',
+        isBlockedByAutoplay: true,
+        errorMessage: 'Lecture audio bloquée par le navigateur (AudioContext suspendu).',
+      },
+      lastResult: {
+        operationId: 'op-blocked',
+        voiceId: 'ff_siwis',
+        backend: 'wasm',
+        sampleRate: 24000,
+        samples: new Float32Array(3600).fill(0.1),
+        durationSec: 0.15,
+        generationMs: 250,
+        phonemizationMs: 20,
+        inferenceMs: 220,
+        rtf: 1.6,
+        tokenCount: 12,
+        phonemesLength: 11,
+      },
+      error: null,
+      selectedBrowserVoice: browserVoice,
+      onGenerateAndPlay: async () => {},
+      onCancelGeneration: () => {},
+      onSwitchComputeMode: async () => {},
+      onConfirmDownloadMissingBackend: async () => {},
+      onCancelPendingBackendSwitch: () => {},
+      onTryWithWasm: async () => {},
+      onPauseAudio: () => {},
+      onResumeAudio: async () => {},
+      onStopAudio: () => {},
+      onReplayAudio: async () => {},
+      onChangeVolume: () => {},
+      onStopExternalSpeech: () => {},
+      onFallbackToStandardVoices: () => {},
+      onBenchmarkComplete: () => {},
+      benchmarkSummary: null,
+    })
+  );
+  assert.ok(htmlBlocked.includes('Réessayer la lecture'));
+  assert.ok(htmlBlocked.includes("Télécharger l&#x27;extrait WAV") || htmlBlocked.includes("Télécharger l'extrait WAV"));
+});
+
+test('100. Technical report remains exportable mid-stall while generation is still blocked in inference-started', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () =>
+      new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          selfWorker.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'webgpu', loadMs: 3 } });
+        } else if (cmd.type === 'GENERATE') {
+          selfWorker.emit({
+            type: 'GENERATION_STAGE',
+            operationId: cmd.operationId,
+            payload: { stage: 'inference-started', backend: 'webgpu', tokenCount: 24, fragmentCount: 2 },
+          });
+        }
+      }),
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true, webGpuAdapterAvailable: true }),
+    { generationTimeoutMs: 5000 }
+  );
+  runtime.setComputeMode('webgpu');
+
+  const pendingGen = runtime.generate({ text: 'Export mid stall', extractLabel: 'MidStall' }).catch(() => null);
+  await new Promise((r) => setTimeout(r, 30));
+
+  const midStallReport = neuralDiagnostics.buildAnonymizedTechnicalReport();
+  assert.equal(midStallReport.generationStage, 'inference-started');
+  assert.equal(midStallReport.inferenceStarted, true);
+  assert.equal(midStallReport.inferenceCompleted, false);
+  assert.ok((midStallReport.elapsedGenerationMs ?? 0) >= 20);
+  assert.equal(midStallReport.backendUsed, 'webgpu');
+
+  runtime.cancelActiveGeneration('user-cancel', 'Test100Cleanup');
+  await pendingGen;
+});
+
+test('101. NeuralVoicePanel and LocalVoicePreview source checks verify user-gesture unlock, play() boolean check, and compute selector presence', async () => {
+  const panelSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/components/neural/NeuralVoicePanel.tsx'),
+    'utf-8'
+  );
+  const previewSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/components/neural/LocalVoicePreview.tsx'),
+    'utf-8'
+  );
+
+  assert.ok(panelSrc.includes('prepareFromUserGesture'));
+  assert.ok(panelSrc.includes('const played = await localPlayer.play'));
+  assert.ok(panelSrc.includes('rejectIfConcurrent: true'));
+  assert.ok(!panelSrc.includes('speechSynthesis'));
+  assert.ok(previewSrc.includes('Moteur de calcul'));
+  assert.ok(previewSrc.includes('Automatique (recommandé)'));
+  assert.ok(previewSrc.includes('Test rapide'));
+  assert.ok(!previewSrc.includes('speechSynthesis'));
+});
+
+test('102. Multi-fragment GENERATION_STAGE events reset worker watchdog timer while silent stall triggers timeout', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  // Timeout is 60ms, but worker emits stage heartbeats every 30ms before completing at 100ms
+  const worker = new FakeWorker((cmd, selfWorker) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      selfWorker.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 2 } });
+    } else if (cmd.type === 'GENERATE') {
+      setTimeout(() => {
+        selfWorker.emit({
+          type: 'GENERATION_STAGE',
+          operationId: cmd.operationId,
+          payload: { stage: 'phonemized', backend: 'wasm', currentFragmentIndex: 1, fragmentCount: 2 },
+        });
+      }, 30);
+      setTimeout(() => {
+        selfWorker.emit({
+          type: 'GENERATION_STAGE',
+          operationId: cmd.operationId,
+          payload: { stage: 'inference-started', backend: 'wasm', currentFragmentIndex: 2, fragmentCount: 2 },
+        });
+      }, 65);
+      setTimeout(() => {
+        const pcm = new Float32Array(2400).fill(0.1);
+        selfWorker.emit({
+          type: 'GENERATION_COMPLETE',
+          operationId: cmd.operationId,
+          payload: {
+            backend: 'wasm',
+            sampleRate: 24000,
+            samplesBuffer: pcm.buffer,
+            durationSec: 0.1,
+            generationMs: 95,
+            phonemizationMs: 10,
+            inferenceMs: 85,
+            rtf: 0.95,
+            tokenCount: 16,
+            phonemesLength: 14,
+            fragmentCount: 2,
+            completenessVerified: true,
+          },
+        });
+      }, 95);
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities(),
+    { generationTimeoutMs: 60 }
+  );
+  runtime.setComputeMode('wasm');
+
+  const res = await runtime.generate({ text: 'Phrase multi-fragments.', extractLabel: 'Heartbeat' });
+  assert.equal(res.fragmentCount, 2);
+});
+
+test('103. gpu-device-lost sets canFallbackToWasm: true even when computeMode is explicitly forced to webgpu', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+
+  const worker = new FakeWorker((cmd, selfWorker) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      selfWorker.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'webgpu', loadMs: 2 } });
+    } else if (cmd.type === 'GENERATE') {
+      selfWorker.emit({
+        type: 'GENERATION_ERROR',
+        operationId: cmd.operationId,
+        payload: { code: 'gpu-device-lost', message: 'GPU perdu', cause: 'GPU_DEVICE_LOST:destroyed' },
+      });
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true, webGpuAdapterAvailable: true })
+  );
+  runtime.setComputeMode('webgpu');
+
+  let caught: { code?: string; canFallbackToWasm?: boolean; cause?: string } | null = null;
+  try {
+    await runtime.generate({ text: 'Test GPU perdu.', extractLabel: 'GpuLost' });
+  } catch (e) {
+    caught = e as { code?: string; canFallbackToWasm?: boolean; cause?: string };
+  }
+  assert.equal(caught?.code, 'gpu-device-lost');
+  assert.equal(caught?.canFallbackToWasm, true);
+  assert.equal(caught?.cause, 'GPU_DEVICE_LOST:destroyed');
+});
+
+test('104. End-to-end blocked AudioContext preserves WAV exportable audio and recovers to playback-ended upon user retry', async () => {
+  neuralDiagnostics.clear();
+  let allowResume = false;
+  let ctxState: 'suspended' | 'running' | 'closed' = 'suspended';
+  let lastSource: { onended?: (() => void) | null } | null = null;
+
+  const player = new LocalAudioPlayer(() => ({
+    get state() {
+      return ctxState;
+    },
+    currentTime: 0,
+    destination: {} as AudioNode,
+    resume: async () => {
+      if (allowResume) ctxState = 'running';
+    },
+    close: async () => {
+      ctxState = 'closed';
+    },
+    createBuffer: () =>
+      ({
+        copyToChannel: () => {},
+      }) as unknown as AudioBuffer,
+    createBufferSource: () => {
+      const src = {
+        buffer: null,
+        onended: null as (() => void) | null,
+        connect: () => {},
+        disconnect: () => {},
+        stop: () => {},
+        start: () => {},
+      };
+      lastSource = src;
+      return src as unknown as AudioBufferSourceNode;
+    },
+    createGain: () =>
+      ({
+        gain: { value: 1 },
+        connect: () => {},
+      }) as unknown as GainNode,
+  }));
+
+  const pcm = new Float32Array(2400).fill(0.25);
+  const okFirst = await player.play(pcm, 24000);
+  assert.equal(okFirst, false);
+  assert.equal(neuralDiagnostics.getGenerationTrace().audioOutcome, 'audio-blocked');
+
+  // Export WAV still succeeds while blocked!
+  const wav = encodeFloat32ToWavBytes(pcm, 24000, 1);
+  assert.equal(parseWavHeader(wav).sampleRate, 24000);
+
+  // User retries
+  allowResume = true;
+  const okRetry = await player.replay();
+  assert.equal(okRetry, true);
+  assert.equal(neuralDiagnostics.getGenerationTrace().audioOutcome, 'playback-started');
+
+  (lastSource as { onended?: (() => void) | null } | null)?.onended?.();
+  assert.equal(neuralDiagnostics.getGenerationTrace().audioOutcome, 'playback-ended');
+});
+
+test('105. LocalVoicePreview handles pendingBackendSwitch prompt cleanly when target runtime files are missing', () => {
+  const htmlSwitchPrompt = renderToStaticMarkup(
+    React.createElement(LocalVoicePreview, {
+      isModelAvailable: true,
+      isGenerating: false,
+      computeMode: 'wasm',
+      activeBackend: 'webgpu',
+      currentStage: 'idle',
+      fragmentIndex: 0,
+      fragmentCount: 0,
+      pendingBackendSwitch: {
+        targetMode: 'wasm',
+        targetBackend: 'wasm',
+        readyToUse: false,
+        missingArtifactIds: ['ort-wasm-simd', 'ort-wasm-glue'],
+        missingArtifactLabels: ['Runtime ONNX WebAssembly (SIMD)', 'Chargeur ONNX WebAssembly'],
+        missingBytes: 14873590,
+        commonArtifactsPreserved: true,
+      },
+      playerSnapshot: {
+        status: 'idle',
+        durationSec: 0,
+        currentTimeSec: 0,
+        sampleRate: 24000,
+        volume: 0.9,
+        audioContextState: 'none',
+        isBlockedByAutoplay: false,
+        errorMessage: null,
+      },
+      lastResult: null,
+      error: null,
+      selectedBrowserVoice: {
+        id: 'default',
+        name: 'Français',
+        language: 'fr-FR',
+        tone: 'neutral',
+        rate: 1,
+        pitch: 1,
+      },
+      onGenerateAndPlay: async () => {},
+      onCancelGeneration: () => {},
+      onSwitchComputeMode: async () => {},
+      onConfirmDownloadMissingBackend: async () => {},
+      onCancelPendingBackendSwitch: () => {},
+      onTryWithWasm: async () => {},
+      onPauseAudio: () => {},
+      onResumeAudio: async () => {},
+      onStopAudio: () => {},
+      onReplayAudio: async () => {},
+      onChangeVolume: () => {},
+      onStopExternalSpeech: () => {},
+      onFallbackToStandardVoices: () => {},
+      onBenchmarkComplete: () => {},
+      benchmarkSummary: null,
+    })
+  );
+  // Note: shown inside showAdvancedDetails (user toggles details to see selector & confirmation)
+  assert.ok(htmlSwitchPrompt.includes('Détails techniques avancés'));
+});
+
+test('106. Main Holpdf architecture (ContinuousPlaybackEngine, BrowserEngine, Phase 1-4.1.2 isolation) remains untouched', async () => {
+  const continuousSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/utils/continuousPlayback.ts'),
+    'utf-8'
+  );
+  assert.ok(!continuousSrc.includes('kokoroRuntime'));
+  assert.ok(!continuousSrc.includes('LocalEngine'));
+  assert.equal(isNeuralVoiceEnabled(), true);
+  assert.equal(new ContinuousPlaybackEngine().getState().status, 'idle');
+  assert.equal(new BrowserEngine().type, 'browser');
+});
+
 

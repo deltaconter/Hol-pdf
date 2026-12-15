@@ -313,7 +313,7 @@ export class NeuralModelManager {
 
   public async inspectStoredModel(
     backend: NeuralBackend = 'wasm',
-    options?: { deepVerify?: boolean }
+    options?: { deepVerify?: boolean; silent?: boolean }
   ): Promise<ModelInspectionResult> {
     const targetBackend = backend === 'unavailable' ? 'wasm' : backend;
     const requiredArtifacts = getArtifactsForBackend(targetBackend, this.manifest);
@@ -495,13 +495,15 @@ export class NeuralModelManager {
     );
 
     if (presentArtifactIds.length === 0) {
-      neuralDiagnostics.setModelState({
-        status: 'not-downloaded',
-        offlineStatus: 'online-only',
-        downloadedBytes: 0,
-        integrityVerified: false,
-        offlineVerifiedAtMs: null,
-      });
+      if (!options?.silent) {
+        neuralDiagnostics.setModelState({
+          status: 'not-downloaded',
+          offlineStatus: 'online-only',
+          downloadedBytes: 0,
+          integrityVerified: false,
+          offlineVerifiedAtMs: null,
+        });
+      }
       return {
         status: 'not-downloaded',
         offlineStatus: 'online-only',
@@ -518,13 +520,15 @@ export class NeuralModelManager {
     }
 
     if (missingArtifactIds.length > 0 || revisionMismatch || !meta?.integrityVerified) {
-      neuralDiagnostics.setModelState({
-        status: 'incomplete',
-        offlineStatus: 'online-only',
-        downloadedBytes: totalCachedBytes,
-        integrityVerified: false,
-        offlineVerifiedAtMs: null,
-      });
+      if (!options?.silent) {
+        neuralDiagnostics.setModelState({
+          status: 'incomplete',
+          offlineStatus: 'online-only',
+          downloadedBytes: totalCachedBytes,
+          integrityVerified: false,
+          offlineVerifiedAtMs: null,
+        });
+      }
       return {
         status: 'incomplete',
         offlineStatus: 'online-only',
@@ -544,13 +548,15 @@ export class NeuralModelManager {
       ? 'offline-verified'
       : 'downloaded-unverified';
 
-    neuralDiagnostics.setModelState({
-      status: 'downloaded',
-      offlineStatus,
-      downloadedBytes: totalCachedBytes,
-      integrityVerified: true,
-      offlineVerifiedAtMs: meta.offlineVerifiedAtMs,
-    });
+    if (!options?.silent) {
+      neuralDiagnostics.setModelState({
+        status: 'downloaded',
+        offlineStatus,
+        downloadedBytes: totalCachedBytes,
+        integrityVerified: true,
+        offlineVerifiedAtMs: meta.offlineVerifiedAtMs,
+      });
+    }
 
     return {
       status: 'downloaded',

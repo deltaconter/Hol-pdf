@@ -353,21 +353,33 @@ export class LocalEngine implements TTSEngine {
     this.setState(snap.isGenerating ? 'generating' : 'loading');
   }
 
-  public stop(_reason?: CancellationReason): void {
+  public stop(reason?: CancellationReason): void {
     if (this.state === 'disposed') return;
     this.playGeneration += 1;
     this.pendingPlayback = null;
     this.activeParams = null;
     this.activeEvents = undefined;
     this.emittedStartForGen = -1;
-    this.runtime.cancelActiveGeneration();
+    const cancelReason =
+      reason === 'superseded'
+        ? 'generation-replaced'
+        : reason === 'voice-change'
+        ? 'backend-change'
+        : 'user-cancel';
+    this.runtime.cancelActiveGeneration(cancelReason, `LocalEngine.stop:${reason || 'manual'}`);
     this.player.stop();
     this.setState('stopped');
   }
 
   public dispose(options?: { disposeRuntime?: boolean }): void {
     if (this.state === 'disposed') return;
-    this.stop('user-stop');
+    this.playGeneration += 1;
+    this.pendingPlayback = null;
+    this.activeParams = null;
+    this.activeEvents = undefined;
+    this.emittedStartForGen = -1;
+    this.runtime.cancelActiveGeneration('runtime-dispose', 'LocalEngine.dispose');
+    this.player.stop();
     this.setState('disposed');
     this.stateListeners.clear();
     void this.player.dispose();

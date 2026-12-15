@@ -19,11 +19,20 @@ import {
   splitFrenchNeuralChunks as splitFrenchNeuralChunksShared,
   prepareTokenBoundedNeuralFragments,
 } from './neuralTextSplitter';
-import type { NeuralBackend, NeuralSynthesisChunkMeta, WorkerCommand, WorkerEvent } from './localTypes';
+import type {
+  GenerationPipelineStage,
+  NeuralBackend,
+  NeuralSynthesisChunkMeta,
+  WorkerCommand,
+  WorkerEvent,
+} from './localTypes';
 
 interface OrtTensorLike {
   data: Float32Array | BigInt64Array;
   dims: readonly number[];
+  location?: string;
+  getData?: (releaseData?: boolean) => Promise<Float32Array | BigInt64Array>;
+  dispose?: () => void;
 }
 
 interface OrtSessionLike {
@@ -31,6 +40,11 @@ interface OrtSessionLike {
   outputNames: readonly string[];
   run(feeds: Record<string, unknown>): Promise<Record<string, OrtTensorLike>>;
   release?: () => Promise<void> | void;
+}
+
+interface WebGpuDeviceLike {
+  lost?: Promise<{ reason?: string; message?: string }>;
+  onuncapturederror?: ((event: { error?: { message?: string } }) => void) | null;
 }
 
 interface OrtModuleLike {
@@ -46,12 +60,15 @@ interface OrtModuleLike {
       proxy?: boolean;
       simd?: boolean;
     };
+    webgpu?: {
+      device?: WebGpuDeviceLike;
+    };
   };
   Tensor: new (
     type: string,
     data: Float32Array | BigInt64Array | Int32Array,
     dims: readonly number[]
-  ) => unknown;
+  ) => OrtTensorLike;
   InferenceSession: {
     create(
       buffer: ArrayBuffer | Uint8Array,
@@ -69,11 +86,12 @@ let voiceEmbeddings: Float32Array | null = null;
 let activeBackend: NeuralBackend | null = null;
 let activeThreadCount = 1;
 let activeWasmSimd = true;
-let cachedSpeedValue: number | null = null;
-let cachedSpeedTensor: unknown | null = null;
 let g2pInitialized = false;
 let isLoading = false;
 let isGenerating = false;
+let gpuDeviceLostReason: string | null = null;
+let lastWebGpuUncapturedError: string | null = null;
+let monitoredGpuDevice: WebGpuDeviceLike | null = null;
 
 const cancelledOperations = new Set<string>();
 let currentLoadOpId: string | null = null;
@@ -95,6 +113,91 @@ function nowMs(): number {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
     : Date.now();
+}
+
+function emitStage(
+  operationId: string,
+  stage: GenerationPipelineStage,
+  extra?: Record<string, unknown>
+): void {
+  postWorkerEvent({
+    type: 'GENERATION_STAGE',
+    operationId,
+    payload: {
+      stage,
+      timestampMs: Math.round(nowMs()),
+      backend: activeBackend,
+      ...extra,
+    },
+  });
+}
+
+function sanitizeErrorCause(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown worker error');
+  return raw.slice(0, 300);
+}
+
+function attachGpuDeviceMonitors(ort: OrtModuleLike): void {
+  const gpuDevice = ort.env.webgpu?.device;
+  if (!gpuDevice || gpuDevice === monitoredGpuDevice) return;
+  monitoredGpuDevice = gpuDevice;
+  gpuDeviceLostReason = null;
+  lastWebGpuUncapturedError = null;
+
+  gpuDevice.onuncapturederror = (ev) => {
+    const msg = ev?.error?.message || 'WebGPU uncaptured validation/compute error';
+    lastWebGpuUncapturedError = msg.slice(0, 240);
+  };
+
+  if (gpuDevice.lost && typeof gpuDevice.lost.then === 'function') {
+    void gpuDevice.lost.then((info) => {
+      const reason = info?.reason || 'unknown';
+      const detail = info?.message ? `:${info.message}` : '';
+      gpuDeviceLostReason = `GPU_DEVICE_LOST:${reason}${detail}`.slice(0, 240);
+      const activeOp = currentGenOpId || currentLoadOpId;
+      if (activeOp && activeBackend === 'webgpu') {
+        postWorkerEvent({
+          type: 'GENERATION_ERROR',
+          operationId: activeOp,
+          payload: {
+            code: 'gpu-device-lost',
+            message: 'Le périphérique graphique WebGPU a été réinitialisé pendant la synthèse.',
+            cause: gpuDeviceLostReason,
+          },
+        });
+      }
+    });
+  }
+}
+
+if (typeof workerScope.addEventListener === 'function') {
+  workerScope.addEventListener('error', (event: ErrorEvent) => {
+    const activeOp = currentGenOpId || currentLoadOpId;
+    if (!activeOp) return;
+    postWorkerEvent({
+      type: 'GENERATION_ERROR',
+      operationId: activeOp,
+      payload: {
+        code: 'worker-error',
+        message: 'Erreur interne non gérée dans le worker vocal local.',
+        cause: `WORKER_UNCAUGHT_ERROR:${(event?.message || 'unknown').slice(0, 220)}`,
+      },
+    });
+  });
+
+  workerScope.addEventListener('unhandledrejection', (event: PromiseRejectionEvent) => {
+    const activeOp = currentGenOpId || currentLoadOpId;
+    if (!activeOp) return;
+    postWorkerEvent({
+      type: 'GENERATION_ERROR',
+      operationId: activeOp,
+      payload: {
+        code: 'worker-error',
+        message: 'Rejet asynchrone non géré dans le worker vocal local.',
+        cause: `WORKER_UNHANDLED_REJECTION:${sanitizeErrorCause(event?.reason)}`,
+      },
+    });
+  });
 }
 
 export function prepareFrenchNeuralChunks(rawText: string): string[] {
@@ -140,8 +243,9 @@ async function disposeSessionOnly(): Promise<void> {
   loadedSession = null;
   voiceEmbeddings = null;
   activeBackend = null;
-  cachedSpeedValue = null;
-  cachedSpeedTensor = null;
+  gpuDeviceLostReason = null;
+  lastWebGpuUncapturedError = null;
+  monitoredGpuDevice = null;
 }
 
 async function handleLoadModel(
@@ -151,12 +255,13 @@ async function handleLoadModel(
 ): Promise<void> {
   const targetFlavor: 'webgpu' | 'wasm' = requestedBackend === 'webgpu' ? 'webgpu' : 'wasm';
 
+  // Strict flavor match: never reuse a WebGPU session when WASM is requested!
   if (
     !forceReload &&
     loadedSession &&
     voiceEmbeddings &&
-    activeBackend &&
-    (activeBackend === targetFlavor || targetFlavor === 'wasm')
+    activeBackend === targetFlavor &&
+    !gpuDeviceLostReason
   ) {
     postWorkerEvent({
       type: 'MODEL_READY',
@@ -175,7 +280,7 @@ async function handleLoadModel(
     return;
   }
 
-  if (forceReload && loadedSession) {
+  if (forceReload || (loadedSession && activeBackend !== targetFlavor) || gpuDeviceLostReason) {
     await disposeSessionOnly();
   }
 
@@ -288,6 +393,9 @@ async function handleLoadModel(
         loadedSession = await ort.InferenceSession.create(new Uint8Array(modelBuf), {
           executionProviders: [targetFlavor],
         });
+        if (targetFlavor === 'webgpu') {
+          attachGpuDeviceMonitors(ort);
+        }
       } catch (primaryErr) {
         if (targetFlavor === 'webgpu') {
           fallbackUsed = true;
@@ -357,8 +465,6 @@ async function handleLoadModel(
 
     voiceEmbeddings = new Float32Array(voiceBuf);
     activeBackend = resolvedBackend;
-    cachedSpeedValue = null;
-    cachedSpeedTensor = null;
     const loadMs = Math.max(0, Math.round(nowMs() - loadStart));
 
     postWorkerEvent({
@@ -377,7 +483,7 @@ async function handleLoadModel(
       },
     });
   } catch (err: unknown) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
+    const rawMsg = sanitizeErrorCause(err);
     let code: string = 'init-failed';
     let message = 'Impossible de charger le modèle vocal local.';
 
@@ -410,10 +516,43 @@ async function handleLoadModel(
   }
 }
 
+async function extractWaveformFloat32(tensor: OrtTensorLike): Promise<Float32Array> {
+  let rawData: Float32Array | BigInt64Array;
+  if (typeof tensor.getData === 'function') {
+    rawData = await tensor.getData(true);
+  } else {
+    rawData = tensor.data;
+  }
+  if (!(rawData instanceof Float32Array)) {
+    throw new Error(`INVALID_WAVEFORM_TENSOR_TYPE:${rawData?.constructor?.name || typeof rawData}`);
+  }
+  if (rawData.length === 0) {
+    throw new Error('EMPTY_WAVEFORM_TENSOR');
+  }
+  return new Float32Array(rawData);
+}
+
 async function handleGenerate(
   operationId: string,
   payload: Record<string, unknown> | undefined
 ): Promise<void> {
+  currentGenOpId = operationId;
+  emitStage(operationId, 'worker-received');
+
+  if (gpuDeviceLostReason && activeBackend === 'webgpu') {
+    postWorkerEvent({
+      type: 'GENERATION_ERROR',
+      operationId,
+      payload: {
+        code: 'gpu-device-lost',
+        message: 'Le périphérique WebGPU a été perdu avant le démarrage de la synthèse.',
+        cause: gpuDeviceLostReason,
+      },
+    });
+    currentGenOpId = null;
+    return;
+  }
+
   if (!loadedSession || !voiceEmbeddings || !ortModule || !activeBackend || !g2pInitialized) {
     postWorkerEvent({
       type: 'GENERATION_ERROR',
@@ -421,10 +560,35 @@ async function handleGenerate(
       payload: {
         code: 'init-failed',
         message: "Le modèle vocal local n'est pas encore chargé en mémoire.",
+        cause: 'SESSION_NOT_READY',
       },
     });
+    currentGenOpId = null;
     return;
   }
+
+  // Verify session input & output contract explicitly
+  const inputNames = Array.isArray(loadedSession.inputNames) ? loadedSession.inputNames : [];
+  if (
+    inputNames.length > 0 &&
+    (!inputNames.includes('input_ids') ||
+      !inputNames.includes('style') ||
+      !inputNames.includes('speed'))
+  ) {
+    postWorkerEvent({
+      type: 'GENERATION_ERROR',
+      operationId,
+      payload: {
+        code: 'invalid-model',
+        message: 'La signature des tenseurs du modèle ONNX est incompatible.',
+        cause: `UNEXPECTED_INPUT_NAMES:${inputNames.join(',')}`,
+      },
+    });
+    currentGenOpId = null;
+    return;
+  }
+
+  emitStage(operationId, 'session-verified');
 
   const rawText = typeof payload?.text === 'string' ? payload.text.trim() : '';
   if (!rawText) {
@@ -434,8 +598,10 @@ async function handleGenerate(
       payload: {
         code: 'generation-failed',
         message: 'Le texte à synthétiser est vide.',
+        cause: 'EMPTY_TEXT',
       },
     });
+    currentGenOpId = null;
     return;
   }
 
@@ -451,8 +617,10 @@ async function handleGenerate(
       payload: {
         code: 'voice-unavailable',
         message: `La voix neuronale demandée (${requestedVoiceId}) n'est pas disponible dans ce prototype.`,
+        cause: `UNSUPPORTED_VOICE:${requestedVoiceId}`,
       },
     });
+    currentGenOpId = null;
     return;
   }
 
@@ -460,7 +628,6 @@ async function handleGenerate(
   const speed = Math.max(0.5, Math.min(2.0, Number.isFinite(speedRaw) ? speedRaw : 1.0));
 
   isGenerating = true;
-  currentGenOpId = operationId;
 
   postWorkerEvent({
     type: 'GENERATION_STARTED',
@@ -474,7 +641,8 @@ async function handleGenerate(
   const totalStart = nowMs();
 
   try {
-    // 1. Pre-phonemize and token-bound ALL fragments upfront (fail-fast, zero silent drops)
+    emitStage(operationId, 'text-normalized');
+
     const pStart = nowMs();
     const { preparedText, fragments, totalTokens, totalPhonemesLength } =
       prepareTokenBoundedNeuralFragments(
@@ -491,10 +659,13 @@ async function handleGenerate(
       );
     const phonemizationMs = nowMs() - pStart;
 
-    if (cachedSpeedTensor === null || cachedSpeedValue !== speed) {
-      cachedSpeedTensor = new ortModule.Tensor('float32', new Float32Array([speed]), [1]);
-      cachedSpeedValue = speed;
-    }
+    emitStage(operationId, 'phonemized', {
+      fragmentCount: fragments.length,
+    });
+    emitStage(operationId, 'tokenized', {
+      tokenCount: totalTokens,
+      fragmentCount: fragments.length,
+    });
 
     const waveParts: Float32Array[] = [];
     const chunksMeta: NeuralSynthesisChunkMeta[] = [];
@@ -508,69 +679,142 @@ async function handleGenerate(
         postWorkerEvent({ type: 'CANCELLED', operationId });
         return;
       }
+      if (gpuDeviceLostReason && activeBackend === 'webgpu') {
+        throw new Error(gpuDeviceLostReason);
+      }
 
       const frag = fragments[i];
+      if (frag.tokenIds.length === 0 || frag.tokenIds.length > KOKORO_MAX_TOKEN_IDS) {
+        throw new Error(`INVALID_TOKEN_LENGTH:${frag.tokenIds.length}`);
+      }
+
       const styleIndex = Math.max(0, Math.min(KOKORO_MAX_STYLE_INDEX, frag.tokenIds.length - 2));
       const styleOffset = styleIndex * 256;
+      if (styleOffset + 256 > voiceEmbeddings.length) {
+        throw new Error(`EMBEDDING_OUT_OF_BOUNDS:${styleOffset}:${voiceEmbeddings.length}`);
+      }
       const styleSlice = voiceEmbeddings.slice(styleOffset, styleOffset + 256);
+
+      emitStage(operationId, 'embeddings-prepared', {
+        fragmentCount: fragments.length,
+        currentFragmentIndex: i + 1,
+        tokenCount: totalTokens,
+      });
 
       const inputIdsBigInt = new BigInt64Array(frag.tokenIds.length);
       for (let t = 0; t < frag.tokenIds.length; t += 1) {
         inputIdsBigInt[t] = BigInt(frag.tokenIds[t]);
       }
 
-      const inputIdsTensor = new ortModule.Tensor('int64', inputIdsBigInt, [
-        1,
-        frag.tokenIds.length,
-      ]);
-      const styleTensor = new ortModule.Tensor('float32', styleSlice, [1, 256]);
+      let inputIdsTensor: OrtTensorLike | null = null;
+      let styleTensor: OrtTensorLike | null = null;
+      let speedTensor: OrtTensorLike | null = null;
+      let outputs: Record<string, OrtTensorLike> | null = null;
 
-      if (isCancelled(operationId)) {
-        postWorkerEvent({ type: 'CANCELLED', operationId });
-        return;
-      }
+      try {
+        inputIdsTensor = new ortModule.Tensor('int64', inputIdsBigInt, [
+          1,
+          frag.tokenIds.length,
+        ]);
+        styleTensor = new ortModule.Tensor('float32', styleSlice, [1, 256]);
+        speedTensor = new ortModule.Tensor('float32', new Float32Array([speed]), [1]);
 
-      const infStart = nowMs();
-      const outputs = await loadedSession.run({
-        input_ids: inputIdsTensor,
-        style: styleTensor,
-        speed: cachedSpeedTensor,
-      });
-      inferenceMs += nowMs() - infStart;
+        emitStage(operationId, 'tensors-built', {
+          fragmentCount: fragments.length,
+          currentFragmentIndex: i + 1,
+        });
 
-      if (isCancelled(operationId)) {
-        postWorkerEvent({ type: 'CANCELLED', operationId });
-        return;
-      }
+        if (isCancelled(operationId)) {
+          postWorkerEvent({ type: 'CANCELLED', operationId });
+          return;
+        }
 
-      const waveformTensor = outputs.waveform || Object.values(outputs)[0];
-      if (!waveformTensor || !(waveformTensor.data instanceof Float32Array)) {
-        throw new Error('INVALID_WAVEFORM_TENSOR');
-      }
-      if (waveformTensor.data.length === 0) {
-        throw new Error(`EMPTY_FRAGMENT_WAVEFORM:${i}`);
-      }
+        emitStage(operationId, 'inference-started', {
+          fragmentCount: fragments.length,
+          currentFragmentIndex: i + 1,
+        });
 
-      // Copy out of WASM heap so ORT can reuse/free internal output buffers cleanly
-      const chunkSamples = new Float32Array(waveformTensor.data);
-      if (silenceGap && waveParts.length > 0) {
-        waveParts.push(silenceGap);
+        const infStart = nowMs();
+        outputs = await loadedSession.run({
+          input_ids: inputIdsTensor,
+          style: styleTensor,
+          speed: speedTensor,
+        });
+        inferenceMs += nowMs() - infStart;
+
+        if (gpuDeviceLostReason && activeBackend === 'webgpu') {
+          throw new Error(gpuDeviceLostReason);
+        }
+
+        emitStage(operationId, 'inference-completed', {
+          fragmentCount: fragments.length,
+          currentFragmentIndex: i + 1,
+        });
+
+        if (isCancelled(operationId)) {
+          postWorkerEvent({ type: 'CANCELLED', operationId });
+          return;
+        }
+
+        const waveformTensor = outputs.waveform || Object.values(outputs)[0];
+        if (!waveformTensor) {
+          throw new Error('MISSING_WAVEFORM_OUTPUT');
+        }
+
+        const chunkSamples = await extractWaveformFloat32(waveformTensor);
+        if (chunkSamples.length === 0) {
+          throw new Error(`EMPTY_FRAGMENT_WAVEFORM:${i}`);
+        }
+
+        emitStage(operationId, 'waveform-extracted', {
+          fragmentCount: fragments.length,
+          currentFragmentIndex: i + 1,
+          waveformSampleCount: chunkSamples.length,
+        });
+
+        if (silenceGap && waveParts.length > 0) {
+          waveParts.push(silenceGap);
+        }
+        waveParts.push(chunkSamples);
+        synthesizedCharCount += frag.text.length;
+        chunksMeta.push({
+          index: i,
+          charCount: frag.text.length,
+          tokenCount: frag.tokenIds.length,
+          durationSec: Number((chunkSamples.length / NEURAL_SAMPLE_RATE).toFixed(4)),
+        });
+      } finally {
+        try {
+          inputIdsTensor?.dispose?.();
+        } catch {
+          // ignore
+        }
+        try {
+          styleTensor?.dispose?.();
+        } catch {
+          // ignore
+        }
+        try {
+          speedTensor?.dispose?.();
+        } catch {
+          // ignore
+        }
+        if (outputs) {
+          for (const outTensor of Object.values(outputs)) {
+            try {
+              outTensor?.dispose?.();
+            } catch {
+              // ignore
+            }
+          }
+        }
       }
-      waveParts.push(chunkSamples);
-      synthesizedCharCount += frag.text.length;
-      chunksMeta.push({
-        index: i,
-        charCount: frag.text.length,
-        tokenCount: frag.tokenIds.length,
-        durationSec: Number((chunkSamples.length / NEURAL_SAMPLE_RATE).toFixed(4)),
-      });
     }
 
     if (waveParts.length === 0 || chunksMeta.length !== fragments.length) {
       throw new Error('INCOMPLETE_SYNTHESIS');
     }
 
-    // Fast path for single fragment: transfer chunk buffer directly without intermediate concat copy
     let merged: Float32Array;
     if (waveParts.length === 1) {
       merged = waveParts[0];
@@ -590,61 +834,101 @@ async function handleGenerate(
       }
     }
 
+    emitStage(operationId, 'buffer-validated', {
+      waveformSampleCount: merged.length,
+      fragmentCount: fragments.length,
+      tokenCount: totalTokens,
+    });
+
     const generationMs = Math.max(1, nowMs() - totalStart);
     const durationSec = merged.length / NEURAL_SAMPLE_RATE;
     const rtf = durationSec > 0 ? Number((generationMs / (durationSec * 1000)).toFixed(4)) : 999;
 
-    postWorkerEvent(
-      {
-        type: 'GENERATION_COMPLETE',
-        operationId,
-        payload: {
-          voiceId: NEURAL_ACTIVE_VOICE_ID,
-          backend: activeBackend,
-          sampleRate: NEURAL_SAMPLE_RATE,
-          samplesBuffer: merged.buffer,
-          sampleCount: merged.length,
-          durationSec,
-          generationMs: Math.round(generationMs),
-          phonemizationMs: Math.round(phonemizationMs),
-          inferenceMs: Math.round(inferenceMs),
-          rtf,
-          tokenCount: totalTokens,
-          phonemesLength: totalPhonemesLength,
-          charCount: preparedText.length,
-          synthesizedCharCount,
-          fragmentCount: fragments.length,
-          completenessVerified: chunksMeta.length === fragments.length,
-          threadCount: activeThreadCount,
-          wasmSimd: activeWasmSimd,
-          chunksMeta,
+    emitStage(operationId, 'buffer-transferred', {
+      waveformSampleCount: merged.length,
+      fragmentCount: fragments.length,
+      tokenCount: totalTokens,
+    });
+
+    try {
+      postWorkerEvent(
+        {
+          type: 'GENERATION_COMPLETE',
+          operationId,
+          payload: {
+            voiceId: NEURAL_ACTIVE_VOICE_ID,
+            backend: activeBackend,
+            sampleRate: NEURAL_SAMPLE_RATE,
+            samplesBuffer: merged.buffer,
+            sampleCount: merged.length,
+            durationSec,
+            generationMs: Math.round(generationMs),
+            phonemizationMs: Math.round(phonemizationMs),
+            inferenceMs: Math.round(inferenceMs),
+            rtf,
+            tokenCount: totalTokens,
+            phonemesLength: totalPhonemesLength,
+            charCount: preparedText.length,
+            synthesizedCharCount,
+            fragmentCount: fragments.length,
+            completenessVerified: chunksMeta.length === fragments.length,
+            threadCount: activeThreadCount,
+            wasmSimd: activeWasmSimd,
+            chunksMeta,
+          },
         },
-      },
-      [merged.buffer]
-    );
+        [merged.buffer]
+      );
+    } catch (transferErr: unknown) {
+      throw new Error(`BUFFER_TRANSFER_FAILED:${sanitizeErrorCause(transferErr)}`);
+    }
   } catch (err: unknown) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
+    const rawMsg = sanitizeErrorCause(err);
+    const combinedCause =
+      lastWebGpuUncapturedError && !rawMsg.includes(lastWebGpuUncapturedError)
+        ? `${rawMsg} | GPU: ${lastWebGpuUncapturedError}`
+        : rawMsg;
+
+    const isGpuLost =
+      rawMsg.includes('GPU_DEVICE_LOST') || /device lost|gpudevice/i.test(rawMsg);
     const isOom = /memory|oom|allocation/i.test(rawMsg);
+    const isTransferErr = rawMsg.includes('BUFFER_TRANSFER_FAILED');
     const isInvalidAudio =
       rawMsg.includes('EMPTY_WAVEFORM') ||
       rawMsg.includes('EMPTY_FRAGMENT_WAVEFORM') ||
-      rawMsg === 'INVALID_WAVEFORM_TENSOR' ||
+      rawMsg.includes('INVALID_WAVEFORM_TENSOR') ||
+      rawMsg.includes('MISSING_WAVEFORM_OUTPUT') ||
       rawMsg === 'NON_FINITE_AUDIO' ||
       rawMsg === 'INCOMPLETE_SYNTHESIS';
+    const isWebGpuFailure = activeBackend === 'webgpu' && !isInvalidAudio && !isTransferErr;
 
     postWorkerEvent({
       type: 'GENERATION_ERROR',
       operationId,
       payload: {
-        code: isOom ? 'out-of-memory' : isInvalidAudio ? 'invalid-audio' : 'generation-failed',
-        message: isOom
+        code: isGpuLost
+          ? 'gpu-device-lost'
+          : isOom
+          ? 'out-of-memory'
+          : isInvalidAudio
+          ? 'invalid-audio'
+          : isWebGpuFailure
+          ? 'webgpu-failed'
+          : 'generation-failed',
+        message: isGpuLost
+          ? 'Le périphérique WebGPU a été perdu pendant la génération.'
+          : isOom
           ? 'Mémoire insuffisante pendant la synthèse vocale locale.'
+          : isTransferErr
+          ? 'Le transfert du buffer audio généré vers le lecteur a échoué.'
           : isInvalidAudio
           ? 'La synthèse locale a produit un flux audio invalide ou incomplet.'
           : rawMsg.startsWith('PHONEMIZATION_EMPTY')
           ? 'Impossible de phonétiser un segment du texte demandé.'
+          : isWebGpuFailure
+          ? 'L’inférence WebGPU a échoué sur cet appareil.'
           : 'La génération vocale locale a échoué.',
-        cause: rawMsg,
+        cause: combinedCause,
       },
     });
   } finally {

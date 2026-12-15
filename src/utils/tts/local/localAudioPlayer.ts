@@ -1,3 +1,6 @@
+import { NEURAL_SAMPLE_RATE } from './localConfig';
+import { neuralDiagnostics } from './localDiagnostics';
+
 export type LocalAudioPlayerStatus = 'idle' | 'playing' | 'paused' | 'stopped' | 'error';
 
 export interface LocalAudioPlayerSnapshot {
@@ -6,6 +9,8 @@ export interface LocalAudioPlayerSnapshot {
   currentTimeSec: number;
   sampleRate: number;
   volume: number;
+  audioContextState: 'none' | 'suspended' | 'running' | 'closed';
+  isBlockedByAutoplay: boolean;
   errorMessage: string | null;
 }
 
@@ -63,13 +68,14 @@ export class LocalAudioPlayer {
   private gainNode: GainNode | null = null;
 
   private lastSamples: Float32Array | null = null;
-  private lastSampleRate = 24000;
+  private lastSampleRate = NEURAL_SAMPLE_RATE;
   private status: LocalAudioPlayerStatus = 'idle';
   private volume = 0.9;
   private startedAtCtxTime = 0;
   private pausedOffsetSec = 0;
   private durationSec = 0;
   private playbackGen = 0;
+  private isBlockedByAutoplay = false;
   private errorMessage: string | null = null;
 
   private listeners = new Set<(snap: LocalAudioPlayerSnapshot) => void>();
@@ -109,6 +115,8 @@ export class LocalAudioPlayer {
       currentTimeSec,
       sampleRate: this.lastSampleRate,
       volume: this.volume,
+      audioContextState: this.ctx ? this.ctx.state : 'none',
+      isBlockedByAutoplay: this.isBlockedByAutoplay,
       errorMessage: this.errorMessage,
     };
   }
@@ -137,12 +145,47 @@ export class LocalAudioPlayer {
     }
   }
 
-  private async ensureContext(sampleRate: number): Promise<AudioContextLike | null> {
+  /**
+   * Prépare et déverrouille synchroniquement l'AudioContext dès le geste utilisateur
+   * (clic sur "Tester la voix" ou "Test rapide"), avant la génération asynchrone.
+   */
+  public async prepareFromUserGesture(
+    sampleRate: number = NEURAL_SAMPLE_RATE
+  ): Promise<'running' | 'suspended' | 'none'> {
+    if (!this.ctx || this.ctx.state === 'closed' || this.lastSampleRate !== sampleRate) {
+      if (this.ctx && this.ctx.state !== 'closed') {
+        try {
+          await this.ctx.close();
+        } catch {
+          // ignore
+        }
+      }
+      this.lastSampleRate = sampleRate;
+      this.ctx = this.createContext(sampleRate);
+    }
+
+    if (!this.ctx) {
+      return 'none';
+    }
+
+    if (this.ctx.state === 'suspended') {
+      try {
+        await this.ctx.resume();
+      } catch {
+        // Ignore; state check below reflects true status
+      }
+    }
+
+    return this.ctx.state === 'running' ? 'running' : 'suspended';
+  }
+
+  private async ensureContext(
+    sampleRate: number
+  ): Promise<{ ctx: AudioContextLike | null; state: 'none' | 'suspended' | 'running' | 'closed' }> {
     if (this.ctx && this.ctx.state !== 'closed' && this.lastSampleRate === sampleRate) {
       if (this.ctx.state === 'suspended') {
         try {
           await this.ctx.resume();
-          return this.ctx;
         } catch {
           try {
             await this.ctx.close();
@@ -150,10 +193,13 @@ export class LocalAudioPlayer {
             // ignore
           }
           this.ctx = null;
+          return { ctx: null, state: 'suspended' };
         }
-      } else {
-        return this.ctx;
       }
+      if (this.ctx.state === 'running') {
+        return { ctx: this.ctx, state: 'running' };
+      }
+      return { ctx: null, state: this.ctx.state };
     }
 
     if (this.ctx && this.ctx.state !== 'closed') {
@@ -165,7 +211,9 @@ export class LocalAudioPlayer {
     }
 
     this.ctx = this.createContext(sampleRate);
-    if (!this.ctx) return null;
+    if (!this.ctx) {
+      return { ctx: null, state: 'none' };
+    }
 
     if (this.ctx.state === 'suspended') {
       try {
@@ -177,10 +225,15 @@ export class LocalAudioPlayer {
           // ignore
         }
         this.ctx = null;
-        return null;
+        return { ctx: null, state: 'suspended' };
       }
     }
-    return this.ctx;
+
+    if (this.ctx.state !== 'running') {
+      return { ctx: null, state: this.ctx.state };
+    }
+
+    return { ctx: this.ctx, state: 'running' };
   }
 
   private async startFromOffset(offsetSec: number, onEnded?: () => void): Promise<boolean> {
@@ -188,6 +241,7 @@ export class LocalAudioPlayer {
     const validation = validateAudioSamples(this.lastSamples, this.lastSampleRate);
     if (!validation.ok) {
       this.status = 'error';
+      this.isBlockedByAutoplay = false;
       this.errorMessage = validation.message;
       this.notify();
       return false;
@@ -198,54 +252,92 @@ export class LocalAudioPlayer {
     this.playbackGen += 1;
     const myGen = this.playbackGen;
 
-    const ctx = await this.ensureContext(this.lastSampleRate);
+    const { ctx, state } = await this.ensureContext(this.lastSampleRate);
     if (myGen !== this.playbackGen) {
       return false;
     }
-    if (!ctx) {
+
+    neuralDiagnostics.recordGenerationStage('audio-context-created', {
+      audioContextState: state,
+    });
+
+    if (!ctx || state !== 'running') {
+      const blockedBySuspend = state === 'suspended';
       this.status = 'error';
-      this.errorMessage =
-        "Impossible d'activer la lecture audio. Touchez le bouton Lecture pour autoriser le son.";
+      this.isBlockedByAutoplay = blockedBySuspend;
+      this.errorMessage = blockedBySuspend
+        ? 'Lecture audio bloquée par le navigateur (AudioContext suspendu). Touchez « Réessayer la lecture » ou téléchargez l’extrait WAV.'
+        : "Impossible d'activer la lecture audio. Touchez « Réessayer la lecture » pour autoriser le son.";
+      neuralDiagnostics.recordGenerationStage('audio-context-resumed', {
+        audioContextState: state,
+        audioOutcome: 'audio-blocked',
+      });
       this.notify();
       return false;
     }
 
-    const buffer = ctx.createBuffer(1, this.lastSamples.length, this.lastSampleRate);
-    const channelSamples =
-      this.lastSamples.buffer instanceof ArrayBuffer
-        ? (this.lastSamples as Float32Array<ArrayBuffer>)
-        : new Float32Array(this.lastSamples);
-    buffer.copyToChannel(channelSamples, 0);
+    neuralDiagnostics.recordGenerationStage('audio-context-resumed', {
+      audioContextState: 'running',
+    });
 
-    const gainNode = ctx.createGain();
-    gainNode.gain.value = this.volume;
-    gainNode.connect(ctx.destination);
-    this.gainNode = gainNode;
+    try {
+      const buffer = ctx.createBuffer(1, this.lastSamples.length, this.lastSampleRate);
+      const channelSamples =
+        this.lastSamples.buffer instanceof ArrayBuffer
+          ? (this.lastSamples as Float32Array<ArrayBuffer>)
+          : new Float32Array(this.lastSamples);
+      buffer.copyToChannel(channelSamples, 0);
 
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(gainNode);
-    this.source = source;
+      const gainNode = ctx.createGain();
+      gainNode.gain.value = this.volume;
+      gainNode.connect(ctx.destination);
+      this.gainNode = gainNode;
 
-    const safeOffset = Math.max(0, Math.min(offsetSec, Math.max(0, this.durationSec - 0.01)));
-    this.pausedOffsetSec = safeOffset;
-    this.startedAtCtxTime = ctx.currentTime;
-    this.errorMessage = null;
-    this.status = 'playing';
-    this.onEndedExternal = onEnded;
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(gainNode);
+      this.source = source;
 
-    source.onended = () => {
-      if (myGen !== this.playbackGen || this.status !== 'playing') return;
-      this.source = null;
-      this.pausedOffsetSec = 0;
-      this.status = 'stopped';
+      const safeOffset = Math.max(0, Math.min(offsetSec, Math.max(0, this.durationSec - 0.01)));
+      this.pausedOffsetSec = safeOffset;
+      this.startedAtCtxTime = ctx.currentTime;
+      this.isBlockedByAutoplay = false;
+      this.errorMessage = null;
+      this.status = 'playing';
+      this.onEndedExternal = onEnded;
+
+      source.onended = () => {
+        if (myGen !== this.playbackGen || this.status !== 'playing') return;
+        this.source = null;
+        this.pausedOffsetSec = 0;
+        this.status = 'stopped';
+        neuralDiagnostics.recordGenerationStage('playback-ended', {
+          audioContextState: this.ctx ? this.ctx.state : 'closed',
+          audioOutcome: 'playback-ended',
+        });
+        this.notify();
+        this.onEndedExternal?.();
+      };
+
+      source.start(0, safeOffset);
+      neuralDiagnostics.recordGenerationStage('playback-started', {
+        audioContextState: 'running',
+        audioOutcome: 'playback-started',
+      });
       this.notify();
-      this.onEndedExternal?.();
-    };
-
-    source.start(0, safeOffset);
-    this.notify();
-    return true;
+      return true;
+    } catch {
+      this.status = 'error';
+      this.isBlockedByAutoplay = false;
+      this.errorMessage =
+        "Erreur lors du démarrage du lecteur audio. Touchez « Réessayer la lecture » ou téléchargez l'extrait WAV.";
+      neuralDiagnostics.recordGenerationStage('audio-context-resumed', {
+        audioContextState: this.ctx ? this.ctx.state : 'none',
+        audioOutcome: 'audio-blocked',
+      });
+      this.notify();
+      return false;
+    }
   }
 
   public async play(
@@ -256,6 +348,7 @@ export class LocalAudioPlayer {
     const validation = validateAudioSamples(samples, sampleRate);
     if (!validation.ok) {
       this.status = 'error';
+      this.isBlockedByAutoplay = false;
       this.errorMessage = validation.message;
       this.notify();
       return false;
@@ -323,6 +416,7 @@ export class LocalAudioPlayer {
     this.stop();
     this.lastSamples = null;
     this.durationSec = 0;
+    this.isBlockedByAutoplay = false;
     if (this.ctx && this.ctx.state !== 'closed') {
       try {
         await this.ctx.close();

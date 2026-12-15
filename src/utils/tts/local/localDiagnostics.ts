@@ -3,6 +3,7 @@ import {
   getRtfRecommendationLabel,
   isNeuralVoiceEnabled,
   NEURAL_ACTIVE_VOICE_ID,
+  NEURAL_COMPUTE_MODE_STORAGE_KEY,
   NEURAL_SAMPLE_RATE,
 } from './localConfig';
 import {
@@ -11,10 +12,16 @@ import {
   NEURAL_ENGINE_VERSION_LABEL,
 } from './modelManifest';
 import type {
+  AudioOutputOutcome,
+  CancellationTraceEntry,
   DeviceCapabilitiesReport,
+  GenerationPipelineStage,
+  GenerationTraceSnapshot,
   NeuralBackend,
   NeuralBenchmarkSample,
   NeuralBenchmarkSummary,
+  NeuralCancellationReason,
+  NeuralComputeMode,
   NeuralDiagnosticsSnapshot,
   NeuralErrorInfo,
   NeuralInstallationDiagnosticReport,
@@ -24,6 +31,124 @@ import type {
 } from './localTypes';
 
 const MAX_RECENT_SAMPLES = 40;
+const MAX_CANCELLATION_TRACES = 25;
+
+function perfNowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+export function loadPersistedComputeMode(): NeuralComputeMode {
+  if (typeof globalThis === 'undefined' || !('localStorage' in globalThis)) {
+    return 'auto';
+  }
+  try {
+    const raw = globalThis.localStorage.getItem(NEURAL_COMPUTE_MODE_STORAGE_KEY);
+    if (raw === 'auto' || raw === 'webgpu' || raw === 'wasm') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'auto';
+}
+
+export function savePersistedComputeMode(mode: NeuralComputeMode): void {
+  if (typeof globalThis === 'undefined' || !('localStorage' in globalThis)) {
+    return;
+  }
+  try {
+    globalThis.localStorage.setItem(NEURAL_COMPUTE_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getGenerationStageLabel(stage: GenerationPipelineStage): string {
+  switch (stage) {
+    case 'ui-request-received':
+      return 'Demande reçue';
+    case 'operation-id-assigned':
+      return 'Identifiant attribué';
+    case 'worker-ready':
+      return 'Worker prêt';
+    case 'generate-dispatched':
+      return 'Envoi au worker';
+    case 'worker-received':
+      return 'Reçu par le worker';
+    case 'session-verified':
+      return 'Session ONNX vérifiée';
+    case 'text-normalized':
+      return 'Normalisation du texte';
+    case 'phonemized':
+      return 'Phonétisation française';
+    case 'tokenized':
+      return 'Tokenisation';
+    case 'embeddings-prepared':
+      return 'Préparation des embeddings';
+    case 'tensors-built':
+      return 'Construction des tenseurs';
+    case 'inference-started':
+      return 'Inférence neuronale en cours (session.run)';
+    case 'inference-completed':
+      return 'Inférence terminée';
+    case 'waveform-extracted':
+      return 'Extraction de la waveform';
+    case 'buffer-validated':
+      return 'Validation du buffer audio';
+    case 'buffer-transferred':
+      return 'Transfert audio vers le lecteur';
+    case 'result-received':
+      return 'Audio reçu par l’application';
+    case 'audio-context-created':
+      return 'Initialisation AudioContext';
+    case 'audio-context-resumed':
+      return 'Activation AudioContext';
+    case 'playback-started':
+      return 'Lecture démarrée';
+    case 'playback-ended':
+      return 'Lecture terminée';
+    case 'cancelled':
+      return 'Opération annulée';
+    case 'error':
+      return 'Erreur technique';
+    default:
+      return 'En attente';
+  }
+}
+
+function createInitialGenerationTrace(): GenerationTraceSnapshot {
+  return {
+    generationOperationId: null,
+    generationRequestedAt: null,
+    generationRequestedPerfMs: null,
+    workerReceivedAt: null,
+    generationStage: 'idle',
+    lastCompletedStage: 'idle',
+    elapsedGenerationMs: null,
+    phonemizationStarted: false,
+    phonemizationCompleted: false,
+    tokenCount: 0,
+    fragmentCount: 0,
+    currentFragmentIndex: 0,
+    inferenceStarted: false,
+    inferenceCompleted: false,
+    waveformProduced: false,
+    waveformSampleCount: 0,
+    bufferTransferred: false,
+    audioContextState: 'none',
+    playbackStarted: false,
+    audioOutcome: 'idle',
+    cancellationReason: null,
+    timeoutReason: null,
+    workerError: null,
+    backendUsed: null,
+    fallbackAttempted: false,
+    fallbackReason: null,
+    stageTimestampsMs: {},
+  };
+}
 
 export function computeMedian(values: number[]): number | null {
   const finite = values.filter((v) => Number.isFinite(v));
@@ -37,6 +162,7 @@ export function computeMedian(values: number[]): number | null {
 }
 
 export class NeuralDiagnosticsCollector {
+  private computeMode: NeuralComputeMode = loadPersistedComputeMode();
   private modelStatus: NeuralModelStatus = 'not-downloaded';
   private offlineStatus: NeuralOfflineStatus = 'online-only';
   private activeBackend: NeuralBackend | null = null;
@@ -58,6 +184,18 @@ export class NeuralDiagnosticsCollector {
   private webGpuFallbackCount = 0;
   private hasGeneratedSinceLoad = false;
 
+  private generationTrace: GenerationTraceSnapshot = createInitialGenerationTrace();
+  private cancellationTraces: CancellationTraceEntry[] = [];
+
+  public setComputeMode(mode: NeuralComputeMode): void {
+    this.computeMode = mode;
+    savePersistedComputeMode(mode);
+  }
+
+  public getComputeMode(): NeuralComputeMode {
+    return this.computeMode;
+  }
+
   public setInstallDiagnostic(report: NeuralInstallationDiagnosticReport | null): void {
     this.lastInstallDiagnostic = report;
   }
@@ -68,6 +206,176 @@ export class NeuralDiagnosticsCollector {
 
   public setCapabilities(capabilities: DeviceCapabilitiesReport | null): void {
     this.capabilities = capabilities;
+  }
+
+  public beginGenerationTrace(params?: {
+    operationId?: string | null;
+    backend?: NeuralBackend | null;
+    fallbackAttempted?: boolean;
+    fallbackReason?: string | null;
+  }): void {
+    const reqPerf = Math.round(perfNowMs());
+    this.generationTrace = {
+      ...createInitialGenerationTrace(),
+      generationOperationId: params?.operationId ?? null,
+      generationRequestedAt: Date.now(),
+      generationRequestedPerfMs: reqPerf,
+      generationStage: 'ui-request-received',
+      lastCompletedStage: 'ui-request-received',
+      elapsedGenerationMs: 0,
+      backendUsed: params?.backend ?? this.activeBackend ?? null,
+      fallbackAttempted: Boolean(params?.fallbackAttempted),
+      fallbackReason: params?.fallbackReason ?? null,
+      stageTimestampsMs: {
+        'ui-request-received': reqPerf,
+      },
+    };
+  }
+
+  public recordGenerationStage(
+    stage: GenerationPipelineStage,
+    meta?: {
+      operationId?: string | null;
+      timestampMs?: number;
+      backend?: NeuralBackend | null;
+      tokenCount?: number;
+      fragmentCount?: number;
+      currentFragmentIndex?: number;
+      waveformSampleCount?: number;
+      audioContextState?: 'none' | 'suspended' | 'running' | 'closed';
+      audioOutcome?: AudioOutputOutcome;
+      workerError?: string | null;
+      timeoutReason?: string | null;
+      cancellationReason?: NeuralCancellationReason | null;
+      fallbackAttempted?: boolean;
+      fallbackReason?: string | null;
+    }
+  ): void {
+    if (
+      meta?.operationId &&
+      this.generationTrace.generationOperationId &&
+      meta.operationId !== this.generationTrace.generationOperationId
+    ) {
+      // Only update trace for the current operation unless setting a new operation
+      return;
+    }
+
+    const perfStamp =
+      typeof meta?.timestampMs === 'number' && Number.isFinite(meta.timestampMs)
+        ? Math.round(meta.timestampMs)
+        : Math.round(perfNowMs());
+
+    if (meta?.operationId && !this.generationTrace.generationOperationId) {
+      this.generationTrace.generationOperationId = meta.operationId;
+    }
+    if (this.generationTrace.generationRequestedAt === null) {
+      this.generationTrace.generationRequestedAt = Date.now();
+    }
+    if (this.generationTrace.generationRequestedPerfMs === null) {
+      this.generationTrace.generationRequestedPerfMs = perfStamp;
+    }
+
+    this.generationTrace.generationStage = stage;
+    if (stage !== 'cancelled' && stage !== 'error') {
+      this.generationTrace.lastCompletedStage = stage;
+    }
+    this.generationTrace.stageTimestampsMs[stage] = perfStamp;
+
+    if (this.generationTrace.generationRequestedPerfMs !== null) {
+      this.generationTrace.elapsedGenerationMs = Math.max(
+        0,
+        Math.round(perfNowMs() - this.generationTrace.generationRequestedPerfMs)
+      );
+    }
+
+    if (stage === 'worker-received' && this.generationTrace.workerReceivedAt === null) {
+      this.generationTrace.workerReceivedAt = Date.now();
+    }
+    if (stage === 'text-normalized' || stage === 'phonemized') {
+      this.generationTrace.phonemizationStarted = true;
+    }
+    if (stage === 'phonemized' || stage === 'tokenized') {
+      this.generationTrace.phonemizationStarted = true;
+      this.generationTrace.phonemizationCompleted = true;
+    }
+    if (stage === 'inference-started') {
+      this.generationTrace.inferenceStarted = true;
+    }
+    if (stage === 'inference-completed') {
+      this.generationTrace.inferenceStarted = true;
+      this.generationTrace.inferenceCompleted = true;
+    }
+    if (stage === 'waveform-extracted' || stage === 'buffer-validated') {
+      this.generationTrace.waveformProduced = true;
+    }
+    if (stage === 'buffer-transferred' || stage === 'result-received') {
+      this.generationTrace.waveformProduced = true;
+      this.generationTrace.bufferTransferred = true;
+    }
+    if (stage === 'playback-started') {
+      this.generationTrace.playbackStarted = true;
+      this.generationTrace.audioOutcome = 'playback-started';
+    }
+    if (stage === 'playback-ended') {
+      this.generationTrace.playbackStarted = true;
+      this.generationTrace.audioOutcome = 'playback-ended';
+    }
+
+    if (meta?.backend !== undefined) {
+      this.generationTrace.backendUsed = meta.backend;
+    }
+    if (typeof meta?.tokenCount === 'number' && meta.tokenCount >= 0) {
+      this.generationTrace.tokenCount = meta.tokenCount;
+    }
+    if (typeof meta?.fragmentCount === 'number' && meta.fragmentCount >= 0) {
+      this.generationTrace.fragmentCount = meta.fragmentCount;
+    }
+    if (typeof meta?.currentFragmentIndex === 'number' && meta.currentFragmentIndex >= 0) {
+      this.generationTrace.currentFragmentIndex = meta.currentFragmentIndex;
+    }
+    if (typeof meta?.waveformSampleCount === 'number' && meta.waveformSampleCount >= 0) {
+      this.generationTrace.waveformSampleCount = meta.waveformSampleCount;
+    }
+    if (meta?.audioContextState !== undefined) {
+      this.generationTrace.audioContextState = meta.audioContextState;
+    }
+    if (meta?.audioOutcome !== undefined) {
+      this.generationTrace.audioOutcome = meta.audioOutcome;
+    }
+    if (meta?.workerError !== undefined) {
+      this.generationTrace.workerError = meta.workerError;
+    }
+    if (meta?.timeoutReason !== undefined) {
+      this.generationTrace.timeoutReason = meta.timeoutReason;
+    }
+    if (meta?.cancellationReason !== undefined) {
+      this.generationTrace.cancellationReason = meta.cancellationReason;
+    }
+    if (meta?.fallbackAttempted !== undefined) {
+      this.generationTrace.fallbackAttempted = meta.fallbackAttempted;
+    }
+    if (meta?.fallbackReason !== undefined) {
+      this.generationTrace.fallbackReason = meta.fallbackReason;
+    }
+  }
+
+  public getGenerationTrace(): GenerationTraceSnapshot {
+    const isTerminal =
+      this.generationTrace.generationStage === 'idle' ||
+      this.generationTrace.generationStage === 'playback-ended' ||
+      this.generationTrace.generationStage === 'cancelled' ||
+      this.generationTrace.generationStage === 'error';
+
+    const elapsedGenerationMs =
+      !isTerminal && this.generationTrace.generationRequestedPerfMs !== null
+        ? Math.max(0, Math.round(perfNowMs() - this.generationTrace.generationRequestedPerfMs))
+        : this.generationTrace.elapsedGenerationMs;
+
+    return {
+      ...this.generationTrace,
+      elapsedGenerationMs,
+      stageTimestampsMs: { ...this.generationTrace.stageTimestampsMs },
+    };
   }
 
   public setModelState(params: {
@@ -128,8 +436,12 @@ export class NeuralDiagnosticsCollector {
     }
   }
 
-  public recordWebGpuFallback(): void {
+  public recordWebGpuFallback(reason?: string): void {
     this.webGpuFallbackCount += 1;
+    this.generationTrace.fallbackAttempted = true;
+    if (reason) {
+      this.generationTrace.fallbackReason = reason;
+    }
   }
 
   public recordGeneration(params: {
@@ -205,14 +517,78 @@ export class NeuralDiagnosticsCollector {
     } else {
       this.generationErrorCount += 1;
     }
+    if (error.code === 'worker-timeout') {
+      this.generationTrace.timeoutReason = error.cause || error.message;
+    }
+    if (
+      error.code === 'worker-error' ||
+      error.code === 'gpu-device-lost' ||
+      error.code === 'webgpu-failed' ||
+      error.code === 'generation-failed'
+    ) {
+      this.generationTrace.workerError = error.cause || error.message;
+    }
+    if (error.code === 'audio-blocked') {
+      this.generationTrace.audioOutcome = 'audio-blocked';
+    } else if (kind === 'generation' && error.code !== 'download-cancelled') {
+      this.generationTrace.audioOutcome = 'generation-failed';
+      this.generationTrace.generationStage = 'error';
+    }
   }
 
-  public recordCancellation(): void {
-    this.cancellationCount += 1;
+  public recordCancellation(detail?: {
+    operationId?: string | null;
+    reason?: NeuralCancellationReason;
+    stageReached?: GenerationPipelineStage;
+    elapsedMs?: number;
+    backend?: NeuralBackend | null;
+    origin?: string;
+  }): void {
+    const reason: NeuralCancellationReason = detail?.reason ?? 'unknown';
+    const isTechnicalFailure = reason === 'worker-timeout' || reason === 'worker-failure';
+
+    if (!isTechnicalFailure) {
+      this.cancellationCount += 1;
+    }
+
+    const entry: CancellationTraceEntry = {
+      operationId: detail?.operationId ?? this.generationTrace.generationOperationId,
+      reason,
+      stageReached: detail?.stageReached ?? this.generationTrace.lastCompletedStage,
+      elapsedMs:
+        typeof detail?.elapsedMs === 'number'
+          ? Math.max(0, Math.round(detail.elapsedMs))
+          : this.getGenerationTrace().elapsedGenerationMs ?? 0,
+      backend: detail?.backend !== undefined ? detail.backend : this.activeBackend,
+      origin: detail?.origin || 'unspecified',
+      timestampMs: Date.now(),
+    };
+
+    this.cancellationTraces.push(entry);
+    if (this.cancellationTraces.length > MAX_CANCELLATION_TRACES) {
+      this.cancellationTraces.shift();
+    }
+
+    if (
+      !detail?.operationId ||
+      !this.generationTrace.generationOperationId ||
+      detail.operationId === this.generationTrace.generationOperationId
+    ) {
+      this.generationTrace.cancellationReason = reason;
+      if (reason === 'worker-timeout') {
+        this.generationTrace.timeoutReason = detail?.origin || 'worker-timeout';
+      }
+      if (reason === 'worker-failure') {
+        this.generationTrace.workerError = detail?.origin || 'worker-failure';
+      }
+      this.generationTrace.elapsedGenerationMs = entry.elapsedMs;
+      this.generationTrace.generationStage = isTechnicalFailure ? 'error' : 'cancelled';
+    }
   }
 
   public getStatus(): {
     enabled: boolean;
+    computeMode: NeuralComputeMode;
     modelStatus: NeuralModelStatus;
     offlineStatus: NeuralOfflineStatus;
     activeBackend: NeuralBackend | null;
@@ -220,6 +596,7 @@ export class NeuralDiagnosticsCollector {
   } {
     return {
       enabled: isNeuralVoiceEnabled(),
+      computeMode: this.computeMode,
       modelStatus: this.modelStatus,
       offlineStatus: this.offlineStatus,
       activeBackend: this.activeBackend,
@@ -291,6 +668,7 @@ export class NeuralDiagnosticsCollector {
   public exportReport(): NeuralDiagnosticsSnapshot {
     return {
       enabled: isNeuralVoiceEnabled(),
+      computeMode: this.computeMode,
       modelStatus: this.modelStatus,
       offlineStatus: this.offlineStatus,
       activeBackend: this.activeBackend,
@@ -299,17 +677,25 @@ export class NeuralDiagnosticsCollector {
       benchmark: this.getBenchmarkResults(),
       recentSamples: [...this.samples],
       lastError: this.lastError ? { ...this.lastError } : null,
+      generationTrace: this.getGenerationTrace(),
+      cancellations: [...this.cancellationTraces],
     };
   }
 
   /**
    * Builds a strictly anonymized technical JSON report containing ONLY hardware,
-   * model version/quantization, latency, RTF, and error codes — never user text,
-   * PDF contents, passwords, API keys, or authentication tokens.
+   * model version/quantization, latency, RTF, pipeline stage trace, and error codes
+   * — never user text, PDF contents, passwords, API keys, or authentication tokens.
    */
   public buildAnonymizedTechnicalReport(): NeuralTechnicalReport {
     const modelInfo = this.getModelInfo();
     const metrics = this.getBenchmarkResults();
+    const trace = this.getGenerationTrace();
+    const lastCancellation =
+      this.cancellationTraces.length > 0
+        ? { ...this.cancellationTraces[this.cancellationTraces.length - 1] }
+        : null;
+
     const sanitizedCapabilities: DeviceCapabilitiesReport | null = this.capabilities
       ? {
           webAssembly: Boolean(this.capabilities.webAssembly),
@@ -361,6 +747,7 @@ export class NeuralDiagnosticsCollector {
       schemaVersion: 'holpdf-neural-report-v1',
       generatedAtIso: new Date().toISOString(),
       enabled: isNeuralVoiceEnabled(),
+      computeMode: this.computeMode,
       model: {
         modelId: modelInfo.modelId,
         version: KOKORO_V1_MANIFEST.version,
@@ -388,14 +775,41 @@ export class NeuralDiagnosticsCollector {
         initErrorCount: this.initErrorCount,
         generationErrorCount: this.generationErrorCount,
         cancellationCount: this.cancellationCount,
+        lastCancellation,
         lastError: this.lastError
           ? {
               code: this.lastError.code,
               message: this.lastError.message,
               recoverable: this.lastError.recoverable,
+              ...(this.lastError.cause ? { cause: this.lastError.cause } : {}),
             }
           : null,
       },
+      generationOperationId: trace.generationOperationId,
+      generationRequestedAt: trace.generationRequestedAt,
+      workerReceivedAt: trace.workerReceivedAt,
+      generationStage: trace.generationStage,
+      lastCompletedStage: trace.lastCompletedStage,
+      elapsedGenerationMs: trace.elapsedGenerationMs,
+      phonemizationStarted: trace.phonemizationStarted,
+      phonemizationCompleted: trace.phonemizationCompleted,
+      tokenCount: trace.tokenCount,
+      fragmentCount: trace.fragmentCount,
+      inferenceStarted: trace.inferenceStarted,
+      inferenceCompleted: trace.inferenceCompleted,
+      waveformProduced: trace.waveformProduced,
+      waveformSampleCount: trace.waveformSampleCount,
+      bufferTransferred: trace.bufferTransferred,
+      audioContextState: trace.audioContextState,
+      playbackStarted: trace.playbackStarted,
+      audioOutcome: trace.audioOutcome,
+      cancellationReason: trace.cancellationReason,
+      timeoutReason: trace.timeoutReason,
+      workerError: trace.workerError,
+      backendUsed: trace.backendUsed,
+      fallbackAttempted: trace.fallbackAttempted,
+      fallbackReason: trace.fallbackReason,
+      stageTimestampsMs: trace.stageTimestampsMs,
     };
   }
 
@@ -481,6 +895,8 @@ export class NeuralDiagnosticsCollector {
     this.hasGeneratedSinceLoad = false;
     this.lastError = null;
     this.lastInstallDiagnostic = null;
+    this.generationTrace = createInitialGenerationTrace();
+    this.cancellationTraces = [];
   }
 }
 
@@ -496,6 +912,7 @@ export function registerNeuralDiagnosticsHooks(): void {
     getCapabilities: () => neuralDiagnostics.getCapabilities(),
     getModelInfo: () => neuralDiagnostics.getModelInfo(),
     getBenchmarkResults: () => neuralDiagnostics.getBenchmarkResults(),
+    getGenerationTrace: () => neuralDiagnostics.getGenerationTrace(),
     exportReport: () => neuralDiagnostics.exportReport(),
     exportTechnicalReport: () => neuralDiagnostics.buildAnonymizedTechnicalReport(),
     exportInstallDiagnostic: () => neuralDiagnostics.buildInstallationDiagnosticReport(),

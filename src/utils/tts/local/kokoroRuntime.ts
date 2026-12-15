@@ -1,5 +1,6 @@
 import { detectDeviceCapabilities } from './deviceCapabilities';
 import {
+  DEFAULT_GENERATION_TIMEOUT_MS,
   DEFAULT_LOCAL_SPEED,
   isNeuralVoiceEnabled,
   MAX_LOCAL_SYNTHESIS_CHARS,
@@ -14,7 +15,11 @@ import {
 } from './neuralTextSplitter';
 import type {
   DeviceCapabilitiesReport,
+  DownloadProgressInfo,
+  GenerationPipelineStage,
   NeuralBackend,
+  NeuralCancellationReason,
+  NeuralComputeMode,
   NeuralErrorCode,
   NeuralErrorInfo,
   NeuralModelStatus,
@@ -63,11 +68,52 @@ export function clampNeuralSynthesisText(
   };
 }
 
+export function computeAdaptiveTimeoutMs(
+  charCount: number,
+  baseTimeoutMs: number = DEFAULT_GENERATION_TIMEOUT_MS,
+  measuredRtf: number | null = null
+): number {
+  const normalizedBase =
+    typeof baseTimeoutMs === 'number' && Number.isFinite(baseTimeoutMs) && baseTimeoutMs > 0
+      ? baseTimeoutMs
+      : DEFAULT_GENERATION_TIMEOUT_MS;
+  if (normalizedBase < 5000) {
+    // Allow fast deterministic timeouts in automated unit tests
+    return normalizedBase;
+  }
+  const safeChars = Math.max(1, charCount);
+  const estimatedAudioSec = Math.max(2, safeChars / 14);
+  const rtfFactor =
+    typeof measuredRtf === 'number' && Number.isFinite(measuredRtf) && measuredRtf > 0
+      ? Math.max(1.5, Math.min(8, measuredRtf * 3))
+      : 3.5;
+  const adaptiveMs = Math.round(estimatedAudioSec * rtfFactor * 1000) + 45000;
+  return Math.max(normalizedBase, Math.min(300000, adaptiveMs));
+}
+
+export interface BackendSwitchInspection {
+  targetMode: NeuralComputeMode;
+  targetBackend: NeuralBackend;
+  readyToUse: boolean;
+  missingArtifactIds: string[];
+  missingArtifactLabels: string[];
+  missingBytes: number;
+  commonArtifactsPreserved: boolean;
+}
+
 export interface KokoroRuntimeStateSnapshot {
   modelStatus: NeuralModelStatus;
+  computeMode: NeuralComputeMode;
   activeBackend: NeuralBackend | null;
   isWorkerActive: boolean;
   isGenerating: boolean;
+  isLoadingModel: boolean;
+  currentStage: GenerationPipelineStage;
+  elapsedMs: number | null;
+  fragmentIndex: number;
+  fragmentCount: number;
+  lastBackendFallbackReason: string | null;
+  preservedFailedText: string | null;
   capabilities: DeviceCapabilitiesReport | null;
   lastError: NeuralErrorInfo | null;
 }
@@ -76,21 +122,52 @@ interface PendingOp {
   resolve: (event: WorkerEvent) => void;
   reject: (err: NeuralErrorInfo) => void;
   timeoutId: ReturnType<typeof setTimeout> | null;
+  resetTimeout: () => void;
+}
+
+export interface KokoroRuntimeOptions {
+  generationTimeoutMs?: number;
+  loadTimeoutMs?: number;
+}
+
+function isWebGpuRecoverableErrorCode(code: NeuralErrorCode): boolean {
+  return (
+    code === 'webgpu-failed' ||
+    code === 'gpu-device-lost' ||
+    code === 'worker-timeout' ||
+    code === 'worker-error' ||
+    code === 'init-failed'
+  );
 }
 
 export class KokoroRuntimeController {
   private worker: NeuralWorkerLike | null = null;
   private capabilities: DeviceCapabilitiesReport | null = null;
   private modelStatus: NeuralModelStatus = 'not-downloaded';
+  private computeMode: NeuralComputeMode = neuralDiagnostics.getComputeMode();
   private activeBackend: NeuralBackend | null = null;
   private isGeneratingFlag = false;
+  private isPreparingGeneration = false;
+  private abortPrepareRequested = false;
   private lastError: NeuralErrorInfo | null = null;
 
+  private currentStage: GenerationPipelineStage = 'idle';
+  private fragmentIndex = 0;
+  private fragmentCount = 0;
+  private lastBackendFallbackReason: string | null = null;
+  private preservedFailedText: string | null = null;
+
   private opCounter = 0;
+  private currentLoadOpId: string | null = null;
   private currentGenerationOpId: string | null = null;
-  private loadPromise: Promise<{ ok: true; backend: NeuralBackend } | { ok: false; error: NeuralErrorInfo }> | null = null;
+  private loadPromise: Promise<
+    { ok: true; backend: NeuralBackend } | { ok: false; error: NeuralErrorInfo }
+  > | null = null;
   private pendingOps = new Map<string, PendingOp>();
   private listeners = new Set<(snap: KokoroRuntimeStateSnapshot) => void>();
+
+  private generationTimeoutMs: number;
+  private loadTimeoutMs: number;
 
   constructor(
     private modelManager: NeuralModelManager = neuralModelManager,
@@ -101,8 +178,12 @@ export class KokoroRuntimeController {
       detectDeviceCapabilities({
         probeWebGpuAdapter: true,
         disableWebGpu: options?.disableWebGpu,
-      })
-  ) {}
+      }),
+    options?: KokoroRuntimeOptions
+  ) {
+    this.generationTimeoutMs = options?.generationTimeoutMs ?? DEFAULT_GENERATION_TIMEOUT_MS;
+    this.loadTimeoutMs = options?.loadTimeoutMs ?? 120000;
+  }
 
   public subscribe(listener: (snap: KokoroRuntimeStateSnapshot) => void): () => void {
     this.listeners.add(listener);
@@ -113,11 +194,23 @@ export class KokoroRuntimeController {
   }
 
   public getSnapshot(): KokoroRuntimeStateSnapshot {
+    const trace = neuralDiagnostics.getGenerationTrace();
     return {
       modelStatus: this.modelStatus,
+      computeMode: this.computeMode,
       activeBackend: this.activeBackend,
       isWorkerActive: Boolean(this.worker),
       isGenerating: this.isGeneratingFlag,
+      isLoadingModel: Boolean(this.loadPromise),
+      currentStage: this.currentStage,
+      elapsedMs:
+        this.isGeneratingFlag || this.isPreparingGeneration || Boolean(this.loadPromise)
+          ? trace.elapsedGenerationMs
+          : null,
+      fragmentIndex: this.fragmentIndex,
+      fragmentCount: this.fragmentCount,
+      lastBackendFallbackReason: this.lastBackendFallbackReason,
+      preservedFailedText: this.preservedFailedText,
       capabilities: this.capabilities,
       lastError: this.lastError,
     };
@@ -139,17 +232,123 @@ export class KokoroRuntimeController {
     return `${prefix}-${Date.now()}-${this.opCounter}`;
   }
 
-  public async refreshCapabilities(options?: { disableWebGpu?: boolean }): Promise<DeviceCapabilitiesReport> {
+  public getComputeMode(): NeuralComputeMode {
+    return this.computeMode;
+  }
+
+  public setComputeMode(mode: NeuralComputeMode): void {
+    this.computeMode = mode;
+    neuralDiagnostics.setComputeMode(mode);
+    this.notify();
+  }
+
+  private resolveTargetBackend(
+    caps: DeviceCapabilitiesReport,
+    explicitPreferred?: NeuralBackend
+  ): NeuralBackend {
+    if (explicitPreferred && explicitPreferred !== 'unavailable') {
+      return explicitPreferred;
+    }
+    if (this.computeMode === 'wasm') {
+      return 'wasm';
+    }
+    if (this.computeMode === 'webgpu') {
+      return 'webgpu';
+    }
+    return caps.recommendedBackend === 'unavailable' ? 'wasm' : caps.recommendedBackend;
+  }
+
+  public async inspectBackendSwitch(targetMode: NeuralComputeMode): Promise<BackendSwitchInspection> {
+    const caps = this.capabilities ?? (await this.refreshCapabilities());
+    const targetBackend: NeuralBackend =
+      targetMode === 'wasm'
+        ? 'wasm'
+        : targetMode === 'webgpu'
+        ? 'webgpu'
+        : caps.recommendedBackend === 'unavailable'
+        ? 'wasm'
+        : caps.recommendedBackend;
+
+    const inspection = await this.modelManager.inspectStoredModel(targetBackend, { silent: true });
+    const missingEntries = inspection.entries.filter((e) => e.status !== 'valid');
+    const missingBytes = missingEntries.reduce(
+      (sum, entry) => sum + (entry.expectedBytes ?? 0),
+      0
+    );
+
+    return {
+      targetMode,
+      targetBackend,
+      readyToUse: inspection.status === 'downloaded',
+      missingArtifactIds: inspection.missingArtifactIds,
+      missingArtifactLabels: missingEntries.map((e) => e.label),
+      missingBytes,
+      commonArtifactsPreserved: inspection.commonArtifactsAllValid,
+    };
+  }
+
+  public async downloadMissingBackendArtifacts(
+    backend: 'webgpu' | 'wasm',
+    onProgress?: (progress: DownloadProgressInfo) => void
+  ): Promise<{ ok: true } | { ok: false; error: NeuralErrorInfo }> {
+    const res = await this.modelManager.downloadModel({
+      consentGranted: true,
+      backend,
+      repairMode: true,
+      onProgress,
+    });
+    if (res.ok === false) {
+      this.lastError = res.error;
+      this.notify();
+      return { ok: false, error: res.error };
+    }
+    this.modelStatus = 'downloaded';
+    this.lastError = null;
+    this.notify();
+    return { ok: true };
+  }
+
+  public async switchComputeMode(
+    targetMode: NeuralComputeMode,
+    options?: { resetSession?: boolean }
+  ): Promise<BackendSwitchInspection> {
+    if (this.currentGenerationOpId) {
+      this.cancelActiveGeneration('backend-change', 'KokoroRuntimeController.switchComputeMode');
+    }
+
+    this.setComputeMode(targetMode);
+    const inspection = await this.inspectBackendSwitch(targetMode);
+
+    if (
+      options?.resetSession !== false &&
+      this.activeBackend &&
+      this.activeBackend !== inspection.targetBackend
+    ) {
+      this.activeBackend = null;
+      this.modelStatus = inspection.readyToUse ? 'downloaded' : this.modelStatus;
+      neuralDiagnostics.setModelState({
+        status: this.modelStatus,
+        backend: null,
+      });
+    }
+
+    this.notify();
+    return inspection;
+  }
+
+  public async refreshCapabilities(options?: {
+    disableWebGpu?: boolean;
+  }): Promise<DeviceCapabilitiesReport> {
     const caps = await this.detectCapabilitiesFn({
       disableWebGpu: options?.disableWebGpu,
     });
     this.capabilities = caps;
     neuralDiagnostics.setCapabilities(caps);
 
-    const defaultBackend =
-      caps.recommendedBackend === 'unavailable' ? 'wasm' : caps.recommendedBackend;
+    const defaultBackend = this.resolveTargetBackend(caps);
     let inspection = await this.modelManager.inspectStoredModel(defaultBackend);
     if (
+      this.computeMode === 'auto' &&
       inspection.status !== 'downloaded' &&
       defaultBackend === 'webgpu' &&
       inspection.metadata?.backend === 'wasm'
@@ -180,6 +379,7 @@ export class KokoroRuntimeController {
         {
           canRetry: true,
           canDeleteModel: true,
+          canFallbackToWasm: this.activeBackend === 'webgpu',
           cause: errEvent?.message || 'Worker error',
         }
       );
@@ -189,7 +389,10 @@ export class KokoroRuntimeController {
       const err = createNeuralError(
         'worker-error',
         'Communication interrompue avec le worker vocal local.',
-        { canRetry: true }
+        {
+          canRetry: true,
+          canFallbackToWasm: this.activeBackend === 'webgpu',
+        }
       );
       this.handleWorkerFailure(err);
     };
@@ -199,7 +402,26 @@ export class KokoroRuntimeController {
     return worker;
   }
 
+  private terminateWorkerInstance(reason?: string): void {
+    const worker = this.worker;
+    this.worker = null;
+    if (worker) {
+      try {
+        worker.terminate();
+      } catch {
+        // Ignore worker termination errors
+      }
+    }
+    if (reason) {
+      this.activeBackend = null;
+    }
+  }
+
   private handleWorkerFailure(err: NeuralErrorInfo): void {
+    const activeOp = this.currentGenerationOpId;
+    const failedBackend = this.activeBackend;
+    const stageAtFailure = this.currentStage;
+
     const pendingEntries = Array.from(this.pendingOps.values());
     this.pendingOps.clear();
 
@@ -208,23 +430,28 @@ export class KokoroRuntimeController {
       pending.reject(err);
     }
 
+    if (activeOp) {
+      neuralDiagnostics.recordCancellation({
+        operationId: activeOp,
+        reason: 'worker-failure',
+        stageReached: stageAtFailure,
+        backend: failedBackend,
+        origin: err.cause || err.message,
+      });
+    }
+
     this.isGeneratingFlag = false;
     this.currentGenerationOpId = null;
+    this.currentLoadOpId = null;
     this.loadPromise = null;
     this.activeBackend = null;
+    this.currentStage = 'error';
     this.modelStatus = 'error';
     this.lastError = err;
     neuralDiagnostics.recordError(err, 'generation');
     neuralDiagnostics.setModelState({ status: 'error', backend: null });
 
-    if (this.worker) {
-      try {
-        this.worker.terminate();
-      } catch {
-        // ignore
-      }
-      this.worker = null;
-    }
+    this.terminateWorkerInstance(err.cause);
     this.notify();
   }
 
@@ -232,6 +459,50 @@ export class KokoroRuntimeController {
     if (!event || !event.operationId) return;
 
     if (event.type === 'GENERATION_STARTED') {
+      return;
+    }
+
+    if (event.type === 'GENERATION_STAGE') {
+      const payload = event.payload || {};
+      const stage =
+        typeof payload.stage === 'string'
+          ? (payload.stage as GenerationPipelineStage)
+          : null;
+      if (stage && (!this.currentGenerationOpId || event.operationId === this.currentGenerationOpId)) {
+        this.currentStage = stage;
+        if (typeof payload.currentFragmentIndex === 'number') {
+          this.fragmentIndex = payload.currentFragmentIndex;
+        }
+        if (typeof payload.fragmentCount === 'number') {
+          this.fragmentCount = payload.fragmentCount;
+        }
+        neuralDiagnostics.recordGenerationStage(stage, {
+          operationId: event.operationId,
+          timestampMs:
+            typeof payload.timestampMs === 'number' ? payload.timestampMs : undefined,
+          backend:
+            payload.backend === 'webgpu' || payload.backend === 'wasm'
+              ? (payload.backend as NeuralBackend)
+              : this.activeBackend,
+          tokenCount: typeof payload.tokenCount === 'number' ? payload.tokenCount : undefined,
+          fragmentCount:
+            typeof payload.fragmentCount === 'number' ? payload.fragmentCount : undefined,
+          currentFragmentIndex:
+            typeof payload.currentFragmentIndex === 'number'
+              ? payload.currentFragmentIndex
+              : undefined,
+          waveformSampleCount:
+            typeof payload.waveformSampleCount === 'number'
+              ? payload.waveformSampleCount
+              : undefined,
+        });
+
+        const pendingStageOp = this.pendingOps.get(event.operationId);
+        if (pendingStageOp) {
+          pendingStageOp.resetTimeout();
+        }
+        this.notify();
+      }
       return;
     }
 
@@ -260,6 +531,10 @@ export class KokoroRuntimeController {
       const err = createNeuralError(code, msg, {
         canRetry: true,
         canDeleteModel: code === 'missing-resource' || code === 'invalid-model',
+        canFallbackToWasm:
+          code === 'webgpu-failed' ||
+          code === 'gpu-device-lost' ||
+          this.activeBackend === 'webgpu',
         cause: typeof payload.cause === 'string' ? payload.cause : undefined,
       });
       pending.reject(err);
@@ -271,28 +546,44 @@ export class KokoroRuntimeController {
 
   private sendCommand(
     command: WorkerCommand,
-    timeoutMs: number = 90000
+    timeoutMs: number = DEFAULT_GENERATION_TIMEOUT_MS
   ): Promise<WorkerEvent> {
     const worker = this.ensureWorker();
     return new Promise((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (this.pendingOps.has(command.operationId)) {
-          this.pendingOps.delete(command.operationId);
-          reject(
-            createNeuralError(
-              'generation-failed',
-              'Le moteur vocal local a dépassé le délai maximal de réponse.',
-              { canRetry: true }
-            )
-          );
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+      const scheduleTimeout = () => {
+        if (timeoutId) clearTimeout(timeoutId);
+        timeoutId = setTimeout(() => {
+          if (this.pendingOps.has(command.operationId)) {
+            this.pendingOps.delete(command.operationId);
+            const stageLabel = this.currentStage !== 'idle' ? ` (étape : ${this.currentStage})` : '';
+            reject(
+              createNeuralError(
+                'worker-timeout',
+                `Le moteur vocal local a dépassé le délai maximal de réponse${stageLabel}.`,
+                {
+                  canRetry: true,
+                  canFallbackToWasm: this.activeBackend === 'webgpu',
+                  cause: `WORKER_TIMEOUT:${command.type}:${this.currentStage}`,
+                }
+              )
+            );
+          }
+        }, timeoutMs);
+        const existing = this.pendingOps.get(command.operationId);
+        if (existing) {
+          existing.timeoutId = timeoutId;
         }
-      }, timeoutMs);
+      };
 
       this.pendingOps.set(command.operationId, {
         resolve,
         reject,
-        timeoutId,
+        timeoutId: null,
+        resetTimeout: scheduleTimeout,
       });
+      scheduleTimeout();
 
       try {
         worker.postMessage(command);
@@ -327,11 +618,22 @@ export class KokoroRuntimeController {
       return { ok: false, error: err };
     }
 
+    const explicitBackendMatchesActive =
+      !options?.preferredBackend ||
+      options.preferredBackend === 'unavailable' ||
+      options.preferredBackend === this.activeBackend;
+    const modeMatchesActive =
+      options?.preferredBackend !== undefined ||
+      this.computeMode === 'auto' ||
+      this.computeMode === this.activeBackend;
+
     if (
       !options?.forceReload &&
       this.modelStatus === 'ready' &&
       this.activeBackend &&
-      this.worker
+      this.worker &&
+      explicitBackendMatchesActive &&
+      modeMatchesActive
     ) {
       return { ok: true, backend: this.activeBackend };
     }
@@ -356,14 +658,28 @@ export class KokoroRuntimeController {
         return { ok: false as const, error: err };
       }
 
-      let targetBackend =
-        options?.preferredBackend && options.preferredBackend !== 'unavailable'
-          ? options.preferredBackend
-          : caps.recommendedBackend;
+      let targetBackend = this.resolveTargetBackend(caps, options?.preferredBackend);
+
+      if (targetBackend === 'webgpu' && (!caps.webGpu || caps.webGpuAdapterAvailable === false)) {
+        if (this.computeMode === 'webgpu' || options?.preferredBackend === 'webgpu') {
+          const err = createNeuralError(
+            'webgpu-failed',
+            'WebGPU est indisponible ou sans adaptateur compatible sur cet appareil.',
+            { canFallbackToWasm: true, canRetry: false, cause: 'WEBGPU_ADAPTER_UNAVAILABLE' }
+          );
+          this.modelStatus = 'downloaded';
+          this.lastError = err;
+          neuralDiagnostics.recordError(err, 'init');
+          this.notify();
+          return { ok: false as const, error: err };
+        }
+        targetBackend = 'wasm';
+      }
 
       let inspection = await this.modelManager.inspectStoredModel(targetBackend);
       if (
         !options?.preferredBackend &&
+        this.computeMode === 'auto' &&
         inspection.status !== 'downloaded' &&
         targetBackend === 'webgpu' &&
         inspection.metadata?.backend === 'wasm'
@@ -380,12 +696,15 @@ export class KokoroRuntimeController {
           inspection.status === 'incomplete' ? 'invalid-model' : 'missing-resource',
           inspection.status === 'incomplete'
             ? 'Le modèle local est incomplet ou obsolète. Vous pouvez réparer l’installation sans tout supprimer.'
+            : targetBackend === 'wasm'
+            ? 'Les fichiers du moteur WebAssembly ne sont pas encore installés localement (~14,2 Mo).'
             : 'Téléchargez le modèle local avant de démarrer la synthèse vocale.',
           {
             canDeleteModel: inspection.status === 'incomplete',
             canRepair: inspection.status === 'incomplete',
             canFallbackToWasm:
-              inspection.status === 'incomplete' && targetBackend === 'webgpu',
+              (inspection.status === 'incomplete' || inspection.status === 'not-downloaded') &&
+              targetBackend === 'webgpu',
           }
         );
         this.modelStatus = inspection.status;
@@ -400,18 +719,23 @@ export class KokoroRuntimeController {
       neuralDiagnostics.setModelState({ status: 'loading' });
       this.notify();
 
+      const loadOpId = this.nextOperationId('load');
+      this.currentLoadOpId = loadOpId;
+
       try {
-        const opId = this.nextOperationId('load');
         const evt = await this.sendCommand(
           {
             type: 'LOAD_MODEL',
-            operationId: opId,
+            operationId: loadOpId,
             payload: {
               backend: targetBackend,
-              forceReload: Boolean(options?.forceReload),
+              forceReload: Boolean(
+                options?.forceReload ||
+                  (this.activeBackend && this.activeBackend !== targetBackend)
+              ),
             },
           },
-          120000
+          this.loadTimeoutMs
         );
 
         if (evt.type === 'CANCELLED') {
@@ -433,7 +757,8 @@ export class KokoroRuntimeController {
           typeof evt.payload?.loadMs === 'number' ? evt.payload.loadMs : 0;
 
         if (evt.payload?.fallbackUsed) {
-          neuralDiagnostics.recordWebGpuFallback();
+          neuralDiagnostics.recordWebGpuFallback('worker-load-fallback');
+          this.lastBackendFallbackReason = 'worker-load-fallback';
         }
 
         this.activeBackend = resolvedBackend;
@@ -454,6 +779,57 @@ export class KokoroRuntimeController {
             ? (err as NeuralErrorInfo)
             : createNeuralError('init-failed', 'Échec du chargement du modèle local.');
 
+        if (neuralErr.code === 'worker-timeout' || neuralErr.code === 'gpu-device-lost') {
+          this.terminateWorkerInstance(neuralErr.cause);
+        }
+
+        // Single automatic fallback from WebGPU load failure to cached WASM when computeMode is auto
+        if (
+          this.computeMode === 'auto' &&
+          !options?.preferredBackend &&
+          targetBackend === 'webgpu' &&
+          isWebGpuRecoverableErrorCode(neuralErr.code)
+        ) {
+          const wasmCheck = await this.modelManager.inspectStoredModel('wasm', { silent: true });
+          if (wasmCheck.status === 'downloaded') {
+            const reason = `webgpu-load-failed:${neuralErr.code}`;
+            neuralDiagnostics.recordWebGpuFallback(reason);
+            this.lastBackendFallbackReason = reason;
+            this.terminateWorkerInstance(reason);
+            try {
+              const fallbackOpId = this.nextOperationId('load');
+              this.currentLoadOpId = fallbackOpId;
+              const wasmEvt = await this.sendCommand(
+                {
+                  type: 'LOAD_MODEL',
+                  operationId: fallbackOpId,
+                  payload: { backend: 'wasm', forceReload: true },
+                },
+                this.loadTimeoutMs
+              );
+              const wasmMs =
+                typeof wasmEvt.payload?.loadMs === 'number' ? wasmEvt.payload.loadMs : 0;
+              this.activeBackend = 'wasm';
+              this.modelStatus = 'ready';
+              this.lastError = null;
+              neuralDiagnostics.recordModelLoaded(wasmMs, 'wasm', {
+                threadCount:
+                  typeof wasmEvt.payload?.threadCount === 'number'
+                    ? wasmEvt.payload.threadCount
+                    : 1,
+                wasmSimd:
+                  typeof wasmEvt.payload?.wasmSimd === 'boolean'
+                    ? wasmEvt.payload.wasmSimd
+                    : true,
+              });
+              this.notify();
+              return { ok: true as const, backend: 'wasm' as NeuralBackend };
+            } catch {
+              // Fall through to structured error
+            }
+          }
+        }
+
         this.modelStatus = 'error';
         this.activeBackend = null;
         this.lastError = neuralErr;
@@ -462,6 +838,7 @@ export class KokoroRuntimeController {
         this.notify();
         return { ok: false as const, error: neuralErr };
       } finally {
+        this.currentLoadOpId = null;
         this.loadPromise = null;
       }
     })();
@@ -476,6 +853,8 @@ export class KokoroRuntimeController {
     extractLabel?: string;
     preferredBackend?: NeuralBackend;
     forceBackendReload?: boolean;
+    rejectIfConcurrent?: boolean;
+    fallbackToWasmOnFailure?: boolean;
   }): Promise<NeuralSynthesisResult> {
     if (!isNeuralVoiceEnabled()) {
       const err = createNeuralError(
@@ -498,16 +877,92 @@ export class KokoroRuntimeController {
       throw err;
     }
 
-    // Cancel any previous in-flight generation before starting a new one
-    if (this.currentGenerationOpId) {
-      this.cancelActiveGeneration();
+    // Reject concurrent requests while loading model or preparing generation
+    if (this.loadPromise !== null || this.isPreparingGeneration) {
+      const busyErr = createNeuralError(
+        'generation-in-progress',
+        'Le modèle local ou une synthèse précédente est déjà en cours. Patientez ou annulez d’abord.',
+        { canRetry: true }
+      );
+      this.lastError = busyErr;
+      this.notify();
+      throw busyErr;
     }
 
-    const loaded = await this.ensureModelLoaded({
-      preferredBackend: params.preferredBackend,
-      forceReload: params.forceBackendReload,
-    });
+    if (this.currentGenerationOpId) {
+      if (params.rejectIfConcurrent) {
+        const busyErr = createNeuralError(
+          'generation-in-progress',
+          'Une génération vocale est déjà en cours. Patientez ou annulez d’abord.',
+          { canRetry: true }
+        );
+        this.lastError = busyErr;
+        this.notify();
+        throw busyErr;
+      }
+      this.cancelActiveGeneration('generation-replaced', 'KokoroRuntimeController.generate');
+    }
+
+    this.preservedFailedText = fullText;
+    return this.executeGenerateAttempt(fullText, params, false, null);
+  }
+
+  private async executeGenerateAttempt(
+    fullText: string,
+    params: {
+      speed?: number;
+      voiceId?: string;
+      extractLabel?: string;
+      preferredBackend?: NeuralBackend;
+      forceBackendReload?: boolean;
+      fallbackToWasmOnFailure?: boolean;
+    },
+    fallbackAttempted: boolean,
+    fallbackReason: string | null
+  ): Promise<NeuralSynthesisResult> {
+    this.isPreparingGeneration = true;
+    this.abortPrepareRequested = false;
+    this.currentStage = 'ui-request-received';
+    this.fragmentIndex = 0;
+    this.fragmentCount = 0;
+
+    if (!fallbackAttempted) {
+      neuralDiagnostics.beginGenerationTrace({
+        backend: params.preferredBackend ?? this.activeBackend,
+        fallbackAttempted: false,
+        fallbackReason: null,
+      });
+    } else {
+      neuralDiagnostics.recordGenerationStage('ui-request-received', {
+        backend: 'wasm',
+        fallbackAttempted: true,
+        fallbackReason,
+      });
+    }
+    this.notify();
+
+    let loaded:
+      | { ok: true; backend: NeuralBackend }
+      | { ok: false; error: NeuralErrorInfo };
+    try {
+      loaded = await this.ensureModelLoaded({
+        preferredBackend: params.preferredBackend,
+        forceReload: params.forceBackendReload || fallbackAttempted,
+      });
+    } finally {
+      this.isPreparingGeneration = false;
+    }
+
+    if (this.abortPrepareRequested) {
+      this.abortPrepareRequested = false;
+      this.currentStage = 'cancelled';
+      this.notify();
+      throw createNeuralError('download-cancelled', 'Génération vocale annulée.');
+    }
+
     if (loaded.ok === false) {
+      this.currentStage = 'error';
+      this.notify();
       throw loaded.error;
     }
 
@@ -515,13 +970,41 @@ export class KokoroRuntimeController {
     this.currentGenerationOpId = opId;
     this.isGeneratingFlag = true;
     this.lastError = null;
+    this.currentStage = 'operation-id-assigned';
+    neuralDiagnostics.recordGenerationStage('operation-id-assigned', {
+      operationId: opId,
+      backend: loaded.backend,
+      fallbackAttempted,
+      fallbackReason,
+    });
     this.notify();
 
     try {
+      this.ensureWorker();
+      this.currentStage = 'worker-ready';
+      neuralDiagnostics.recordGenerationStage('worker-ready', {
+        operationId: opId,
+        backend: loaded.backend,
+      });
+
       const speed =
         typeof params.speed === 'number' && Number.isFinite(params.speed)
           ? params.speed
           : DEFAULT_LOCAL_SPEED;
+
+      const measuredRtf = neuralDiagnostics.getBenchmarkResults().medianRtf;
+      const timeoutMs = computeAdaptiveTimeoutMs(
+        fullText.length,
+        this.generationTimeoutMs,
+        measuredRtf
+      );
+
+      this.currentStage = 'generate-dispatched';
+      neuralDiagnostics.recordGenerationStage('generate-dispatched', {
+        operationId: opId,
+        backend: loaded.backend,
+      });
+      this.notify();
 
       const evt = await this.sendCommand(
         {
@@ -533,7 +1016,7 @@ export class KokoroRuntimeController {
             voiceId: params.voiceId || NEURAL_ACTIVE_VOICE_ID,
           },
         },
-        180000
+        timeoutMs
       );
 
       // Ignore stale result if a newer generation or cancel occurred
@@ -558,10 +1041,7 @@ export class KokoroRuntimeController {
 
       const samplesBuffer = payload.samplesBuffer as ArrayBuffer | undefined;
       if (!(samplesBuffer instanceof ArrayBuffer) || samplesBuffer.byteLength === 0) {
-        throw createNeuralError(
-          'invalid-audio',
-          'Audio généré manquant ou vide.'
-        );
+        throw createNeuralError('invalid-audio', 'Audio généré manquant ou vide.');
       }
 
       const samples = new Float32Array(samplesBuffer);
@@ -607,6 +1087,18 @@ export class KokoroRuntimeController {
           ? (payload.backend as NeuralBackend)
           : loaded.backend;
 
+      this.currentStage = 'result-received';
+      neuralDiagnostics.recordGenerationStage('result-received', {
+        operationId: opId,
+        backend,
+        tokenCount,
+        fragmentCount,
+        waveformSampleCount: samples.length,
+        audioOutcome: 'audio-generated',
+        fallbackAttempted,
+        fallbackReason,
+      });
+
       neuralDiagnostics.recordGeneration({
         extractLabel: params.extractLabel || 'Personnalisé',
         voiceId: NEURAL_ACTIVE_VOICE_ID,
@@ -626,6 +1118,7 @@ export class KokoroRuntimeController {
 
       this.isGeneratingFlag = false;
       this.currentGenerationOpId = null;
+      this.preservedFailedText = null;
       this.notify();
 
       return {
@@ -648,6 +1141,8 @@ export class KokoroRuntimeController {
         threadCount,
         wasmSimd,
         chunksMeta,
+        fallbackAttempted,
+        fallbackReason,
       };
     } catch (err: unknown) {
       const neuralErr =
@@ -655,26 +1150,150 @@ export class KokoroRuntimeController {
           ? (err as NeuralErrorInfo)
           : createNeuralError('generation-failed', 'La génération audio locale a échoué.');
 
+      const wasTimeout = neuralErr.code === 'worker-timeout';
+      const wasGpuLost = neuralErr.code === 'gpu-device-lost';
+      const wasWebGpuErr = neuralErr.code === 'webgpu-failed';
+
+      if (wasTimeout) {
+        // Record technical failure in trace without incrementing voluntary cancellationCount
+        neuralDiagnostics.recordCancellation({
+          operationId: opId,
+          reason: 'worker-timeout',
+          stageReached: this.currentStage,
+          backend: loaded.backend,
+          origin: neuralErr.cause || 'worker-timeout',
+        });
+        this.terminateWorkerInstance(neuralErr.cause || 'worker-timeout');
+        this.modelStatus = 'downloaded';
+        neuralDiagnostics.setModelState({ status: 'downloaded', backend: null });
+      } else if (wasGpuLost || wasWebGpuErr) {
+        neuralDiagnostics.recordCancellation({
+          operationId: opId,
+          reason: 'worker-failure',
+          stageReached: this.currentStage,
+          backend: loaded.backend,
+          origin: neuralErr.cause || neuralErr.code,
+        });
+        this.terminateWorkerInstance(neuralErr.cause || neuralErr.code);
+        this.modelStatus = 'downloaded';
+        neuralDiagnostics.setModelState({ status: 'downloaded', backend: null });
+      }
+
       if (opId === this.currentGenerationOpId) {
         this.isGeneratingFlag = false;
         this.currentGenerationOpId = null;
-        this.lastError = neuralErr;
-        if (neuralErr.code !== 'download-cancelled') {
-          neuralDiagnostics.recordError(neuralErr, 'generation');
-        }
-        this.notify();
       }
+
+      const allowAutoFallback =
+        params.fallbackToWasmOnFailure !== undefined
+          ? params.fallbackToWasmOnFailure
+          : this.computeMode === 'auto';
+
+      const canAttemptAutoWasmFallback =
+        !fallbackAttempted &&
+        allowAutoFallback &&
+        loaded.backend === 'webgpu' &&
+        isWebGpuRecoverableErrorCode(neuralErr.code);
+
+      if (canAttemptAutoWasmFallback) {
+        const wasmInspection = await this.modelManager.inspectStoredModel('wasm', {
+          silent: true,
+        });
+        const reason = `webgpu-generation-failed:${neuralErr.code}:${this.currentStage}`;
+        if (wasmInspection.status === 'downloaded') {
+          neuralDiagnostics.recordWebGpuFallback(reason);
+          this.lastBackendFallbackReason = reason;
+          this.terminateWorkerInstance(reason);
+          this.modelStatus = 'downloaded';
+          this.notify();
+
+          return this.executeGenerateAttempt(
+            fullText,
+            {
+              ...params,
+              preferredBackend: 'wasm',
+              forceBackendReload: true,
+            },
+            true,
+            reason
+          );
+        }
+
+        const missingWasmErr = createNeuralError(
+          neuralErr.code,
+          `${neuralErr.message} Les fichiers WebAssembly ne sont pas encore en cache (~14,2 Mo) : cliquez sur « Essayer avec WebAssembly » sans perdre votre texte.`,
+          {
+            canRetry: true,
+            canFallbackToWasm: true,
+            canFallbackToStandard: false,
+            cause: neuralErr.cause || reason,
+          }
+        );
+        this.currentStage = 'error';
+        this.lastError = missingWasmErr;
+        neuralDiagnostics.recordError(missingWasmErr, 'generation');
+        this.notify();
+        throw missingWasmErr;
+      }
+
+      if (neuralErr.code !== 'download-cancelled') {
+        this.currentStage = 'error';
+        this.lastError = neuralErr;
+        neuralDiagnostics.recordError(neuralErr, 'generation');
+      } else {
+        this.currentStage = 'cancelled';
+        this.lastError = neuralErr;
+      }
+      this.notify();
       throw neuralErr;
     }
   }
 
-  public cancelActiveGeneration(): boolean {
+  public cancelActiveGeneration(
+    reason: NeuralCancellationReason = 'user-cancel',
+    origin: string = 'runtime'
+  ): boolean {
+    if (!this.currentGenerationOpId && this.isPreparingGeneration) {
+      this.abortPrepareRequested = true;
+      neuralDiagnostics.recordCancellation({
+        operationId: this.currentLoadOpId,
+        reason,
+        stageReached: this.currentStage,
+        backend: this.activeBackend,
+        origin,
+      });
+      if (this.currentLoadOpId) {
+        const pendingLoad = this.pendingOps.get(this.currentLoadOpId);
+        if (pendingLoad) {
+          if (pendingLoad.timeoutId) clearTimeout(pendingLoad.timeoutId);
+          this.pendingOps.delete(this.currentLoadOpId);
+          pendingLoad.reject(
+            createNeuralError('download-cancelled', 'Chargement du modèle annulé.')
+          );
+        }
+      }
+      this.currentStage = 'cancelled';
+      this.notify();
+      return true;
+    }
+
     const activeOpId = this.currentGenerationOpId;
     if (!activeOpId) return false;
 
+    const stageBeforeCancel = this.currentStage;
+    const backendBeforeCancel = this.activeBackend;
+
+    neuralDiagnostics.recordCancellation({
+      operationId: activeOpId,
+      reason,
+      stageReached: stageBeforeCancel,
+      backend: backendBeforeCancel,
+      origin,
+    });
+
     this.currentGenerationOpId = null;
     this.isGeneratingFlag = false;
-    neuralDiagnostics.recordCancellation();
+    this.currentStage = 'cancelled';
 
     const pending = this.pendingOps.get(activeOpId);
     if (pending) {
@@ -685,7 +1304,16 @@ export class KokoroRuntimeController {
       );
     }
 
-    if (this.worker) {
+    const shouldTerminateBlockedWorker =
+      reason !== 'generation-replaced' &&
+      stageBeforeCancel === 'inference-started' &&
+      backendBeforeCancel === 'webgpu';
+
+    if (shouldTerminateBlockedWorker) {
+      this.terminateWorkerInstance(`cancelled-at-${stageBeforeCancel}`);
+      this.modelStatus = 'downloaded';
+      neuralDiagnostics.setModelState({ status: 'downloaded', backend: null });
+    } else if (this.worker) {
       try {
         this.worker.postMessage({
           type: 'CANCEL',
@@ -702,13 +1330,16 @@ export class KokoroRuntimeController {
   }
 
   public async dispose(): Promise<void> {
-    this.cancelActiveGeneration();
+    this.cancelActiveGeneration('runtime-dispose', 'KokoroRuntimeController.dispose');
 
     const worker = this.worker;
     this.worker = null;
     this.activeBackend = null;
     this.loadPromise = null;
+    this.currentLoadOpId = null;
     this.isGeneratingFlag = false;
+    this.isPreparingGeneration = false;
+    this.currentStage = 'idle';
 
     const pendingEntries = Array.from(this.pendingOps.values());
     this.pendingOps.clear();
@@ -733,9 +1364,12 @@ export class KokoroRuntimeController {
       }
     }
 
-    const defaultBackend = this.capabilities?.recommendedBackend ?? 'wasm';
+    const defaultBackend = this.capabilities
+      ? this.resolveTargetBackend(this.capabilities)
+      : 'wasm';
     let inspection = await this.modelManager.inspectStoredModel(defaultBackend);
     if (
+      this.computeMode === 'auto' &&
       inspection.status !== 'downloaded' &&
       defaultBackend === 'webgpu' &&
       inspection.metadata?.backend === 'wasm'
@@ -754,6 +1388,8 @@ export class KokoroRuntimeController {
     await this.modelManager.deleteModel();
     this.modelStatus = 'not-downloaded';
     this.lastError = null;
+    this.preservedFailedText = null;
+    this.lastBackendFallbackReason = null;
     this.notify();
   }
 }

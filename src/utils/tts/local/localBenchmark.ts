@@ -9,6 +9,7 @@ import type {
   NeuralBackend,
   NeuralBenchmarkSample,
   NeuralBenchmarkSummary,
+  NeuralCancellationReason,
   NeuralSynthesisResult,
   RtfRecommendationLabel,
 } from './localTypes';
@@ -21,7 +22,7 @@ export interface NeuralBenchmarkRunner {
     preferredBackend?: NeuralBackend;
     forceBackendReload?: boolean;
   }) => Promise<NeuralSynthesisResult>;
-  cancelActiveGeneration?: () => boolean;
+  cancelActiveGeneration?: (reason?: NeuralCancellationReason, origin?: string) => boolean;
 }
 
 export interface LocalNeuralBenchmarkResult {
@@ -52,7 +53,7 @@ export async function runLocalNeuralBenchmark(
 
   const onAbort = () => {
     cancelled = true;
-    runtime.cancelActiveGeneration?.();
+    runtime.cancelActiveGeneration?.('benchmark-cancel', 'localBenchmark.onAbort');
   };
 
   if (options?.signal) {
