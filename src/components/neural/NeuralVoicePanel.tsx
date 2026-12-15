@@ -1,15 +1,25 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, Sparkles } from 'lucide-react';
 import { isNeuralVoiceEnabled } from '../../utils/tts/local/localConfig';
-import { KOKORO_V1_MANIFEST, getManifestKnownTotalBytes } from '../../utils/tts/local/modelManifest';
+import {
+  getArtifactsForBackend,
+  getManifestKnownTotalBytes,
+  KOKORO_V1_MANIFEST,
+} from '../../utils/tts/local/modelManifest';
 import { neuralModelManager } from '../../utils/tts/local/modelManager';
 import { kokoroRuntime } from '../../utils/tts/local/kokoroRuntime';
 import { LocalAudioPlayer } from '../../utils/tts/local/localAudioPlayer';
-import { neuralDiagnostics, registerNeuralDiagnosticsHooks } from '../../utils/tts/local/localDiagnostics';
+import {
+  neuralDiagnostics,
+  registerNeuralDiagnosticsHooks,
+} from '../../utils/tts/local/localDiagnostics';
+import { triggerBrowserBlobDownload } from '../../utils/tts/local/wavEncoder';
 import type {
   DownloadProgressInfo,
+  NeuralBackend,
   NeuralBenchmarkSummary,
   NeuralErrorInfo,
+  NeuralInstallationDiagnosticReport,
   NeuralOfflineStatus,
   NeuralSynthesisResult,
 } from '../../utils/tts/local/localTypes';
@@ -24,6 +34,7 @@ interface NeuralVoicePanelProps {
   selectedBrowserVoiceIsLocal?: boolean;
   onStopExternalSpeech: () => void;
   onFallbackToStandardVoices: () => void;
+  onConsentModalOpenChange?: (isOpen: boolean) => void;
   playerRefOut?: React.MutableRefObject<LocalAudioPlayer | null>;
 }
 
@@ -32,6 +43,7 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
   selectedBrowserVoiceIsLocal = false,
   onStopExternalSpeech,
   onFallbackToStandardVoices,
+  onConsentModalOpenChange,
   playerRefOut,
 }) => {
   const enabled = isNeuralVoiceEnabled();
@@ -44,15 +56,32 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
   const [offlineStatus, setOfflineStatus] = useState<NeuralOfflineStatus>(
     () => neuralDiagnostics.getStatus().offlineStatus
   );
+  const [forcedBackend, setForcedBackend] = useState<'wasm' | null>(null);
   const [downloadedBytes, setDownloadedBytes] = useState<number | null>(null);
+  const [remainingBytes, setRemainingBytes] = useState<number | null>(null);
+  const [validArtifactsCount, setValidArtifactsCount] = useState(0);
+  const [repairArtifactsCount, setRepairArtifactsCount] = useState(0);
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgressInfo | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
   const [localError, setLocalError] = useState<NeuralErrorInfo | null>(null);
+  const [installDiagnostic, setInstallDiagnostic] =
+    useState<NeuralInstallationDiagnosticReport | null>(() =>
+      neuralDiagnostics.getInstallDiagnostic()
+    );
   const [lastResult, setLastResult] = useState<NeuralSynthesisResult | null>(null);
   const [benchmarkSummary, setBenchmarkSummary] = useState<NeuralBenchmarkSummary | null>(null);
 
   const [localPlayer] = useState(() => new LocalAudioPlayer(undefined, onStopExternalSpeech));
   const [playerSnap, setPlayerSnap] = useState(() => localPlayer.getSnapshot());
+
+  useEffect(() => {
+    onConsentModalOpenChange?.(isConsentOpen);
+    return () => {
+      if (isConsentOpen) {
+        onConsentModalOpenChange?.(false);
+      }
+    };
+  }, [isConsentOpen, onConsentModalOpenChange]);
 
   useEffect(() => {
     registerNeuralDiagnosticsHooks();
@@ -78,6 +107,20 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
     };
   }, [localPlayer, onStopExternalSpeech, playerRefOut]);
 
+  const applyInspectionState = (
+    inspection: Awaited<ReturnType<typeof neuralModelManager.inspectStoredModel>>
+  ) => {
+    setOfflineStatus(inspection.offlineStatus);
+    setDownloadedBytes(inspection.totalCachedBytes || null);
+    setRemainingBytes(inspection.remainingBytes);
+    setValidArtifactsCount(inspection.presentArtifactIds.length);
+    setRepairArtifactsCount(inspection.missingArtifactIds.length);
+    if (inspection.metadata?.backend === 'wasm') {
+      setForcedBackend('wasm');
+    }
+    setInstallDiagnostic(neuralDiagnostics.getInstallDiagnostic());
+  };
+
   useEffect(() => {
     if (!enabled || !isExpanded) return;
 
@@ -87,11 +130,18 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
       try {
         const caps = await kokoroRuntime.refreshCapabilities();
         const inspectBackend =
-          caps.recommendedBackend === 'unavailable' ? 'wasm' : caps.recommendedBackend;
-        const inspection = await neuralModelManager.inspectStoredModel(inspectBackend);
+          forcedBackend ||
+          (caps.recommendedBackend === 'unavailable' ? 'wasm' : caps.recommendedBackend);
+        let inspection = await neuralModelManager.inspectStoredModel(inspectBackend);
+        if (
+          inspection.status !== 'downloaded' &&
+          inspectBackend === 'webgpu' &&
+          inspection.metadata?.backend === 'wasm'
+        ) {
+          inspection = await neuralModelManager.inspectStoredModel('wasm');
+        }
         if (!cancelled) {
-          setOfflineStatus(inspection.offlineStatus);
-          setDownloadedBytes(inspection.totalCachedBytes || null);
+          applyInspectionState(inspection);
         }
       } finally {
         if (!cancelled) {
@@ -103,12 +153,16 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [enabled, isExpanded]);
+  }, [enabled, isExpanded, forcedBackend]);
 
-  const targetBackend = runtimeSnap.capabilities?.recommendedBackend ?? 'wasm';
+  const detectedBackend = runtimeSnap.capabilities?.recommendedBackend ?? 'wasm';
+  const targetBackend: NeuralBackend =
+    forcedBackend && detectedBackend !== 'unavailable' ? forcedBackend : detectedBackend;
+  const effectiveBackendForManifest = targetBackend === 'unavailable' ? 'wasm' : targetBackend;
+
   const totalKnownBytes = useMemo(
-    () => getManifestKnownTotalBytes(targetBackend === 'unavailable' ? 'wasm' : targetBackend),
-    [targetBackend]
+    () => getManifestKnownTotalBytes(effectiveBackendForManifest),
+    [effectiveBackendForManifest]
   );
 
   if (!enabled) {
@@ -126,52 +180,126 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
     setIsCheckingCaps(true);
     try {
       const caps = await kokoroRuntime.refreshCapabilities();
-      const inspection = await neuralModelManager.inspectStoredModel(
-        caps.recommendedBackend === 'unavailable' ? 'wasm' : caps.recommendedBackend
-      );
-      setOfflineStatus(inspection.offlineStatus);
-      setDownloadedBytes(inspection.totalCachedBytes || null);
+      const backendToInspect =
+        forcedBackend ||
+        (caps.recommendedBackend === 'unavailable' ? 'wasm' : caps.recommendedBackend);
+      let inspection = await neuralModelManager.inspectStoredModel(backendToInspect);
+      if (
+        inspection.status !== 'downloaded' &&
+        backendToInspect === 'webgpu' &&
+        inspection.metadata?.backend === 'wasm'
+      ) {
+        inspection = await neuralModelManager.inspectStoredModel('wasm');
+      }
+      applyInspectionState(inspection);
     } finally {
       setIsCheckingCaps(false);
     }
   };
 
-  const handleConfirmDownload = async () => {
+  const runInstallFlow = async (mode: 'fresh' | 'repair' | 'wasm-fallback') => {
     setIsConsentOpen(false);
     setLocalError(null);
     setIsDownloading(true);
+
+    const runBackend: 'webgpu' | 'wasm' =
+      mode === 'wasm-fallback'
+        ? 'wasm'
+        : effectiveBackendForManifest === 'webgpu'
+        ? 'webgpu'
+        : 'wasm';
+    const backendArtifacts = getArtifactsForBackend(runBackend, KOKORO_V1_MANIFEST);
+    const backendKnownBytes = getManifestKnownTotalBytes(runBackend);
+
     setDownloadProgress({
       phase: 'downloading',
+      stage: 'prepare',
+      stageLabel: 'Préparation',
       loadedBytes: 0,
-      totalBytes: totalKnownBytes,
+      totalBytes: backendKnownBytes,
       percent: 0,
       currentArtifactId: null,
       currentArtifactLabel: 'Préparation…',
       completedArtifacts: 0,
-      totalArtifacts: 8,
+      totalArtifacts: backendArtifacts.length,
     });
 
-    const backend = targetBackend === 'webgpu' ? 'webgpu' : 'wasm';
     try {
-      const res = await neuralModelManager.downloadModel({
-        consentGranted: true,
-        backend,
-        onProgress: (p) => setDownloadProgress(p),
-      });
+      const res =
+        mode === 'wasm-fallback'
+          ? await neuralModelManager.switchToWasmFallback({
+              consentGranted: true,
+              onProgress: (p) => setDownloadProgress(p),
+            })
+          : mode === 'repair'
+          ? await neuralModelManager.repairModel({
+              consentGranted: true,
+              backend: runBackend,
+              onProgress: (p) => setDownloadProgress(p),
+            })
+          : await neuralModelManager.downloadModel({
+              consentGranted: true,
+              backend: runBackend,
+              onProgress: (p) => setDownloadProgress(p),
+            });
 
       if (res.ok) {
+        if (runBackend === 'wasm') {
+          setForcedBackend('wasm');
+        }
         setDownloadedBytes(res.metadata.totalDownloadedBytes);
+        setRemainingBytes(0);
+        setValidArtifactsCount(backendArtifacts.length);
+        setRepairArtifactsCount(0);
         setOfflineStatus('downloaded-unverified');
+        setInstallDiagnostic(neuralDiagnostics.getInstallDiagnostic());
         await kokoroRuntime.refreshCapabilities();
       } else {
         setLocalError(res.error);
-        const inspection = await neuralModelManager.inspectStoredModel(backend);
-        setDownloadedBytes(inspection.totalCachedBytes || null);
+        const inspection = await neuralModelManager.inspectStoredModel(runBackend);
+        applyInspectionState(inspection);
         await kokoroRuntime.refreshCapabilities();
       }
     } finally {
       setIsDownloading(false);
     }
+  };
+
+  const handleConfirmDownload = async () => {
+    await runInstallFlow('fresh');
+  };
+
+  const handleRepairInstallation = async () => {
+    await runInstallFlow('repair');
+  };
+
+  const handleFallbackToWasm = async () => {
+    await runInstallFlow('wasm-fallback');
+  };
+
+  const handleDownloadInstallDiagnostic = async () => {
+    let report = neuralDiagnostics.getInstallDiagnostic();
+    if (!report || report.artifacts.length === 0) {
+      const inspection = await neuralModelManager.inspectStoredModel(effectiveBackendForManifest);
+      report = neuralDiagnostics.buildInstallationDiagnosticReport({
+        backend: effectiveBackendForManifest,
+        validArtifactIds: inspection.presentArtifactIds,
+        missingOrInvalidArtifactIds: inspection.missingArtifactIds,
+        totalRequiredBytes: inspection.totalRequiredBytes,
+        verifiedBytes: inspection.totalCachedBytes,
+        remainingBytes: inspection.remainingBytes,
+        artifacts: inspection.entries,
+      });
+      neuralDiagnostics.setInstallDiagnostic(report);
+      setInstallDiagnostic(report);
+    } else {
+      report = neuralDiagnostics.buildInstallationDiagnosticReport();
+    }
+
+    const blob = new Blob([JSON.stringify(report, null, 2)], {
+      type: 'application/json',
+    });
+    triggerBrowserBlobDownload(blob, 'Holpdf_Neural_Installation_Diagnostic.json');
   };
 
   const handleCancelDownload = () => {
@@ -182,8 +310,7 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
     setIsVerifyingOffline(true);
     setLocalError(null);
     try {
-      const backend = targetBackend === 'webgpu' ? 'webgpu' : 'wasm';
-      const check = await neuralModelManager.verifyOfflineReadiness(backend);
+      const check = await neuralModelManager.verifyOfflineReadiness(effectiveBackendForManifest);
       setOfflineStatus(check.status);
     } finally {
       setIsVerifyingOffline(false);
@@ -195,6 +322,11 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
     setLastResult(null);
     setLocalError(null);
     setDownloadProgress(null);
+    setForcedBackend(null);
+    setValidArtifactsCount(0);
+    setRepairArtifactsCount(0);
+    setRemainingBytes(null);
+    setInstallDiagnostic(null);
     await kokoroRuntime.deleteDownloadedModel();
     setDownloadedBytes(null);
     setOfflineStatus('online-only');
@@ -230,18 +362,20 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
         onClick={() => setIsExpanded((prev) => !prev)}
         className="w-full p-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-800/35 transition-colors cursor-pointer"
       >
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-xl bg-purple-500/15 border border-purple-500/30 text-purple-300 flex items-center justify-center shrink-0">
+        <div className="flex items-start gap-3 min-w-0 flex-1">
+          <div className="w-9 h-9 rounded-xl bg-purple-500/15 border border-purple-500/30 text-purple-300 flex items-center justify-center shrink-0 mt-0.5">
             <Sparkles size={16} />
           </div>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-xs font-bold text-slate-100">Holpdf Neural Voice</h3>
-              <span className="px-1.5 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-[9px] font-semibold text-slate-300">
+              <h3 className="text-xs font-bold text-slate-100 leading-snug">
+                Holpdf Neural Voice
+              </h3>
+              <span className="px-1.5 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-[10px] font-semibold text-slate-300">
                 Expérimental
               </span>
             </div>
-            <p className="text-[11px] text-slate-400 truncate">
+            <p className="text-[11px] text-slate-300 leading-snug break-words">
               Une voix naturelle, directement sur votre appareil.
             </p>
           </div>
@@ -265,7 +399,7 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
         <div className="px-3.5 pb-3.5 pt-2 border-t border-slate-800/70 space-y-3">
           <DeviceCompatibilityCard
             capabilities={runtimeSnap.capabilities}
-            activeBackend={runtimeSnap.activeBackend}
+            activeBackend={runtimeSnap.activeBackend ?? forcedBackend}
             isChecking={isCheckingCaps}
             onRefresh={() => {
               void handleRefreshCaps();
@@ -279,12 +413,25 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
             offlineStatus={offlineStatus}
             totalKnownBytes={totalKnownBytes}
             downloadedBytes={downloadedBytes}
+            remainingBytes={remainingBytes}
+            validArtifactsCount={validArtifactsCount}
+            repairArtifactsCount={repairArtifactsCount}
             downloadProgress={downloadProgress}
             error={effectiveError}
+            installDiagnostic={installDiagnostic}
             isVerifyingOffline={isVerifyingOffline}
             hasAudioReady={Boolean(lastResult)}
             isGenerating={runtimeSnap.isGenerating}
             onRequestDownload={() => setIsConsentOpen(true)}
+            onRepairInstallation={() => {
+              void handleRepairInstallation();
+            }}
+            onFallbackToWasm={() => {
+              void handleFallbackToWasm();
+            }}
+            onDownloadInstallDiagnostic={() => {
+              void handleDownloadInstallDiagnostic();
+            }}
             onCancelDownload={handleCancelDownload}
             onVerifyOffline={() => {
               void handleVerifyOffline();
@@ -339,3 +486,4 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
     </section>
   );
 };
+

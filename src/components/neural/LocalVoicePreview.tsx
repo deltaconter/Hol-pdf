@@ -272,11 +272,11 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
 
   return (
     <div className="p-3 rounded-xl bg-[#090e1f]/90 border border-slate-800/80 space-y-3">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-semibold text-slate-100">
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <span className="text-xs font-semibold text-slate-100 leading-snug">
           Banc d&apos;essai vocal local
         </span>
-        <span className="text-[11px] text-slate-400">
+        <span className="text-[11px] text-slate-300 leading-snug break-words">
           fr-FR · ff_siwis · 24 kHz · Hors-ligne
         </span>
       </div>
@@ -340,12 +340,12 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
       )}
 
       {/* Primary Synthesis & Player Controls */}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2">
         {isGenerating ? (
           <button
             type="button"
             onClick={onCancelGeneration}
-            className="min-h-[44px] px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Loader2 size={14} className="animate-spin" />
             <span>Génération en cours… (Annuler)</span>
@@ -357,7 +357,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
             onClick={() => {
               void handlePlayLocal();
             }}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            className="w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Play size={14} fill="currentColor" />
             <span>Tester la voix</span>
@@ -368,7 +368,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
           <button
             type="button"
             onClick={onPauseAudio}
-            className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Pause size={14} />
             <span>Pause</span>
@@ -379,7 +379,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
             onClick={() => {
               void onResumeAudio();
             }}
-            className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Play size={14} />
             <span>Reprendre</span>
@@ -390,7 +390,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
           <button
             type="button"
             onClick={onStopAudio}
-            className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <Square size={13} fill="currentColor" />
             <span>Arrêt</span>
@@ -404,7 +404,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
               onClick={() => {
                 void onReplayAudio();
               }}
-              className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <RotateCcw size={13} />
               <span>Réécouter</span>
@@ -413,7 +413,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
             <button
               type="button"
               onClick={handleDownloadWav}
-              className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Download size={13} />
               <span>Télécharger l&apos;extrait WAV</span>
@@ -506,9 +506,9 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
 
       {/* Experimental A/B Comparator */}
       <div className="pt-2 border-t border-slate-800/80 space-y-2">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
           <span className="text-[11px] font-semibold text-slate-200 flex items-center gap-1.5">
-            <Activity size={13} className="text-slate-400" />
+            <Activity size={13} className="text-slate-400 shrink-0" />
             <span>Comparer les voix (1,0x)</span>
           </span>
           <span className="text-[10px] text-slate-400">
@@ -517,7 +517,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
         </div>
 
         {needsRemoteConsentForCustom && (
-          <label className="flex items-start gap-2 p-2 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[10px] text-amber-200 cursor-pointer">
+          <label className="flex items-start gap-2 p-2 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[11px] text-amber-200 cursor-pointer">
             <input
               type="checkbox"
               checked={abRemoteConsent}
@@ -536,9 +536,9 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
             <button
               type="button"
               onClick={stopAbBrowserVoice}
-              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-rose-600/25 border border-rose-500/50 text-rose-200 text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              className="min-h-[44px] px-3 py-2 rounded-xl bg-rose-600/25 border border-rose-500/50 text-rose-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer text-center"
             >
-              <XCircle size={13} />
+              <XCircle size={13} className="shrink-0" />
               <span>Arrêter Voix A (Navigateur)</span>
             </button>
           ) : (
@@ -546,10 +546,12 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
               type="button"
               disabled={!activeTextInfo.text || (needsRemoteConsentForCustom && !abRemoteConsent)}
               onClick={handlePlayCompareVoiceA}
-              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-slate-200 text-[11px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer text-left"
             >
-              <Play size={12} />
-              <span className="truncate">Voix A : {selectedBrowserVoice.name}</span>
+              <Play size={12} className="shrink-0" />
+              <span className="whitespace-normal break-words leading-snug">
+                Voix A : {selectedBrowserVoice.name}
+              </span>
             </button>
           )}
 
@@ -559,9 +561,9 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
             onClick={() => {
               void handlePlayCompareVoiceB();
             }}
-            className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-slate-200 text-[11px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
-            <Play size={12} />
+            <Play size={12} className="shrink-0" />
             <span>Voix B : Kokoro local (ff_siwis)</span>
           </button>
         </div>
@@ -569,14 +571,14 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
 
       {/* Real Device Benchmark Runner & JSON Technical Export */}
       <div className="pt-2 border-t border-slate-800/80 space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center justify-between gap-2">
           {isBenchmarking ? (
             <button
               type="button"
               onClick={handleCancelBenchmark}
-              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-rose-600/25 border border-rose-500/50 text-rose-200 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl bg-rose-600/25 border border-rose-500/50 text-rose-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <Loader2 size={13} className="animate-spin" />
+              <Loader2 size={13} className="animate-spin shrink-0" />
               <span>
                 Test {benchmarkProgress?.completed ?? 0}/{benchmarkProgress?.total ?? 3} (Annuler)
               </span>
@@ -588,9 +590,9 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
               onClick={() => {
                 void handleRunBenchmark();
               }}
-              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-slate-100 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <Gauge size={13} />
+              <Gauge size={13} className="shrink-0" />
               <span>Tester les performances de mon appareil</span>
             </button>
           )}
@@ -598,9 +600,9 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
           <button
             type="button"
             onClick={handleDownloadTechnicalReport}
-            className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
-            <FileJson size={13} />
+            <FileJson size={13} className="shrink-0" />
             <span>Télécharger le rapport technique</span>
           </button>
         </div>
@@ -646,8 +648,8 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
         </button>
 
         {showAdvancedDetails && technicalSnapshot && (
-          <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-2 text-[10px] text-slate-400">
-            <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+          <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-2 text-[11px] text-slate-300">
+            <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-x-3 gap-y-1 break-words">
               <span>Modèle : {technicalSnapshot.model.modelId}</span>
               <span>Quantification : {technicalSnapshot.model.quantization}</span>
               <span>Voix : {technicalSnapshot.model.voiceId}</span>
@@ -670,14 +672,14 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
             </div>
 
             {technicalSnapshot.samples.length > 0 && (
-              <div className="pt-1.5 border-t border-slate-800/70 space-y-1">
-                <p className="font-semibold text-slate-300">Dernières mesures locales :</p>
+              <div className="pt-1.5 border-t border-slate-800/70 space-y-1.5">
+                <p className="font-semibold text-slate-200">Dernières mesures locales :</p>
                 {technicalSnapshot.samples.slice(-5).map((s) => (
                   <div
                     key={s.id}
-                    className="flex items-center justify-between gap-2 text-[10px] tabular-nums"
+                    className="flex flex-col min-[420px]:flex-row min-[420px]:items-center justify-between gap-1 text-[10px] tabular-nums"
                   >
-                    <span className="truncate text-slate-300">
+                    <span className="text-slate-300 break-words">
                       {s.extractLabel} ({s.charCount ?? '?'} car · {s.tokenCount} tok)
                     </span>
                     <span className="shrink-0 text-slate-400">

@@ -4,6 +4,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+
+const execFileAsync = promisify(execFile);
+
 import {
   init as initUccharan,
   kokoroIds,
@@ -17,6 +24,7 @@ import {
   isNeuralVoiceEnabled,
   MAX_LOCAL_SYNTHESIS_CHARS,
   NEURAL_ACTIVE_VOICE_ID,
+  NEURAL_CACHE_NAME,
   NEURAL_DEMO_EXTRACTS,
   NEURAL_SAMPLE_RATE,
   setNeuralVoiceEnabled,
@@ -24,8 +32,12 @@ import {
 import {
   formatBytesHuman,
   getArtifactsForBackend,
+  getCommonArtifacts,
   getManifestKnownTotalBytes,
   KOKORO_V1_MANIFEST,
+  NEURAL_RUNTIME_BASE_PATH,
+  ORT_PINNED_VERSION,
+  UCCHARAN_PINNED_VERSION,
 } from '../src/utils/tts/local/modelManifest.ts';
 import { selectBackendFromCapabilities } from '../src/utils/tts/local/deviceCapabilities.ts';
 import {
@@ -36,6 +48,7 @@ import {
 } from '../src/utils/tts/local/localDiagnostics.ts';
 import {
   NeuralModelManager,
+  sanitizeDiagnosticUrl,
   type NeuralCacheLike,
 } from '../src/utils/tts/local/modelManager.ts';
 import {
@@ -67,7 +80,14 @@ import {
 } from '../src/utils/tts/local/neuralStrategies.ts';
 import { ContinuousPlaybackEngine } from '../src/utils/continuousPlayback.ts';
 import { BrowserEngine } from '../src/utils/tts/BrowserEngine.ts';
+import { ModelConsentModal } from '../src/components/neural/ModelConsentModal.tsx';
+import { ModelDownloadCard } from '../src/components/neural/ModelDownloadCard.tsx';
+import { DeviceCompatibilityCard } from '../src/components/neural/DeviceCompatibilityCard.tsx';
+import { LocalVoicePreview } from '../src/components/neural/LocalVoicePreview.tsx';
+import { NeuralVoicePanel } from '../src/components/neural/NeuralVoicePanel.tsx';
+import { VoiceSelectorScreen } from '../src/screens/VoiceSelectorScreen.tsx';
 import type {
+  DownloadProgressInfo,
   ModelManifest,
   StoredModelMetadata,
   WorkerCommand,
@@ -221,11 +241,17 @@ function makeTestManifest(): {
   return { manifest, payloads };
 }
 
-function makeCompatibleCapabilities() {
+function makeCompatibleCapabilities(
+  overrides?: Partial<{
+    recommendedBackend: 'webgpu' | 'wasm' | 'unavailable';
+    webGpu: boolean;
+    webGpuAdapterAvailable: boolean;
+  }>
+) {
   return {
     webAssembly: true,
-    webGpu: false,
-    webGpuAdapterAvailable: false,
+    webGpu: overrides?.webGpu ?? false,
+    webGpuAdapterAvailable: overrides?.webGpuAdapterAvailable ?? false,
     webWorkers: true,
     audioContext: true,
     cacheStorage: true,
@@ -238,7 +264,7 @@ function makeCompatibleCapabilities() {
       usageBytes: 0,
       availableBytes: 2_000_000_000,
     },
-    recommendedBackend: 'wasm' as const,
+    recommendedBackend: overrides?.recommendedBackend ?? ('wasm' as const),
     supportsAnyBackend: true,
     checkedAtMs: Date.now(),
   };
@@ -2483,7 +2509,945 @@ test('55. Real local Kokoro-82M ONNX verification (only runs if local cached wei
     assert.equal(header.sampleCount, totalSamples);
     assert.ok(header.durationSec > 5);
   } finally {
-    const releasable = session as unknown as { release?: () => Promise<void> | void };
-    await releasable.release?.();
+    const releasesession = session as unknown as { release?: () => Promise<void> | void };
+    await releasesession.release?.();
   }
 });
+
+// =========================================================================
+// PHASE 4.1.2 — CORRECTIONS CRITIQUES MOBILE ET INSTALLATION (25 TESTS)
+// =========================================================================
+
+function makeFull8ArtifactManifest(): {
+  manifest: ModelManifest;
+  payloads: Record<string, Uint8Array>;
+} {
+  const specs = [
+    { id: 'kokoro-model-q8', label: 'Modèle Kokoro ONNX', kind: 'model' as const, url: 'https://cdn.example/model.onnx', backend: 'all' as const, size: 1024 },
+    { id: 'voice-ff-siwis', label: 'Voix ff_siwis', kind: 'voice' as const, url: 'https://cdn.example/ff_siwis.bin', backend: 'all' as const, size: 512 },
+    { id: 'kokoro-tokenizer', label: 'Tokenizer', kind: 'tokenizer' as const, url: 'https://cdn.example/tokenizer.json', backend: 'all' as const, size: 128 },
+    { id: 'kokoro-config', label: 'Config', kind: 'config' as const, url: 'https://cdn.example/config.json', backend: 'all' as const, size: 64 },
+    { id: 'uccharan-fr-pack', label: 'Pack FR uccharan', kind: 'phonemizer-data' as const, url: `${NEURAL_RUNTIME_BASE_PATH}fr.ucd`, backend: 'all' as const, size: 256 },
+    { id: 'uccharan-wasm', label: 'Phonétiseur uccharan WASM', kind: 'phonemizer-wasm' as const, url: `${NEURAL_RUNTIME_BASE_PATH}uccharan_wasm_bg.wasm`, backend: 'all' as const, size: 320 },
+    { id: 'ort-wasm-simd', label: 'ONNX Runtime WASM', kind: 'ort-wasm' as const, url: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.wasm`, backend: 'wasm' as const, size: 400 },
+    { id: 'ort-wasm-glue', label: 'ONNX Runtime WASM JS', kind: 'ort-glue' as const, url: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.mjs`, backend: 'wasm' as const, size: 140 },
+    { id: 'ort-webgpu-wasm', label: 'ONNX Runtime WebGPU WASM', kind: 'ort-wasm' as const, url: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.wasm`, backend: 'webgpu' as const, size: 600 },
+    { id: 'ort-webgpu-glue', label: 'ONNX Runtime WebGPU JS', kind: 'ort-glue' as const, url: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.mjs`, backend: 'webgpu' as const, size: 160 },
+  ];
+
+  const payloads: Record<string, Uint8Array> = {};
+  const artifacts = specs.map((s, idx) => {
+    const buf = new Uint8Array(s.size).fill(idx + 11);
+    const sha = crypto.createHash('sha256').update(buf).digest('hex');
+    payloads[s.url] = buf;
+    return {
+      id: s.id,
+      label: s.label,
+      kind: s.kind,
+      url: s.url,
+      cacheKey: `cache://${s.id}`,
+      sizeBytes: s.size,
+      sha256: sha,
+      requiredForOffline: true,
+      backend: s.backend,
+    };
+  });
+
+  return {
+    manifest: {
+      ...KOKORO_V1_MANIFEST,
+      revision: 'p412-test-rev',
+      artifacts,
+    },
+    payloads,
+  };
+}
+
+test('56. Mobile Consent Modal renders portal-ready layout with dvh constraint, internal scroll, >=44px footer actions, and safe-area insets', async () => {
+  const html = renderToStaticMarkup(
+    React.createElement(ModelConsentModal, {
+      isOpen: true,
+      modelName: KOKORO_V1_MANIFEST.displayName,
+      voiceLabel: KOKORO_V1_MANIFEST.voice.displayName,
+      languageLabel: 'Français (fr-FR)',
+      totalBytes: 124700000,
+      capabilities: makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true }),
+      targetBackend: 'webgpu',
+      onConfirmDownload: () => {},
+      onCancel: () => {},
+    })
+  );
+
+  assert.ok(html.includes('data-testid="neural-consent-modal"'));
+  assert.ok(html.includes('z-[9999]'));
+  assert.ok(html.includes('100dvh'));
+  assert.ok(html.includes('min-h-0'));
+  assert.ok(html.includes('overflow-y-auto'));
+  assert.ok(html.includes('flex-shrink-0'));
+  assert.ok(html.includes('safe-area-inset-bottom'));
+  assert.ok(html.includes('min-h-[44px]'));
+  assert.ok(html.includes('Plus tard'));
+  assert.ok(html.includes('Télécharger'));
+
+  const modalSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/components/neural/ModelConsentModal.tsx'),
+    'utf-8'
+  );
+  assert.ok(modalSrc.includes('createPortal(modalContent, document.body)'));
+  assert.ok(modalSrc.includes("event.key === 'Escape'"));
+  assert.ok(modalSrc.includes("document.body.style.overflow = 'hidden'"));
+});
+
+test('57. VoiceSelectorScreen hides/inactivates bottom bar when modal is open, uses wrapping filters without horizontal overflow, and un-truncates titles', async () => {
+  const screenHtml = renderToStaticMarkup(
+    React.createElement(VoiceSelectorScreen, {
+      selectedVoice: { id: 'v1', name: 'Français Canada - Sylvie Online (Natural)', language: 'fr-CA', tone: 'natural', rate: 1, pitch: 1 },
+      onSelectVoice: () => {},
+      onBack: () => {},
+    })
+  );
+
+  assert.ok(screenHtml.includes('data-testid="voice-catalog-filters"'));
+  assert.ok(screenHtml.includes('grid grid-cols-2 sm:flex sm:flex-wrap'));
+  assert.ok(!screenHtml.includes('overflow-x-auto no-scrollbar pb-0.5'));
+  assert.ok(screenHtml.includes('Favoris'));
+  assert.ok(screenHtml.includes('data-testid="voice-selector-bottom-bar"'));
+
+  const screenSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/screens/VoiceSelectorScreen.tsx'),
+    'utf-8'
+  );
+  assert.ok(screenSrc.includes('!isNeuralConsentModalOpen && !showComparator'));
+  assert.ok(screenSrc.includes('onConsentModalOpenChange={setIsNeuralConsentModalOpen}'));
+  assert.ok(screenSrc.includes('break-words'));
+});
+
+test('58. DeviceCompatibilityCard, ModelDownloadCard, and LocalVoicePreview wrap titles cleanly, provide >=44px targets, and expose install diagnostic before failure', () => {
+  const capsHtml = renderToStaticMarkup(
+    React.createElement(DeviceCompatibilityCard, {
+      capabilities: makeCompatibleCapabilities({
+        recommendedBackend: 'webgpu',
+        webGpu: true,
+        webGpuAdapterAvailable: true,
+      }),
+      activeBackend: null,
+      isChecking: false,
+      onRefresh: () => {},
+    })
+  );
+  assert.ok(!capsHtml.includes('truncate'));
+  assert.ok(capsHtml.includes("Compatibilité de l&#x27;appareil"));
+  assert.ok(capsHtml.includes('WebGPU disponible'));
+  assert.ok(capsHtml.includes('min-w-[44px] min-h-[44px]'));
+
+  const dlHtml = renderToStaticMarkup(
+    React.createElement(ModelDownloadCard, {
+      manifest: KOKORO_V1_MANIFEST,
+      targetBackend: 'webgpu',
+      modelStatus: 'not-downloaded',
+      offlineStatus: 'online-only',
+      totalKnownBytes: 124708325,
+      downloadedBytes: null,
+      downloadProgress: null,
+      error: null,
+      isVerifyingOffline: false,
+      onRequestDownload: () => {},
+      onDownloadInstallDiagnostic: () => {},
+      onCancelDownload: () => {},
+      onVerifyOffline: () => {},
+      onDeleteModel: () => {},
+    })
+  );
+  assert.ok(!dlHtml.includes('text-xs font-semibold text-slate-100 truncate'));
+  assert.ok(dlHtml.includes("Télécharger le diagnostic d&#x27;installation"));
+  assert.ok(dlHtml.includes('min-h-[44px]'));
+
+  const previewHtml = renderToStaticMarkup(
+    React.createElement(LocalVoicePreview, {
+      isModelAvailable: true,
+      isGenerating: false,
+      playerSnapshot: {
+        status: 'idle',
+        volume: 0.9,
+        durationSec: 0,
+        currentTimeSec: 0,
+        sampleRate: 24000,
+        errorMessage: null,
+      },
+      lastResult: null,
+      error: null,
+      selectedBrowserVoice: { id: 'fr', name: 'Voix Navigateur Très Longue Test Mobile', language: 'fr-FR', tone: 'neutral', rate: 1, pitch: 1 },
+      onGenerateAndPlay: async () => {},
+      onCancelGeneration: () => {},
+      onPauseAudio: () => {},
+      onResumeAudio: async () => {},
+      onStopAudio: () => {},
+      onReplayAudio: async () => {},
+      onChangeVolume: () => {},
+      onStopExternalSpeech: () => {},
+      onFallbackToStandardVoices: () => {},
+      onBenchmarkComplete: () => {},
+      benchmarkSummary: null,
+    })
+  );
+  assert.ok(!previewHtml.includes('truncate">Voix A'));
+  assert.ok(previewHtml.includes('Tester la voix'));
+  assert.ok(previewHtml.includes('Télécharger le rapport technique'));
+});
+
+test('59. Missing final WebGPU artifact (ort-webgpu-glue HTTP 404) fails explicitly at 99% and identifies exact artifact in install diagnostic', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  const glueUrl = `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.mjs`;
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      deleteMeta: async () => {
+        storedMeta = null;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url === glueUrl) {
+          return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain' } });
+        }
+        return new Response(new Uint8Array(payloads[url]), { status: 200 });
+      },
+    },
+    manifest
+  );
+
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.failedArtifactId, 'ort-webgpu-glue');
+    assert.equal(res.error.anomaly, 'missing-resource');
+    assert.equal(res.error.canRepair, true);
+    assert.equal(res.error.canFallbackToWasm, true);
+  }
+
+  const diag = neuralDiagnostics.buildInstallationDiagnosticReport();
+  assert.equal(diag.failedArtifactId, 'ort-webgpu-glue');
+  assert.equal(diag.httpStatus, 404);
+  assert.equal(diag.anomaly, 'missing-resource');
+  assert.equal(diag.validArtifactIds.length, 7);
+  assert.deepEqual(diag.missingOrInvalidArtifactIds, ['ort-webgpu-glue']);
+});
+
+test('60. Corrupt final WebGPU artifact (size mismatch) rejects completion, emits size-mismatch, and keeps 7 valid cached files', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache, cachesMap } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  const glueUrl = `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.mjs`;
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      deleteMeta: async () => {
+        storedMeta = null;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url === glueUrl) {
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            status: 200,
+            headers: { 'content-type': 'application/javascript' },
+          });
+        }
+        return new Response(new Uint8Array(payloads[url]), { status: 200 });
+      },
+    },
+    manifest
+  );
+
+  const stages: string[] = [];
+  const res = await manager.downloadModel({
+    consentGranted: true,
+    backend: 'webgpu',
+    onProgress: (p) => {
+      if (p.stage) stages.push(p.stage);
+    },
+  });
+
+  assert.equal(res.ok, false);
+  assert.ok(!stages.includes('completed'), 'Must never reach completed stage on corrupt artifact');
+  const inspection = await manager.inspectStoredModel('webgpu');
+  assert.equal(inspection.status, 'incomplete');
+  assert.equal(inspection.presentArtifactIds.length, 7);
+  assert.deepEqual(inspection.missingArtifactIds, ['ort-webgpu-glue']);
+  assert.equal(cachesMap.get(NEURAL_CACHE_NAME)?.size, 7);
+
+  const diag = neuralDiagnostics.buildInstallationDiagnosticReport();
+  assert.equal(diag.anomaly, 'size-mismatch');
+  assert.equal(diag.expectedBytes, 160);
+  assert.equal(diag.receivedBytes, 4);
+});
+
+test('61. Progress never shows 100% or completed before verify-integrity stage finishes', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+
+  const progressLog: DownloadProgressInfo[] = [];
+  const res = await manager.downloadModel({
+    consentGranted: true,
+    backend: 'webgpu',
+    onProgress: (p) => progressLog.push(p),
+  });
+
+  assert.equal(res.ok, true);
+  const firstVerifyIdx = progressLog.findIndex((p) => p.stage === 'verify-integrity');
+  const completedIdx = progressLog.findIndex((p) => p.stage === 'completed');
+  assert.ok(firstVerifyIdx >= 0);
+  assert.ok(completedIdx > firstVerifyIdx);
+  for (let i = 0; i < completedIdx; i += 1) {
+    assert.ok((progressLog[i].percent ?? 0) <= 99, 'Pre-completion progress must stay <= 99%');
+  }
+  assert.equal(progressLog[completedIdx].percent, 100);
+});
+
+test('62. Runtime .mjs response containing HTML SPA fallback is rejected with html-instead-of-binary and never cached', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache, cachesMap } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  const glueUrl = `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.mjs`;
+  const htmlBytes = new TextEncoder().encode(
+    '<!doctype html><html><head><title>Holpdf</title></head><body>SPA fallback' +
+      ' '.repeat(120) +
+      '</body></html>'
+  );
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => null,
+      writeMeta: async () => {},
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url === glueUrl) {
+          return new Response(htmlBytes, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response(new Uint8Array(payloads[url]), { status: 200 });
+      },
+    },
+    manifest
+  );
+
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.anomaly, 'html-instead-of-binary');
+    assert.equal(res.error.failedArtifactId, 'ort-webgpu-glue');
+  }
+  assert.equal(cachesMap.get(NEURAL_CACHE_NAME)?.has('cache://ort-webgpu-glue'), false);
+});
+
+test('63. Identical byte length with mismatched SHA-256 fails explicitly with sha256-mismatch', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache, cachesMap } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  const glueUrl = `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.mjs`;
+  const modifiedSameSize = new Uint8Array(payloads[glueUrl]);
+  modifiedSameSize[0] = modifiedSameSize[0] ^ 0xff;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => null,
+      writeMeta: async () => {},
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url === glueUrl) {
+          return new Response(modifiedSameSize, {
+            status: 200,
+            headers: { 'content-type': 'application/javascript' },
+          });
+        }
+        return new Response(new Uint8Array(payloads[url]), { status: 200 });
+      },
+    },
+    manifest
+  );
+
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.anomaly, 'sha256-mismatch');
+    assert.equal(res.error.failedArtifactId, 'ort-webgpu-glue');
+  }
+  assert.equal(cachesMap.get(NEURAL_CACHE_NAME)?.has('cache://ort-webgpu-glue'), false);
+  const diag = neuralDiagnostics.buildInstallationDiagnosticReport();
+  assert.equal(diag.expectedBytes, diag.receivedBytes);
+  assert.notEqual(diag.expectedSha256, diag.receivedSha256);
+});
+
+test('64. repairModel() repairs only missing/corrupt files without re-downloading valid cached model weights', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  const glueUrl = `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.mjs`;
+  let storedMeta: StoredModelMetadata | null = null;
+  let glueBroken = true;
+  const fetchCounts: Record<string, number> = {};
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        const url = String(input);
+        fetchCounts[url] = (fetchCounts[url] || 0) + 1;
+        if (url === glueUrl && glueBroken) {
+          return new Response('broken', { status: 502 });
+        }
+        return new Response(new Uint8Array(payloads[url]), { status: 200 });
+      },
+    },
+    manifest
+  );
+
+  const firstAttempt = await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  assert.equal(firstAttempt.ok, false);
+  assert.equal(fetchCounts['https://cdn.example/model.onnx'], 1);
+
+  glueBroken = false;
+  const repairAttempt = await manager.repairModel({ consentGranted: true, backend: 'webgpu' });
+  assert.equal(repairAttempt.ok, true);
+  assert.equal(fetchCounts['https://cdn.example/model.onnx'], 1, 'Valid model weights must NOT be re-downloaded');
+  assert.equal(fetchCounts['https://cdn.example/ff_siwis.bin'], 1, 'Valid voice weights must NOT be re-downloaded');
+  assert.ok(fetchCounts[glueUrl] >= 3, 'Only missing glue file should be fetched on repair');
+
+  const inspection = await manager.inspectStoredModel('webgpu');
+  assert.equal(inspection.status, 'downloaded');
+});
+
+test('65. switchToWasmFallback() completes installation using WebAssembly while reusing all 6 common artifacts', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  const webGpuGlueUrl = `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.mjs`;
+  let storedMeta: StoredModelMetadata | null = null;
+  const fetchCounts: Record<string, number> = {};
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        const url = String(input);
+        fetchCounts[url] = (fetchCounts[url] || 0) + 1;
+        if (url === webGpuGlueUrl) {
+          return new Response('unavailable', { status: 500 });
+        }
+        return new Response(new Uint8Array(payloads[url]), { status: 200 });
+      },
+    },
+    manifest
+  );
+
+  const webgpuFail = await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  assert.equal(webgpuFail.ok, false);
+
+  const fallbackRes = await manager.switchToWasmFallback({ consentGranted: true });
+  assert.equal(fallbackRes.ok, true);
+  if (fallbackRes.ok) {
+    assert.equal(fallbackRes.metadata.backend, 'wasm');
+    assert.equal(fallbackRes.reusedCommonCount, getCommonArtifacts(manifest).length);
+  }
+  assert.equal(fetchCounts['https://cdn.example/model.onnx'], 1, 'Model weights reused from partial WebGPU attempt');
+  assert.equal(fetchCounts['https://cdn.example/ff_siwis.bin'], 1, 'Voice reused from partial WebGPU attempt');
+  assert.equal(fetchCounts[`${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.wasm`], 1);
+  assert.equal(fetchCounts[`${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.mjs`], 1);
+});
+
+test('66. QuotaExceededError during cache.put produces explicit insufficient-storage error and preserves previously stored files', async () => {
+  neuralDiagnostics.clear();
+  const { openCache: baseOpen, deleteCache, cachesMap } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let putCount = 0;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache: async (name) => {
+        const inner = await baseOpen(name);
+        return {
+          match: (k) => inner.match(k),
+          async put(key, resp) {
+            putCount += 1;
+            if (putCount === 3) {
+              const qErr = new Error('Storage quota exceeded');
+              (qErr as Error & { name: string }).name = 'QuotaExceededError';
+              throw qErr;
+            }
+            return inner.put(key, resp);
+          },
+        };
+      },
+      deleteCache,
+      readMeta: async () => null,
+      writeMeta: async () => {},
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 100e6, usageBytes: 90e6, availableBytes: 10e6 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.code, 'insufficient-storage');
+    assert.equal(res.error.anomaly, 'storage-error');
+  }
+  assert.equal(cachesMap.get(NEURAL_CACHE_NAME)?.size, 2);
+});
+
+test('67. Mid-download cancellation preserves validated cached artifacts as incomplete/repairable', async () => {
+  const { openCache, deleteCache, cachesMap } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let fetched = 0;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => null,
+      writeMeta: async () => {},
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        fetched += 1;
+        if (fetched === 3) {
+          manager.cancelDownload();
+        }
+        return new Response(new Uint8Array(payloads[String(input)]), { status: 200 });
+      },
+    },
+    manifest
+  );
+
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.code, 'download-cancelled');
+    assert.equal(res.error.canRepair, true);
+  }
+  assert.ok((cachesMap.get(NEURAL_CACHE_NAME)?.size ?? 0) >= 2);
+});
+
+test('68. Installation diagnostic JSON works before download, persists after failure, and strips sensitive query params/secrets', () => {
+  neuralDiagnostics.clear();
+  const beforeReport = neuralDiagnostics.buildInstallationDiagnosticReport();
+  assert.equal(beforeReport.schemaVersion, 'holpdf-neural-install-diag-v1');
+  assert.equal(beforeReport.failedArtifactId, null);
+  assert.equal(beforeReport.anomaly, 'none');
+
+  assert.equal(
+    sanitizeDiagnosticUrl('https://huggingface.co/onnx-community/model.onnx?token=SECRET_XYZ#frag'),
+    'https://huggingface.co/onnx-community/model.onnx'
+  );
+  assert.equal(
+    sanitizeDiagnosticUrl('/neural-runtime/ort-1.31.1-ucc-1.2.2/ort-wasm.mjs?cache=bust'),
+    '/neural-runtime/ort-1.31.1-ucc-1.2.2/ort-wasm.mjs'
+  );
+
+  neuralDiagnostics.setInstallDiagnostic({
+    ...beforeReport,
+    failedArtifactId: 'ort-webgpu-glue',
+    failedStage: 'verify-integrity',
+    anomaly: 'sha256-mismatch',
+    httpStatus: 200,
+    mimeType: 'application/javascript',
+  });
+  const afterFailure = neuralDiagnostics.buildInstallationDiagnosticReport();
+  const serialized = JSON.stringify(afterFailure);
+  assert.ok(serialized.includes('ort-webgpu-glue'));
+  assert.ok(serialized.includes('sha256-mismatch'));
+  assert.ok(!serialized.includes('SECRET_XYZ'));
+});
+
+test('69. prepare-neural-runtime script enforces pinned versions and verifies all 6 files before & after copy', async () => {
+  assert.equal(ORT_PINNED_VERSION, '1.31.1');
+  assert.equal(UCCHARAN_PINNED_VERSION, '1.2.2');
+  assert.equal(NEURAL_RUNTIME_BASE_PATH, '/neural-runtime/ort-1.31.1-ucc-1.2.2/');
+
+  const pkg = JSON.parse(await fs.readFile(path.resolve(process.cwd(), 'package.json'), 'utf-8'));
+  assert.equal(pkg.dependencies['onnxruntime-web'], '1.31.1');
+  assert.equal(pkg.dependencies['uccharan'], '1.2.2');
+  assert.ok(!String(pkg.dependencies['onnxruntime-web']).startsWith('^'));
+  assert.ok(!String(pkg.dependencies['uccharan']).startsWith('^'));
+
+  const scriptOut = await execFileAsync(process.execPath, [
+    path.resolve(process.cwd(), 'scripts/prepare-neural-runtime.cjs'),
+  ]);
+  assert.ok(scriptOut.stdout.includes('6/6 ressources validées'));
+
+  const runtimeDir = path.resolve(process.cwd(), 'public/neural-runtime/ort-1.31.1-ucc-1.2.2');
+  const entries = await fs.readdir(runtimeDir);
+  assert.equal(entries.length, 6);
+  for (const filename of [
+    'uccharan_wasm_bg.wasm',
+    'fr.ucd',
+    'ort-wasm-simd-threaded.wasm',
+    'ort-wasm-simd-threaded.mjs',
+    'ort-wasm-simd-threaded.asyncify.wasm',
+    'ort-wasm-simd-threaded.asyncify.mjs',
+  ]) {
+    assert.ok(entries.includes(filename), `Missing versioned runtime file: ${filename}`);
+  }
+});
+
+test('70. Serving configs (server.ts, vercel.json, vite.config.ts) forbid SPA fallback, set no-transform, and disable SW CacheFirst on neural-runtime', async () => {
+  const [serverSrc, vercelSrc, viteSrc] = await Promise.all([
+    fs.readFile(path.resolve(process.cwd(), 'server.ts'), 'utf-8'),
+    fs.readFile(path.resolve(process.cwd(), 'vercel.json'), 'utf-8'),
+    fs.readFile(path.resolve(process.cwd(), 'vite.config.ts'), 'utf-8'),
+  ]);
+
+  assert.ok(serverSrc.includes('app.use("/neural-runtime"'));
+  assert.ok(serverSrc.includes('no-transform'));
+  assert.ok(serverSrc.includes('res.status(404).json'));
+
+  const vercelJson = JSON.parse(vercelSrc);
+  assert.ok(String(vercelJson.rewrites[0].source).includes('neural-runtime/'));
+
+  assert.ok(viteSrc.includes('navigateFallbackDenylist'));
+  assert.ok(viteSrc.includes('neural-runtime'));
+  assert.ok(viteSrc.includes("handler: 'NetworkOnly'"));
+});
+
+test('71. Real versioned runtime files in public/neural-runtime match every manifest size and SHA-256', async () => {
+  const runtimeDir = path.resolve(process.cwd(), 'public/neural-runtime/ort-1.31.1-ucc-1.2.2');
+  const runtimeArtifacts = KOKORO_V1_MANIFEST.artifacts.filter((a) =>
+    a.url.startsWith(NEURAL_RUNTIME_BASE_PATH)
+  );
+  assert.equal(runtimeArtifacts.length, 6);
+
+  for (const art of runtimeArtifacts) {
+    const filename = art.url.slice(NEURAL_RUNTIME_BASE_PATH.length);
+    const bytes = await fs.readFile(path.join(runtimeDir, filename));
+    assert.equal(bytes.byteLength, art.sizeBytes, `Byte length mismatch for ${art.id}`);
+    const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+    assert.equal(digest, art.sha256, `SHA-256 mismatch for ${art.id}`);
+  }
+});
+
+test('72. Reload inspection preserves valid WebGPU installation metadata and status', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const env = {
+    openCache,
+    deleteCache,
+    readMeta: async () => storedMeta,
+    writeMeta: async (m: StoredModelMetadata) => {
+      storedMeta = m;
+    },
+    isOnline: () => true,
+    estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+    fetchFn: async (input: RequestInfo | URL) =>
+      new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+  };
+
+  const mgr1 = new NeuralModelManager(env, manifest);
+  const res = await mgr1.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  assert.equal(res.ok, true);
+
+  // Simulate full page reload by creating a fresh NeuralModelManager reading same storage
+  const mgrAfterReload = new NeuralModelManager(env, manifest);
+  const inspection = await mgrAfterReload.inspectStoredModel('webgpu');
+  assert.equal(inspection.status, 'downloaded');
+  assert.equal(inspection.presentArtifactIds.length, 8);
+  assert.equal(inspection.missingArtifactIds.length, 0);
+  assert.equal(inspection.remainingBytes, 0);
+});
+
+test('73. KokoroRuntimeController uses persisted wasm fallback backend even when device capabilities support webgpu', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  let loadedBackend: string | null = null;
+  const worker = new FakeWorker((cmd, w) => {
+    if (cmd.type === 'LOAD_MODEL') {
+      loadedBackend = String(cmd.payload?.backend || '');
+      w.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 5 } });
+    }
+  });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => worker,
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'webgpu', webGpu: true })
+  );
+  const loadRes = await runtime.ensureModelLoaded();
+  assert.equal(loadRes.ok, true);
+  assert.equal(loadedBackend, 'wasm');
+});
+
+test('74. Worker implementation verifies pinned ORT version, uses cached Blob glue URLs offline, and releases model buffer after session init', async () => {
+  const workerSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/utils/tts/local/kokoro.worker.ts'),
+    'utf-8'
+  );
+  assert.ok(workerSrc.includes('ORT_PINNED_VERSION'));
+  assert.ok(workerSrc.includes('NEURAL_RUNTIME_BASE_PATH'));
+  assert.ok(workerSrc.includes("'text/javascript'"));
+  assert.ok(workerSrc.includes('URL.revokeObjectURL'));
+  assert.ok(workerSrc.includes('buffers.clear()'));
+});
+
+test('75. Retry loop automatically purges poisoned holpdf-neural-runtime-v1 cache entry and succeeds without manual deletion', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache, cachesMap } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  const glueUrl = `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.mjs`;
+  let attempts = 0;
+
+  // Pre-seed poisoned runtime cache
+  const runtimeCache = await openCache('holpdf-neural-runtime-v1');
+  await runtimeCache.put(
+    glueUrl,
+    new Response('<!doctype html>', { status: 200, headers: { 'content-type': 'text/html' } })
+  );
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => null,
+      writeMeta: async () => {},
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url === glueUrl) {
+          attempts += 1;
+          if (attempts === 1) {
+            return new Response('<!doctype html>stale', {
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+            });
+          }
+        }
+        return new Response(new Uint8Array(payloads[url]), { status: 200 });
+      },
+    },
+    manifest
+  );
+
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  assert.equal(res.ok, true);
+  assert.equal(attempts, 2);
+  assert.equal(await runtimeCache.match(glueUrl), undefined);
+  assert.equal(cachesMap.get(NEURAL_CACHE_NAME)?.size, 8);
+});
+
+test('76. Stale model revision in stored metadata triggers incomplete revisionMismatch status requiring verification/repair', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  const currentMeta = storedMeta as StoredModelMetadata | null;
+  assert.ok(currentMeta);
+  storedMeta = { ...currentMeta, revision: 'legacy-rev-v0' };
+
+  const inspection = await manager.inspectStoredModel('wasm');
+  assert.equal(inspection.revisionMismatch, true);
+  assert.equal(inspection.status, 'incomplete');
+});
+
+test('77. deleteModel() removes all cached neural artifacts, runtime cache, metadata, and install diagnostic', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache, cachesMap } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      deleteMeta: async () => {
+        storedMeta = null;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.equal(cachesMap.get(NEURAL_CACHE_NAME)?.size, 8);
+  assert.ok(neuralDiagnostics.getInstallDiagnostic() !== null);
+
+  await manager.deleteModel();
+  assert.equal(cachesMap.get(NEURAL_CACHE_NAME), undefined);
+  assert.equal(storedMeta, null);
+  assert.equal(neuralDiagnostics.getInstallDiagnostic(), null);
+});
+
+test('78. Inspecting stored artifacts measures header/blob size cleanly without failing on cached valid entries', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) =>
+        new Response(new Uint8Array(payloads[String(input)]), {
+          status: 200,
+          headers: { 'content-length': String(payloads[String(input)].byteLength) },
+        }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'webgpu' });
+  const inspection = await manager.inspectStoredModel('webgpu');
+  assert.equal(inspection.totalCachedBytes, getArtifactsForBackend('webgpu', manifest).reduce((s, a) => s + (a.sizeBytes || 0), 0));
+  assert.equal(inspection.remainingBytes, 0);
+  assert.equal(inspection.commonArtifactsAllValid, true);
+});
+
+test('79. Streaming reader pre-allocation preserves exact binary bytes for large artifacts when Content-Length is present or inaccurate', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        const bytes = new Uint8Array(payloads[String(input)]);
+        // Deliberately pass a smaller Content-Length on one file to exercise overflow path
+        const wrongLen = String(bytes.byteLength - 8);
+        return new Response(bytes, { status: 200, headers: { 'content-length': wrongLen } });
+      },
+    },
+    manifest
+  );
+
+  const res = await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  assert.equal(res.ok, true);
+});
+
+test('80. NeuralVoicePanel renders clean initial mobile-safe state without affecting existing main playback defaults', () => {
+  const html = renderToStaticMarkup(
+    React.createElement(NeuralVoicePanel, {
+      selectedBrowserVoice: { id: 'default', name: 'Français', language: 'fr-FR', tone: 'neutral', rate: 1, pitch: 1 },
+      onStopExternalSpeech: () => {},
+      onFallbackToStandardVoices: () => {},
+    })
+  );
+  assert.ok(html.includes('Holpdf Neural Voice'));
+  assert.ok(!html.includes('text-[11px] text-slate-400 truncate'));
+
+  const engine = new ContinuousPlaybackEngine();
+  assert.equal(engine.getState().status, 'idle');
+  assert.equal(new BrowserEngine().type, 'browser');
+});
+

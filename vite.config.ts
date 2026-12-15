@@ -70,7 +70,7 @@ export default defineConfig(() => {
             '**/ort*',
             '**/uccharan*',
           ],
-          navigateFallbackDenylist: [/^\/api\//, /^\/privacy\.html$/, /^\/terms\.html$/, /^\/about\.html$/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/neural-runtime\//, /^\/privacy\.html$/, /^\/terms\.html$/, /^\/about\.html$/],
           maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
           runtimeCaching: [
             {
@@ -103,17 +103,7 @@ export default defineConfig(() => {
             },
             {
               urlPattern: /\/neural-runtime\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'holpdf-neural-runtime-v1',
-                expiration: {
-                  maxEntries: 12,
-                  maxAgeSeconds: 60 * 60 * 24 * 180,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
+              handler: 'NetworkOnly',
             },
           ],
         },

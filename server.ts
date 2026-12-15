@@ -1,4 +1,5 @@
 import express from "express";
+import fs from "fs";
 import http from "http";
 import path from "path";
 import dotenv from "dotenv";
@@ -36,6 +37,61 @@ app.use((req, res, next) => {
     return res.status(204).end();
   }
   next();
+});
+
+const NEURAL_RUNTIME_MIME_BY_EXT: Record<string, string> = {
+  ".wasm": "application/wasm",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".ucd": "application/octet-stream",
+};
+
+function resolveNeuralRuntimeRoot(): string {
+  if (process.env.NODE_ENV === "production") {
+    const distNeural = path.join(process.cwd(), "dist", "neural-runtime");
+    if (fs.existsSync(distNeural)) {
+      return distNeural;
+    }
+  }
+  return path.join(process.cwd(), "public", "neural-runtime");
+}
+
+app.use("/neural-runtime", (req, res) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
+  }
+
+  const rawPath = (req.path || "/").replace(/^\/+/, "");
+  const normalizedPath = path.posix.normalize(rawPath);
+  if (!normalizedPath || normalizedPath.startsWith("..") || normalizedPath.includes("\0")) {
+    return res.status(400).json({ error: "INVALID_NEURAL_RUNTIME_PATH" });
+  }
+
+  const rootDir = resolveNeuralRuntimeRoot();
+  const targetFile = path.resolve(rootDir, normalizedPath);
+  if (!targetFile.startsWith(path.resolve(rootDir) + path.sep)) {
+    return res.status(403).json({ error: "FORBIDDEN_NEURAL_RUNTIME_PATH" });
+  }
+
+  if (!fs.existsSync(targetFile) || !fs.statSync(targetFile).isFile()) {
+    return res.status(404).json({
+      error: "NEURAL_RUNTIME_ASSET_NOT_FOUND",
+      path: `/neural-runtime/${normalizedPath}`,
+    });
+  }
+
+  const ext = path.extname(targetFile).toLowerCase();
+  const mime = NEURAL_RUNTIME_MIME_BY_EXT[ext] || "application/octet-stream";
+  res.setHeader("Content-Type", mime);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  // no-transform prevents proxies/CDNs from altering .mjs or .wasm bytes in transit
+  res.setHeader(
+    "Cache-Control",
+    normalizedPath.includes("ort-") && normalizedPath.includes("/")
+      ? "public, max-age=31536000, immutable, no-transform"
+      : "public, max-age=3600, no-transform"
+  );
+  return res.sendFile(targetFile);
 });
 
 app.use(express.static(path.join(process.cwd(), "public")));

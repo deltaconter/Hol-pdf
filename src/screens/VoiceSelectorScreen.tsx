@@ -116,6 +116,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
   const [compareVolume, setCompareVolume] = useState<number>(0.9);
   const [compareExcerptType, setCompareExcerptType] = useState<ComparisonExcerptType>('default');
   const [consentedSelectionKey, setConsentedSelectionKey] = useState<string | null>(null);
+  const [isNeuralConsentModalOpen, setIsNeuralConsentModalOpen] = useState(false);
 
   const previewGenRef = useRef<number>(0);
   const previewHandleRef = useRef<SpeechChunkHandle | null>(null);
@@ -421,7 +422,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
             : 'bg-[#0e1322]/90 border-slate-800/80 hover:border-slate-700'
         }`}
       >
-        <div className="flex items-start justify-between gap-2.5">
+        <div className="flex flex-col min-[400px]:flex-row min-[400px]:items-start justify-between gap-2.5">
           <div className="flex items-start gap-3 min-w-0 flex-1">
             <div className="relative w-10 h-10 rounded-full p-[1.5px] flex-shrink-0 bg-gradient-to-tr from-purple-500 to-cyan-400 dark:from-red-600 dark:to-rose-500">
               <div className="w-full h-full rounded-full bg-[#090e1f] flex items-center justify-center text-purple-300">
@@ -435,15 +436,15 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
             </div>
 
             <div className="min-w-0 flex-1 space-y-0.5">
-              <div className="flex items-center gap-2">
-                <h3 className="text-xs font-semibold text-slate-100 truncate">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-xs font-semibold text-slate-100 leading-snug break-words">
                   {voice.displayName}
                 </h3>
               </div>
-              <p className="text-[11px] text-slate-400 truncate">
+              <p className="text-[11px] text-slate-300 leading-snug break-words">
                 {metaParts.join(' · ')}
               </p>
-              <div className="flex items-center gap-2 flex-wrap text-[10px]">
+              <div className="flex items-center gap-2 flex-wrap text-[11px]">
                 <span className={`font-medium ${getPerformanceLabelTone(performance.category)}`}>
                   {perfSummary}
                 </span>
@@ -458,7 +459,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
 
           {/* Card Controls */}
           <div
-            className="flex items-center gap-1 flex-shrink-0"
+            className="flex items-center justify-end gap-1.5 flex-shrink-0"
             onClick={(e) => e.stopPropagation()}
           >
             <button
@@ -466,7 +467,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
               onClick={() => handleListenSample(toVoiceOption(voice))}
               title={isPreviewingThis ? 'Arrêter l’extrait' : 'Écouter un extrait'}
               aria-label={`Écouter ${voice.displayName}`}
-              className={`min-w-[36px] min-h-[36px] p-2 rounded-xl transition-colors cursor-pointer flex items-center justify-center ${
+              className={`min-w-[40px] min-h-[40px] p-2 rounded-xl transition-colors cursor-pointer flex items-center justify-center ${
                 isPreviewingThis
                   ? 'bg-emerald-500/20 text-emerald-300'
                   : 'text-slate-400 hover:text-emerald-300 hover:bg-slate-800'
@@ -620,7 +621,10 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+        <div
+          data-testid="voice-catalog-filters"
+          className="grid grid-cols-2 sm:flex sm:flex-wrap items-stretch sm:items-center gap-1.5"
+        >
           <select
             aria-label="Filtrer par langue"
             value={languageFilter}
@@ -628,7 +632,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
               setLanguageFilter(e.target.value);
               setRegionFilter('all');
             }}
-            className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0e1322] border border-slate-800 text-[11px] text-slate-200 focus:outline-none cursor-pointer"
+            className="w-full sm:w-auto min-w-0 min-h-[40px] px-2.5 py-1.5 rounded-lg bg-[#0e1322] border border-slate-800 text-[11px] text-slate-200 focus:outline-none cursor-pointer"
           >
             <option value="all">Toutes langues</option>
             {availableLanguages.map((lang) => (
@@ -643,7 +647,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
               aria-label="Filtrer par région"
               value={regionFilter}
               onChange={(e) => setRegionFilter(e.target.value)}
-              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0e1322] border border-slate-800 text-[11px] text-slate-200 focus:outline-none cursor-pointer"
+              className="w-full sm:w-auto min-w-0 min-h-[40px] px-2.5 py-1.5 rounded-lg bg-[#0e1322] border border-slate-800 text-[11px] text-slate-200 focus:outline-none cursor-pointer"
             >
               <option value="all">Tous accents</option>
               {availableRegions.map((reg) => (
@@ -661,7 +665,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
                 prev === 'all' ? 'local' : prev === 'local' ? 'remote' : 'all'
               )
             }
-            className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
+            className={`w-full sm:w-auto min-w-0 min-h-[40px] px-2.5 py-1.5 rounded-lg border text-[11px] font-medium whitespace-normal text-center leading-tight cursor-pointer transition-colors ${
               originFilter !== 'all'
                 ? 'bg-purple-600/20 border-purple-500/50 text-purple-200'
                 : 'bg-[#0e1322] border-slate-800 text-slate-300'
@@ -677,13 +681,13 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
           <button
             type="button"
             onClick={() => setFavoritesOnly((prev) => !prev)}
-            className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap inline-flex items-center gap-1 cursor-pointer transition-colors ${
+            className={`w-full sm:w-auto min-w-0 min-h-[40px] px-2.5 py-1.5 rounded-lg border text-[11px] font-medium whitespace-normal inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
               favoritesOnly
                 ? 'bg-rose-500/20 border-rose-500/50 text-rose-200'
                 : 'bg-[#0e1322] border-slate-800 text-slate-300'
             }`}
           >
-            <Heart size={11} fill={favoritesOnly ? 'currentColor' : 'none'} />
+            <Heart size={12} fill={favoritesOnly ? 'currentColor' : 'none'} className="shrink-0" />
             <span>Favoris</span>
           </button>
         </div>
@@ -749,6 +753,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
                 onFallbackToStandardVoices={() => {
                   catalogStartRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                 }}
+                onConsentModalOpenChange={setIsNeuralConsentModalOpen}
                 playerRefOut={neuralPlayerRef}
               />
             </Suspense>
@@ -851,32 +856,41 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
         </div>
       </div>
 
-      {/* Bottom Action Bar */}
-      <div className="p-3.5 bg-[#080d1a]/95 border-t border-slate-800/80 z-20">
-        <div className="max-w-2xl mx-auto flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => handleListenSample(selectedVoice)}
-            className="flex-1 min-h-[44px] py-2.5 px-4 rounded-xl bg-gradient-to-r from-teal-600 via-emerald-600 to-cyan-600 hover:from-teal-500 hover:to-cyan-500 text-white text-xs font-semibold tracking-wide flex items-center justify-center gap-2 shadow-[0_4px_20px_rgba(16,185,129,0.35)] active:scale-[0.98] transition-all cursor-pointer"
-          >
-            {isPlayingPreview ? <Square size={14} fill="currentColor" /> : <Play size={15} fill="currentColor" />}
-            <span className="truncate">
-              {isPlayingPreview ? 'Arrêter l’extrait' : `Écouter "${selectedVoice.name}"`}
-            </span>
-          </button>
-
-          {selectedCompareVoices.length >= 2 && (
+      {/* Bottom Action Bar — hidden when consent modal or comparator is open so it never masks modal actions */}
+      {!isNeuralConsentModalOpen && !showComparator && (
+        <div
+          data-testid="voice-selector-bottom-bar"
+          className="p-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] bg-[#080d1a]/95 border-t border-slate-800/80 z-20"
+        >
+          <div className="max-w-2xl mx-auto flex flex-col min-[380px]:flex-row items-stretch min-[380px]:items-center gap-2">
             <button
               type="button"
-              onClick={handleOpenComparator}
-              className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-purple-600 dark:bg-red-600 hover:opacity-90 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-opacity shrink-0"
+              onClick={() => handleListenSample(selectedVoice)}
+              className="flex-1 min-h-[44px] py-2.5 px-4 rounded-xl bg-gradient-to-r from-teal-600 via-emerald-600 to-cyan-600 hover:from-teal-500 hover:to-cyan-500 text-white text-xs font-semibold tracking-wide flex items-center justify-center gap-2 shadow-[0_4px_20px_rgba(16,185,129,0.35)] active:scale-[0.98] transition-all cursor-pointer min-w-0"
             >
-              <SlidersHorizontal size={14} />
-              <span>Comparer ({selectedCompareVoices.length})</span>
+              {isPlayingPreview ? (
+                <Square size={14} fill="currentColor" className="shrink-0" />
+              ) : (
+                <Play size={15} fill="currentColor" className="shrink-0" />
+              )}
+              <span className="truncate">
+                {isPlayingPreview ? 'Arrêter l’extrait' : `Écouter "${selectedVoice.name}"`}
+              </span>
             </button>
-          )}
+
+            {selectedCompareVoices.length >= 2 && (
+              <button
+                type="button"
+                onClick={handleOpenComparator}
+                className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-purple-600 dark:bg-red-600 hover:opacity-90 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-opacity shrink-0"
+              >
+                <SlidersHorizontal size={14} />
+                <span>Comparer ({selectedCompareVoices.length})</span>
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Sequential Voice Comparator Sheet */}
       {showComparator && (
@@ -884,10 +898,10 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
           role="dialog"
           aria-modal="true"
           aria-label="Comparateur de voix"
-          className="absolute inset-0 z-40 bg-[#040612]/90 backdrop-blur-sm flex flex-col justify-end sm:justify-center p-3"
+          className="fixed inset-0 z-[9990] bg-[#040612]/90 backdrop-blur-sm flex flex-col justify-end sm:justify-center px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))] overscroll-contain"
         >
-          <div className="w-full max-w-lg mx-auto rounded-2xl bg-[#0b1020] border border-slate-700/80 shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
-            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+          <div className="w-full max-w-lg mx-auto rounded-2xl bg-[#0b1020] border border-slate-700/80 shadow-2xl overflow-hidden flex flex-col min-h-0 max-h-[min(90vh,calc(100dvh-1.5rem))]">
+            <div className="flex-shrink-0 px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-bold text-slate-100">Comparateur de voix</h3>
                 <p className="text-[11px] text-slate-400">
@@ -901,13 +915,13 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
                   setShowComparator(false);
                 }}
                 aria-label="Fermer le comparateur"
-                className="min-w-[36px] min-h-[36px] p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer flex items-center justify-center"
+                className="min-w-[44px] min-h-[44px] p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer flex items-center justify-center shrink-0"
               >
                 <X size={18} />
               </button>
             </div>
 
-            <div className="p-4 space-y-4 overflow-y-auto no-scrollbar">
+            <div className="flex-1 min-h-0 p-4 space-y-4 overflow-y-auto overscroll-contain no-scrollbar">
               {/* Selected voices to compare */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-[11px] text-slate-400">
@@ -1067,7 +1081,7 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
               )}
             </div>
 
-            <div className="px-4 py-3 border-t border-slate-800 bg-[#080d1a] flex items-center gap-2">
+            <div className="flex-shrink-0 px-4 py-3 border-t border-slate-800 bg-[#080d1a] flex flex-wrap items-center gap-2">
               {comparisonSnapshot.status === 'playing' ? (
                 <button
                   type="button"

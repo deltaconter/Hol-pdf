@@ -5,6 +5,12 @@ export const KOKORO_MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 export const KOKORO_MODEL_VERSION = '1.0';
 export const KOKORO_MODEL_REVISION = '1939ad2a8e416c0acfeecc08a694d14ef25f2231';
 
+export const ORT_PINNED_VERSION = '1.31.1';
+export const UCCHARAN_PINNED_VERSION = '1.2.2';
+export const NEURAL_RUNTIME_VERSION_TAG = `ort-${ORT_PINNED_VERSION}-ucc-${UCCHARAN_PINNED_VERSION}`;
+export const NEURAL_RUNTIME_BASE_PATH = `/neural-runtime/${NEURAL_RUNTIME_VERSION_TAG}/`;
+export const NEURAL_ENGINE_VERSION_LABEL = `onnxruntime-web@${ORT_PINNED_VERSION} / uccharan@${UCCHARAN_PINNED_VERSION}`;
+
 const HF_BASE_URL = `https://huggingface.co/${KOKORO_MODEL_ID}/resolve/${KOKORO_MODEL_REVISION}`;
 
 export const KOKORO_V1_ARTIFACTS: ModelArtifactDescriptor[] = [
@@ -56,8 +62,8 @@ export const KOKORO_V1_ARTIFACTS: ModelArtifactDescriptor[] = [
     id: 'uccharan-fr-pack',
     label: 'Dictionnaire phonétique français (fr.ucd)',
     kind: 'phonemizer-data',
-    url: '/neural-runtime/fr.ucd',
-    cacheKey: '/neural-runtime/fr.ucd',
+    url: `${NEURAL_RUNTIME_BASE_PATH}fr.ucd`,
+    cacheKey: `${NEURAL_RUNTIME_BASE_PATH}fr.ucd`,
     sizeBytes: 181277,
     sha256: 'f09e6d36ebf29950099d3df4b4587ce9409b68f52085d700b6418ba11ca2dec9',
     requiredForOffline: true,
@@ -67,8 +73,8 @@ export const KOKORO_V1_ARTIFACTS: ModelArtifactDescriptor[] = [
     id: 'uccharan-wasm',
     label: 'Moteur phonétique local (WASM)',
     kind: 'phonemizer-wasm',
-    url: '/neural-runtime/uccharan_wasm_bg.wasm',
-    cacheKey: '/neural-runtime/uccharan_wasm_bg.wasm',
+    url: `${NEURAL_RUNTIME_BASE_PATH}uccharan_wasm_bg.wasm`,
+    cacheKey: `${NEURAL_RUNTIME_BASE_PATH}uccharan_wasm_bg.wasm`,
     sizeBytes: 2838956,
     sha256: '7b4f782e3b2c82c9ea6cd65f5d1fa89c6b72aa21120f64b7eada644aebf2e220',
     requiredForOffline: true,
@@ -78,8 +84,8 @@ export const KOKORO_V1_ARTIFACTS: ModelArtifactDescriptor[] = [
     id: 'ort-wasm-simd',
     label: 'Runtime ONNX WebAssembly (SIMD)',
     kind: 'ort-wasm',
-    url: '/neural-runtime/ort-wasm-simd-threaded.wasm',
-    cacheKey: '/neural-runtime/ort-wasm-simd-threaded.wasm',
+    url: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.wasm`,
+    cacheKey: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.wasm`,
     sizeBytes: 14848852,
     sha256: '4b884c203b0fa48d057be3332c65513ff85aa3c5bddd6946acc0fab7ecda001d',
     requiredForOffline: true,
@@ -89,8 +95,8 @@ export const KOKORO_V1_ARTIFACTS: ModelArtifactDescriptor[] = [
     id: 'ort-wasm-glue',
     label: 'Chargeur ONNX WebAssembly',
     kind: 'ort-glue',
-    url: '/neural-runtime/ort-wasm-simd-threaded.mjs',
-    cacheKey: '/neural-runtime/ort-wasm-simd-threaded.mjs',
+    url: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.mjs`,
+    cacheKey: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.mjs`,
     sizeBytes: 24738,
     sha256: '30ed0b5cd1182ede931fea448afb567d4dc705ec957af09f108a2be5f770dac3',
     requiredForOffline: true,
@@ -100,8 +106,8 @@ export const KOKORO_V1_ARTIFACTS: ModelArtifactDescriptor[] = [
     id: 'ort-webgpu-wasm',
     label: 'Runtime ONNX WebGPU / Asyncify (WASM)',
     kind: 'ort-wasm',
-    url: '/neural-runtime/ort-wasm-simd-threaded.asyncify.wasm',
-    cacheKey: '/neural-runtime/ort-wasm-simd-threaded.asyncify.wasm',
+    url: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.wasm`,
+    cacheKey: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.wasm`,
     sizeBytes: 28747738,
     sha256: 'ca319e9539cd0f1e291cf56074760121eaf39650f5dbf84b6e52c07f4b2944ec',
     requiredForOffline: true,
@@ -111,10 +117,10 @@ export const KOKORO_V1_ARTIFACTS: ModelArtifactDescriptor[] = [
     id: 'ort-webgpu-glue',
     label: 'Chargeur ONNX WebGPU / Asyncify',
     kind: 'ort-glue',
-    url: '/neural-runtime/ort-wasm-simd-threaded.asyncify.mjs',
-    cacheKey: '/neural-runtime/ort-wasm-simd-threaded.asyncify.mjs',
+    url: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.mjs`,
+    cacheKey: `${NEURAL_RUNTIME_BASE_PATH}ort-wasm-simd-threaded.asyncify.mjs`,
     sizeBytes: 53457,
-    sha256: '59cf781530e1a16df2a291d8798e3ec1152467edaec402d6f9599d85047c302',
+    sha256: '59cf781530e1a16df2a291d78798e3ec1152467edaec402d6f9599d85047c302',
     requiredForOffline: true,
     backend: 'webgpu',
   },
@@ -160,6 +166,14 @@ export function getArtifactsForBackend(
       artifact.backend === 'all' ||
       artifact.backend === undefined ||
       artifact.backend === effectiveBackend
+  );
+}
+
+export function getCommonArtifacts(
+  manifest: ModelManifest = KOKORO_V1_MANIFEST
+): ModelArtifactDescriptor[] {
+  return manifest.artifacts.filter(
+    (artifact) => artifact.backend === 'all' || artifact.backend === undefined
   );
 }
 

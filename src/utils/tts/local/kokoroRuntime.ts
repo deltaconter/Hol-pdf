@@ -146,8 +146,19 @@ export class KokoroRuntimeController {
     this.capabilities = caps;
     neuralDiagnostics.setCapabilities(caps);
 
-    const inspectBackend = caps.recommendedBackend === 'unavailable' ? 'wasm' : caps.recommendedBackend;
-    const inspection = await this.modelManager.inspectStoredModel(inspectBackend);
+    const defaultBackend =
+      caps.recommendedBackend === 'unavailable' ? 'wasm' : caps.recommendedBackend;
+    let inspection = await this.modelManager.inspectStoredModel(defaultBackend);
+    if (
+      inspection.status !== 'downloaded' &&
+      defaultBackend === 'webgpu' &&
+      inspection.metadata?.backend === 'wasm'
+    ) {
+      const wasmInspection = await this.modelManager.inspectStoredModel('wasm');
+      if (wasmInspection.status === 'downloaded') {
+        inspection = wasmInspection;
+      }
+    }
     if (!this.loadPromise && this.modelStatus !== 'ready' && this.modelStatus !== 'loading') {
       this.modelStatus = inspection.status;
     }
@@ -345,19 +356,37 @@ export class KokoroRuntimeController {
         return { ok: false as const, error: err };
       }
 
-      const targetBackend =
+      let targetBackend =
         options?.preferredBackend && options.preferredBackend !== 'unavailable'
           ? options.preferredBackend
           : caps.recommendedBackend;
 
-      const inspection = await this.modelManager.inspectStoredModel(targetBackend);
+      let inspection = await this.modelManager.inspectStoredModel(targetBackend);
+      if (
+        !options?.preferredBackend &&
+        inspection.status !== 'downloaded' &&
+        targetBackend === 'webgpu' &&
+        inspection.metadata?.backend === 'wasm'
+      ) {
+        const wasmInspection = await this.modelManager.inspectStoredModel('wasm');
+        if (wasmInspection.status === 'downloaded') {
+          targetBackend = 'wasm';
+          inspection = wasmInspection;
+        }
+      }
+
       if (inspection.status !== 'downloaded') {
         const err = createNeuralError(
           inspection.status === 'incomplete' ? 'invalid-model' : 'missing-resource',
           inspection.status === 'incomplete'
-            ? 'Le modèle local est incomplet ou obsolète. Supprimez puis téléchargez le modèle.'
+            ? 'Le modèle local est incomplet ou obsolète. Vous pouvez réparer l’installation sans tout supprimer.'
             : 'Téléchargez le modèle local avant de démarrer la synthèse vocale.',
-          { canDeleteModel: inspection.status === 'incomplete' }
+          {
+            canDeleteModel: inspection.status === 'incomplete',
+            canRepair: inspection.status === 'incomplete',
+            canFallbackToWasm:
+              inspection.status === 'incomplete' && targetBackend === 'webgpu',
+          }
         );
         this.modelStatus = inspection.status;
         this.lastError = err;
@@ -704,9 +733,18 @@ export class KokoroRuntimeController {
       }
     }
 
-    const inspection = await this.modelManager.inspectStoredModel(
-      this.capabilities?.recommendedBackend ?? 'wasm'
-    );
+    const defaultBackend = this.capabilities?.recommendedBackend ?? 'wasm';
+    let inspection = await this.modelManager.inspectStoredModel(defaultBackend);
+    if (
+      inspection.status !== 'downloaded' &&
+      defaultBackend === 'webgpu' &&
+      inspection.metadata?.backend === 'wasm'
+    ) {
+      const wasmInspection = await this.modelManager.inspectStoredModel('wasm');
+      if (wasmInspection.status === 'downloaded') {
+        inspection = wasmInspection;
+      }
+    }
     this.modelStatus = inspection.status;
     this.notify();
   }

@@ -5,10 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
+    "predev": "npm run prepare:neural",
     "icons": "node scripts/generate-icons.cjs",
     "prepare:neural": "node scripts/prepare-neural-runtime.cjs",
-    "build": "npm run icons && npm run prepare:neural && mkdir -p public/cmaps && cp -r node_modules/pdfjs-dist/cmaps/* public/cmaps/ && vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
-    "build:web": "npm run icons && npm run prepare:neural && mkdir -p public/cmaps && cp -r node_modules/pdfjs-dist/cmaps/* public/cmaps/ && vite build",
+    "verify:neural": "node scripts/prepare-neural-runtime.cjs --verify-dist",
+    "build": "npm run icons && npm run prepare:neural && mkdir -p public/cmaps && cp -r node_modules/pdfjs-dist/cmaps/* public/cmaps/ && vite build && npm run verify:neural && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
+    "build:web": "npm run icons && npm run prepare:neural && mkdir -p public/cmaps && cp -r node_modules/pdfjs-dist/cmaps/* public/cmaps/ && vite build && npm run verify:neural",
     "start": "node dist/server.cjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
@@ -31,11 +33,11 @@
     "idb-keyval": "^6.3.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
-    "onnxruntime-web": "^1.31.1",
+    "onnxruntime-web": "1.31.1",
     "pdfjs-dist": "^6.3.289",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "uccharan": "^1.2.2",
+    "uccharan": "1.2.2",
     "vite": "^8.3.0"
   },
   "devDependencies": {

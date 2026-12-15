@@ -7,7 +7,12 @@ import {
   NEURAL_CACHE_NAME,
   NEURAL_SAMPLE_RATE,
 } from './localConfig';
-import { getArtifactsForBackend, KOKORO_V1_MANIFEST } from './modelManifest';
+import {
+  getArtifactsForBackend,
+  KOKORO_V1_MANIFEST,
+  NEURAL_RUNTIME_BASE_PATH,
+  ORT_PINNED_VERSION,
+} from './modelManifest';
 import {
   KOKORO_MAX_STYLE_INDEX,
   KOKORO_MAX_TOKEN_IDS,
@@ -29,6 +34,10 @@ interface OrtSessionLike {
 }
 
 interface OrtModuleLike {
+  versions?: {
+    web?: string;
+    common?: string;
+  };
   env: {
     wasm: {
       wasmPaths?: string | { wasm?: string; mjs?: string };
@@ -215,13 +224,16 @@ async function handleLoadModel(
     if (!g2pInitialized) {
       await initUccharan({
         wasm: ucWasmBuf,
-        dataBaseUrl: '/neural-runtime/',
+        dataBaseUrl: NEURAL_RUNTIME_BASE_PATH,
       });
       await loadLanguage('fr', new Uint8Array(frPackBuf));
       g2pInitialized = true;
     }
+    buffers.delete('uccharan-wasm');
+    buffers.delete('uccharan-fr-pack');
 
     if (isCancelled(operationId)) {
+      buffers.clear();
       postWorkerEvent({ type: 'CANCELLED', operationId });
       return;
     }
@@ -236,62 +248,104 @@ async function handleLoadModel(
     let fallbackUsed = false;
     let fallbackReason: string | null = null;
     let ort: OrtModuleLike;
+    const blobUrlsToRevoke: string[] = [];
+
+    const configureOrtWasmFromCache = (
+      targetOrt: OrtModuleLike,
+      wasmBuf: ArrayBuffer | undefined,
+      glueBuf: ArrayBuffer | undefined
+    ) => {
+      if (targetOrt.versions?.web && targetOrt.versions.web !== ORT_PINNED_VERSION) {
+        throw new Error(
+          `RUNTIME_VERSION_MISMATCH:expected=${ORT_PINNED_VERSION}:actual=${targetOrt.versions.web}`
+        );
+      }
+      targetOrt.env.wasm.numThreads = threadCount;
+      targetOrt.env.wasm.proxy = false;
+      targetOrt.env.wasm.simd = true;
+
+      if (wasmBuf) {
+        targetOrt.env.wasm.wasmBinary = new Uint8Array(wasmBuf);
+      }
+      if (glueBuf && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        const glueUrl = URL.createObjectURL(
+          new Blob([glueBuf], { type: 'text/javascript' })
+        );
+        blobUrlsToRevoke.push(glueUrl);
+        targetOrt.env.wasm.wasmPaths = { mjs: glueUrl };
+      } else {
+        targetOrt.env.wasm.wasmPaths = NEURAL_RUNTIME_BASE_PATH;
+      }
+    };
 
     try {
-      ort = await importOrtForBackend(targetFlavor);
-      ort.env.wasm.wasmPaths = '/neural-runtime/';
-      ort.env.wasm.numThreads = threadCount;
-      ort.env.wasm.proxy = false;
-      ort.env.wasm.simd = true;
+      try {
+        ort = await importOrtForBackend(targetFlavor);
+        const ortWasmKey = targetFlavor === 'webgpu' ? 'ort-webgpu-wasm' : 'ort-wasm-simd';
+        const ortGlueKey = targetFlavor === 'webgpu' ? 'ort-webgpu-glue' : 'ort-wasm-glue';
+        configureOrtWasmFromCache(ort, buffers.get(ortWasmKey), buffers.get(ortGlueKey));
 
-      const ortWasmKey = targetFlavor === 'webgpu' ? 'ort-webgpu-wasm' : 'ort-wasm-simd';
-      const ortWasmBuf = buffers.get(ortWasmKey);
-      if (ortWasmBuf) {
-        ort.env.wasm.wasmBinary = new Uint8Array(ortWasmBuf);
-      }
+        loadedSession = await ort.InferenceSession.create(new Uint8Array(modelBuf), {
+          executionProviders: [targetFlavor],
+        });
+      } catch (primaryErr) {
+        if (targetFlavor === 'webgpu') {
+          fallbackUsed = true;
+          fallbackReason = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+          resolvedBackend = 'wasm';
 
-      loadedSession = await ort.InferenceSession.create(new Uint8Array(modelBuf), {
-        executionProviders: [targetFlavor],
-      });
-    } catch (primaryErr) {
-      if (targetFlavor === 'webgpu') {
-        fallbackUsed = true;
-        fallbackReason = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-        resolvedBackend = 'wasm';
+          try {
+            const fallbackOrt = await importOrtForBackend(loadedOrtFlavor ?? 'wasm');
+            const cachedWasm = buffers.get(
+              loadedOrtFlavor === 'webgpu' ? 'ort-webgpu-wasm' : 'ort-wasm-simd'
+            );
+            const cachedGlue = buffers.get(
+              loadedOrtFlavor === 'webgpu' ? 'ort-webgpu-glue' : 'ort-wasm-glue'
+            );
+            configureOrtWasmFromCache(fallbackOrt, cachedWasm, cachedGlue);
 
-        try {
-          const fallbackOrt = await importOrtForBackend(loadedOrtFlavor ?? 'wasm');
-          fallbackOrt.env.wasm.wasmPaths = '/neural-runtime/';
-          fallbackOrt.env.wasm.numThreads = threadCount;
-          fallbackOrt.env.wasm.proxy = false;
-          fallbackOrt.env.wasm.simd = true;
-
-          const cachedWasm =
-            buffers.get(loadedOrtFlavor === 'webgpu' ? 'ort-webgpu-wasm' : 'ort-wasm-simd');
-          if (cachedWasm) {
-            fallbackOrt.env.wasm.wasmBinary = new Uint8Array(cachedWasm);
+            loadedSession = await fallbackOrt.InferenceSession.create(new Uint8Array(modelBuf), {
+              executionProviders: ['wasm'],
+            });
+          } catch (wasmFallbackErr) {
+            const wasmArtifact = KOKORO_V1_MANIFEST.artifacts.find(
+              (a) => a.id === 'ort-wasm-simd'
+            );
+            const glueArtifact = KOKORO_V1_MANIFEST.artifacts.find(
+              (a) => a.id === 'ort-wasm-glue'
+            );
+            const wasmCacheResp = wasmArtifact
+              ? await cache.match(wasmArtifact.cacheKey)
+              : undefined;
+            const glueCacheResp = glueArtifact
+              ? await cache.match(glueArtifact.cacheKey)
+              : undefined;
+            if (!wasmCacheResp) {
+              throw wasmFallbackErr;
+            }
+            const wasmOnlyOrt = await importOrtForBackend('wasm');
+            configureOrtWasmFromCache(
+              wasmOnlyOrt,
+              await wasmCacheResp.arrayBuffer(),
+              glueCacheResp ? await glueCacheResp.arrayBuffer() : undefined
+            );
+            loadedSession = await wasmOnlyOrt.InferenceSession.create(new Uint8Array(modelBuf), {
+              executionProviders: ['wasm'],
+            });
           }
-
-          loadedSession = await fallbackOrt.InferenceSession.create(new Uint8Array(modelBuf), {
-            executionProviders: ['wasm'],
-          });
-        } catch (wasmFallbackErr) {
-          const wasmCacheResp = await cache.match('/neural-runtime/ort-wasm-simd-threaded.wasm');
-          if (!wasmCacheResp) {
-            throw wasmFallbackErr;
-          }
-          const wasmOnlyOrt = await importOrtForBackend('wasm');
-          wasmOnlyOrt.env.wasm.wasmPaths = '/neural-runtime/';
-          wasmOnlyOrt.env.wasm.numThreads = threadCount;
-          wasmOnlyOrt.env.wasm.proxy = false;
-          wasmOnlyOrt.env.wasm.simd = true;
-          wasmOnlyOrt.env.wasm.wasmBinary = new Uint8Array(await wasmCacheResp.arrayBuffer());
-          loadedSession = await wasmOnlyOrt.InferenceSession.create(new Uint8Array(modelBuf), {
-            executionProviders: ['wasm'],
-          });
+        } else {
+          throw primaryErr;
         }
-      } else {
-        throw primaryErr;
+      }
+    } finally {
+      // Immediately release large 92 MB model + 28 MB WASM temporary buffers and glue Blob URLs
+      buffers.clear();
+      for (const u of blobUrlsToRevoke) {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          // ignore
+        }
       }
     }
 

@@ -8,6 +8,7 @@ import {
 import {
   getManifestKnownTotalBytes,
   KOKORO_V1_MANIFEST,
+  NEURAL_ENGINE_VERSION_LABEL,
 } from './modelManifest';
 import type {
   DeviceCapabilitiesReport,
@@ -16,6 +17,7 @@ import type {
   NeuralBenchmarkSummary,
   NeuralDiagnosticsSnapshot,
   NeuralErrorInfo,
+  NeuralInstallationDiagnosticReport,
   NeuralModelStatus,
   NeuralOfflineStatus,
   NeuralTechnicalReport,
@@ -47,6 +49,7 @@ export class NeuralDiagnosticsCollector {
   private threadCount = 1;
   private wasmSimd = true;
   private lastError: NeuralErrorInfo | null = null;
+  private lastInstallDiagnostic: NeuralInstallationDiagnosticReport | null = null;
 
   private samples: NeuralBenchmarkSample[] = [];
   private initErrorCount = 0;
@@ -54,6 +57,14 @@ export class NeuralDiagnosticsCollector {
   private cancellationCount = 0;
   private webGpuFallbackCount = 0;
   private hasGeneratedSinceLoad = false;
+
+  public setInstallDiagnostic(report: NeuralInstallationDiagnosticReport | null): void {
+    this.lastInstallDiagnostic = report;
+  }
+
+  public getInstallDiagnostic(): NeuralInstallationDiagnosticReport | null {
+    return this.lastInstallDiagnostic;
+  }
 
   public setCapabilities(capabilities: DeviceCapabilitiesReport | null): void {
     this.capabilities = capabilities;
@@ -388,6 +399,77 @@ export class NeuralDiagnosticsCollector {
     };
   }
 
+  public buildInstallationDiagnosticReport(
+    override?: Partial<NeuralInstallationDiagnosticReport>
+  ): NeuralInstallationDiagnosticReport {
+    const base = this.lastInstallDiagnostic;
+    const backendForManifest =
+      override?.backend ??
+      base?.backend ??
+      this.activeBackend ??
+      this.capabilities?.recommendedBackend ??
+      'wasm';
+
+    const report: NeuralInstallationDiagnosticReport = {
+      schemaVersion: 'holpdf-neural-install-diag-v1',
+      generatedAtIso: new Date().toISOString(),
+      failedArtifactId:
+        override?.failedArtifactId ??
+        base?.failedArtifactId ??
+        this.lastError?.failedArtifactId ??
+        null,
+      failedStage: override?.failedStage ?? base?.failedStage ?? null,
+      backend: backendForManifest,
+      engineVersion: NEURAL_ENGINE_VERSION_LABEL,
+      expectedBytes: override?.expectedBytes ?? base?.expectedBytes ?? null,
+      receivedBytes: override?.receivedBytes ?? base?.receivedBytes ?? null,
+      expectedSha256: override?.expectedSha256 ?? base?.expectedSha256 ?? null,
+      receivedSha256: override?.receivedSha256 ?? base?.receivedSha256 ?? null,
+      httpStatus: override?.httpStatus ?? base?.httpStatus ?? null,
+      mimeType: override?.mimeType ?? base?.mimeType ?? null,
+      anomaly:
+        override?.anomaly ??
+        base?.anomaly ??
+        this.lastError?.anomaly ??
+        'none',
+      validArtifactIds: override?.validArtifactIds ?? base?.validArtifactIds ?? [],
+      missingOrInvalidArtifactIds:
+        override?.missingOrInvalidArtifactIds ?? base?.missingOrInvalidArtifactIds ?? [],
+      totalRequiredBytes:
+        override?.totalRequiredBytes ??
+        base?.totalRequiredBytes ??
+        getManifestKnownTotalBytes(backendForManifest),
+      verifiedBytes: override?.verifiedBytes ?? base?.verifiedBytes ?? this.downloadedBytes ?? 0,
+      remainingBytes: override?.remainingBytes ?? base?.remainingBytes ?? null,
+      storageEstimate:
+        override?.storageEstimate ??
+        base?.storageEstimate ??
+        (this.capabilities?.storageEstimate
+          ? {
+              quotaBytes: this.capabilities.storageEstimate.quotaBytes ?? null,
+              usageBytes: this.capabilities.storageEstimate.usageBytes ?? null,
+              availableBytes: this.capabilities.storageEstimate.availableBytes ?? null,
+            }
+          : null),
+      cacheStatus:
+        override?.cacheStatus ??
+        base?.cacheStatus ??
+        (this.capabilities?.cacheStorage === false ? 'unavailable' : 'available'),
+      technicalErrorCode:
+        override?.technicalErrorCode ??
+        base?.technicalErrorCode ??
+        this.lastError?.code ??
+        null,
+      technicalCause:
+        override?.technicalCause ??
+        base?.technicalCause ??
+        this.lastError?.cause ??
+        null,
+      artifacts: override?.artifacts ?? base?.artifacts ?? [],
+    };
+    return report;
+  }
+
   public clear(): void {
     this.samples = [];
     this.initErrorCount = 0;
@@ -398,6 +480,7 @@ export class NeuralDiagnosticsCollector {
     this.modelLoadMs = null;
     this.hasGeneratedSinceLoad = false;
     this.lastError = null;
+    this.lastInstallDiagnostic = null;
   }
 }
 
@@ -415,6 +498,7 @@ export function registerNeuralDiagnosticsHooks(): void {
     getBenchmarkResults: () => neuralDiagnostics.getBenchmarkResults(),
     exportReport: () => neuralDiagnostics.exportReport(),
     exportTechnicalReport: () => neuralDiagnostics.buildAnonymizedTechnicalReport(),
+    exportInstallDiagnostic: () => neuralDiagnostics.buildInstallationDiagnosticReport(),
     clear: () => neuralDiagnostics.clear(),
   };
 }

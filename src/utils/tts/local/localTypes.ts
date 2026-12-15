@@ -31,6 +31,18 @@ export type NeuralErrorCode =
   | 'offline-unavailable'
   | 'disabled';
 
+export type ArtifactAnomalyKind =
+  | 'none'
+  | 'size-mismatch'
+  | 'sha256-mismatch'
+  | 'missing-resource'
+  | 'html-instead-of-binary'
+  | 'download-error'
+  | 'cache-write-error'
+  | 'metadata-error'
+  | 'storage-error'
+  | 'runtime-version-mismatch';
+
 export interface NeuralErrorInfo {
   code: NeuralErrorCode;
   message: string;
@@ -38,6 +50,10 @@ export interface NeuralErrorInfo {
   canRetry: boolean;
   canDeleteModel: boolean;
   canFallbackToStandard: boolean;
+  canRepair?: boolean;
+  canFallbackToWasm?: boolean;
+  failedArtifactId?: string | null;
+  anomaly?: ArtifactAnomalyKind;
   cause?: string;
 }
 
@@ -110,8 +126,21 @@ export interface ModelManifest {
   supportsPartialResume: boolean;
 }
 
+export type DownloadStage =
+  | 'prepare'
+  | 'download-model'
+  | 'download-voice'
+  | 'download-runtime'
+  | 'verify-integrity'
+  | 'save-local'
+  | 'completed'
+  | 'cancelled'
+  | 'error';
+
 export interface DownloadProgressInfo {
   phase: 'downloading' | 'verifying' | 'completed' | 'cancelled' | 'error';
+  stage?: DownloadStage;
+  stageLabel?: string;
   loadedBytes: number;
   totalBytes: number | null;
   percent: number | null;
@@ -119,6 +148,57 @@ export interface DownloadProgressInfo {
   currentArtifactLabel: string | null;
   completedArtifacts: number;
   totalArtifacts: number;
+  validArtifactsCount?: number;
+  repairArtifactsCount?: number;
+  verifiedBytes?: number;
+  remainingBytes?: number | null;
+}
+
+export interface ArtifactInspectionEntry {
+  id: string;
+  label: string;
+  kind: ArtifactKind;
+  source: 'local' | 'remote';
+  requestedUrl: string;
+  finalUrl: string | null;
+  httpStatus: number | null;
+  mimeType: string | null;
+  expectedBytes: number | null;
+  receivedBytes: number | null;
+  expectedSha256: string | null;
+  receivedSha256: string | null;
+  cached: boolean;
+  expectedRevision: string;
+  runtimeVersion: string;
+  status: 'valid' | 'missing' | 'corrupt' | 'error';
+  anomaly: ArtifactAnomalyKind;
+  errorMessage?: string;
+}
+
+export interface NeuralInstallationDiagnosticReport {
+  schemaVersion: 'holpdf-neural-install-diag-v1';
+  generatedAtIso: string;
+  failedArtifactId: string | null;
+  failedStage: DownloadStage | null;
+  backend: NeuralBackend | null;
+  engineVersion: string;
+  expectedBytes: number | null;
+  receivedBytes: number | null;
+  expectedSha256: string | null;
+  receivedSha256: string | null;
+  httpStatus: number | null;
+  mimeType: string | null;
+  anomaly: ArtifactAnomalyKind;
+  validArtifactIds: string[];
+  missingOrInvalidArtifactIds: string[];
+  totalRequiredBytes: number | null;
+  verifiedBytes: number;
+  remainingBytes: number | null;
+  storageEstimate: StorageEstimateInfo | null;
+  cacheStatus: 'available' | 'unavailable' | 'quota-exceeded' | 'write-failed';
+  technicalErrorCode: NeuralErrorCode | null;
+  technicalCause: string | null;
+  artifacts: ArtifactInspectionEntry[];
 }
 
 export interface StoredModelMetadata {
