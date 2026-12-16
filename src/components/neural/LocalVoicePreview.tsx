@@ -22,6 +22,7 @@ import {
   GENERATION_WAIT_THRESHOLDS_MS,
   MAX_LOCAL_SYNTHESIS_CHARS,
   NEURAL_DEMO_EXTRACTS,
+  QUICK_TEST_EXTRACT_ID,
   QUICK_TEST_PHRASE_FR,
   type NeuralDemoExtract,
 } from '../../utils/tts/local/localConfig';
@@ -32,7 +33,9 @@ import {
 } from '../../utils/tts/local/kokoroRuntime';
 import {
   runLocalNeuralBenchmark,
+  runWarmPerformanceComparison,
   type LocalNeuralBenchmarkResult,
+  type WarmPerformanceComparisonResult,
 } from '../../utils/tts/local/localBenchmark';
 import {
   getGenerationStageLabel,
@@ -40,7 +43,7 @@ import {
 } from '../../utils/tts/local/localDiagnostics';
 import { formatBytesHuman } from '../../utils/tts/local/modelManifest';
 import {
-  buildWavDownloadFilename,
+  buildWavDownloadFilenameFromResult,
   encodeFloat32ToWavBlob,
   triggerBrowserBlobDownload,
 } from '../../utils/tts/local/wavEncoder';
@@ -51,6 +54,7 @@ import type {
   NeuralBenchmarkSummary,
   NeuralComputeMode,
   NeuralErrorInfo,
+  NeuralMemoryMode,
   NeuralSynthesisResult,
 } from '../../utils/tts/local/localTypes';
 import { speakChunked, type SpeechChunkHandle } from '../../utils/speechText';
@@ -62,7 +66,9 @@ interface LocalVoicePreviewProps {
   isLoadingModel?: boolean;
   isDownloading?: boolean;
   computeMode?: NeuralComputeMode;
+  memoryMode?: NeuralMemoryMode;
   activeBackend?: NeuralBackend | null;
+  deviceMemoryGb?: number | null;
   currentStage?: GenerationPipelineStage;
   fragmentIndex?: number;
   fragmentCount?: number;
@@ -74,11 +80,14 @@ interface LocalVoicePreviewProps {
   selectedBrowserVoiceIsLocal?: boolean;
   onGenerateAndPlay: (params: {
     text: string;
+    extractId?: string;
     extractLabel: string;
     preferredBackend?: NeuralBackend;
   }) => Promise<void>;
   onCancelGeneration: () => void;
   onSwitchComputeMode?: (mode: NeuralComputeMode) => Promise<void>;
+  onSwitchMemoryMode?: (mode: NeuralMemoryMode) => Promise<void>;
+  onRetryWithLowMemory?: () => Promise<void>;
   onConfirmDownloadMissingBackend?: (backend: 'webgpu' | 'wasm') => Promise<void>;
   onCancelPendingBackendSwitch?: () => void;
   onTryWithWasm?: () => Promise<void>;
@@ -103,13 +112,28 @@ const COMPUTE_MODE_OPTIONS: Array<{
   { mode: 'wasm', label: 'WebAssembly', sublabel: 'Moteur CPU stable et portable' },
 ];
 
+const MEMORY_MODE_OPTIONS: Array<{
+  mode: NeuralMemoryMode;
+  label: string;
+  sublabel: string;
+}> = [
+  { mode: 'standard', label: 'Standard', sublabel: 'Réutilisation optimale (PC / ≥ 4 Go RAM)' },
+  {
+    mode: 'low-memory',
+    label: 'Mémoire réduite',
+    sublabel: 'Chargement progressif (mobile ≤ 2 Go RAM)',
+  },
+];
+
 export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   isModelAvailable,
   isGenerating,
   isLoadingModel = false,
   isDownloading = false,
   computeMode = 'auto',
+  memoryMode = 'standard',
   activeBackend = null,
+  deviceMemoryGb = null,
   currentStage = 'idle',
   fragmentIndex = 0,
   fragmentCount = 0,
@@ -122,6 +146,8 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   onGenerateAndPlay,
   onCancelGeneration,
   onSwitchComputeMode = async () => {},
+  onSwitchMemoryMode = async () => {},
+  onRetryWithLowMemory = async () => {},
   onConfirmDownloadMissingBackend = async () => {},
   onCancelPendingBackendSwitch = () => {},
   onTryWithWasm = async () => {},
@@ -149,11 +175,20 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   const [lastBenchmarkResult, setLastBenchmarkResult] = useState<LocalNeuralBenchmarkResult | null>(
     null
   );
+  const [isWarmComparing, setIsWarmComparing] = useState(false);
+  const [warmProgress, setWarmProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
+  const [warmComparisonResult, setWarmComparisonResult] =
+    useState<WarmPerformanceComparisonResult | null>(null);
   const [showAdvancedDetails, setShowAdvancedDetails] = useState(false);
   const [lastExportNotice, setLastExportNotice] = useState<string | null>(null);
   const [liveElapsedMs, setLiveElapsedMs] = useState(0);
 
   const benchmarkAbortRef = useRef<AbortController | null>(null);
+  const warmAbortRef = useRef<AbortController | null>(null);
+  const advancedSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Experimental Voice A (browser) vs Voice B (Kokoro local) comparator state
   const [activeAbVoice, setActiveAbVoice] = useState<'A' | 'B' | null>(null);
@@ -183,6 +218,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
       abHandleRef.current?.cancel('user-stop');
       abHandleRef.current = null;
       benchmarkAbortRef.current?.abort();
+      warmAbortRef.current?.abort();
     };
   }, []);
 
@@ -216,23 +252,25 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   };
 
   const handlePlayLocal = async () => {
-    if (isBusy || isDownloading || isBenchmarking) return;
+    if (isBusy || isDownloading || isBenchmarking || isWarmComparing) return;
     stopAbBrowserVoice();
     setActiveAbVoice(null);
     setLastExportNotice(null);
     await onGenerateAndPlay({
       text: activeTextInfo.text,
+      extractId: selectedExtractId,
       extractLabel: activeTextInfo.label,
     });
   };
 
   const handleQuickTest = async () => {
-    if (isBusy || isDownloading || isBenchmarking) return;
+    if (isBusy || isDownloading || isBenchmarking || isWarmComparing) return;
     stopAbBrowserVoice();
     setActiveAbVoice(null);
     setLastExportNotice(null);
     await onGenerateAndPlay({
       text: QUICK_TEST_PHRASE_FR,
+      extractId: QUICK_TEST_EXTRACT_ID,
       extractLabel: 'Test rapide',
     });
   };
@@ -274,12 +312,13 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   };
 
   const handlePlayCompareVoiceB = async () => {
-    if (isBusy || isDownloading || isBenchmarking) return;
+    if (isBusy || isDownloading || isBenchmarking || isWarmComparing) return;
     stopAbBrowserVoice();
     setActiveAbVoice('B');
     try {
       await onGenerateAndPlay({
         text: activeTextInfo.text,
+        extractId: selectedExtractId,
         extractLabel: `Comparateur (${activeTextInfo.label})`,
       });
     } finally {
@@ -288,7 +327,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
   };
 
   const handleRunBenchmark = async () => {
-    if (!isModelAvailable || isBenchmarking || isBusy || isDownloading) return;
+    if (!isModelAvailable || isBenchmarking || isWarmComparing || isBusy || isDownloading) return;
     stopAbBrowserVoice();
     onStopAudio();
     setLastExportNotice(null);
@@ -320,13 +359,47 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
     benchmarkAbortRef.current?.abort();
   };
 
+  const handleRunWarmComparison = async () => {
+    if (!isModelAvailable || isBenchmarking || isWarmComparing || isBusy || isDownloading) return;
+    stopAbBrowserVoice();
+    onStopAudio();
+    setLastExportNotice(null);
+
+    const controller = new AbortController();
+    warmAbortRef.current = controller;
+    setIsWarmComparing(true);
+    setWarmProgress({ completed: 0, total: 3 });
+
+    try {
+      const result = await runWarmPerformanceComparison(kokoroRuntime, {
+        text: QUICK_TEST_PHRASE_FR,
+        extractId: QUICK_TEST_EXTRACT_ID,
+        extractLabel: 'Test rapide (à chaud)',
+        runsCount: 3,
+        speed: 1.0,
+        signal: controller.signal,
+        onRunComplete: (completed, total) => {
+          setWarmProgress({ completed, total });
+        },
+      });
+      setWarmComparisonResult(result);
+      onBenchmarkComplete(neuralDiagnostics.getBenchmarkResults());
+    } catch {
+      // Error surfaced via runtime error state
+    } finally {
+      warmAbortRef.current = null;
+      setIsWarmComparing(false);
+    }
+  };
+
+  const handleCancelWarmComparison = () => {
+    warmAbortRef.current?.abort();
+  };
+
   const handleDownloadWav = () => {
     if (!lastResult || lastResult.samples.length === 0) return;
     const wavBlob = encodeFloat32ToWavBlob(lastResult.samples, lastResult.sampleRate, 1);
-    const filename =
-      selectedExtractId === 'narration'
-        ? 'Holpdf_Kokoro_ff_siwis_demo.wav'
-        : buildWavDownloadFilename(activeTextInfo.label);
+    const filename = buildWavDownloadFilenameFromResult(lastResult);
     const ok = triggerBrowserBlobDownload(wavBlob, filename);
     if (ok) {
       setLastExportNotice(`Extrait audio exporté : ${filename}`);
@@ -379,9 +452,27 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
           Banc d&apos;essai vocal local
         </span>
         <span className="text-[11px] text-slate-300 leading-snug break-words">
-          fr-FR · ff_siwis · 24 kHz · Hors-ligne
+          fr-FR · ff_siwis · 24 kHz · {memoryMode === 'low-memory' ? 'Mémoire réduite' : 'Standard'}
         </span>
       </div>
+
+      {deviceMemoryGb !== null && deviceMemoryGb <= 2 && memoryMode === 'standard' && !error && (
+        <div className="p-2 rounded-lg bg-amber-950/35 border border-amber-500/35 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-100">
+          <span className="min-w-0 flex-1 leading-snug">
+            Mémoire estimée à {deviceMemoryGb} Go : le mode « Mémoire réduite » est conseillé pour éviter les erreurs d&apos;allocation sur mobile.
+          </span>
+          <button
+            type="button"
+            disabled={isBusy || isDownloading}
+            onClick={() => {
+              void onSwitchMemoryMode('low-memory');
+            }}
+            className="min-h-[36px] px-2.5 py-1 rounded-lg bg-amber-600/35 hover:bg-amber-600/50 border border-amber-400/50 text-amber-50 font-semibold cursor-pointer shrink-0"
+          >
+            Activer mémoire réduite
+          </button>
+        </div>
+      )}
 
       {/* Extract Selector */}
       <div className="flex flex-wrap gap-1.5">
@@ -464,7 +555,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
           <>
             <button
               type="button"
-              disabled={!isModelAvailable || !activeTextInfo.text || isBenchmarking || isDownloading}
+              disabled={!isModelAvailable || !activeTextInfo.text || isBenchmarking || isWarmComparing || isDownloading}
               onClick={() => {
                 void handlePlayLocal();
               }}
@@ -476,7 +567,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
 
             <button
               type="button"
-              disabled={!isModelAvailable || isBenchmarking || isDownloading}
+              disabled={!isModelAvailable || isBenchmarking || isWarmComparing || isDownloading}
               onClick={() => {
                 void handleQuickTest();
               }}
@@ -633,7 +724,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
         <p className="text-[11px] text-emerald-300">{lastExportNotice}</p>
       )}
 
-      {/* Real Synthesis / WebGPU Error Recovery */}
+      {/* Real Synthesis / Memory / WebGPU Error Recovery */}
       {error && (
         <div className="p-2.5 rounded-xl bg-rose-950/50 border border-rose-500/40 space-y-2 text-[11px] text-rose-200">
           <div className="flex items-start gap-2">
@@ -643,43 +734,86 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
               {error.cause && (
                 <p className="text-[10px] text-rose-300/80 break-all">Détail : {error.cause}</p>
               )}
+              {(error.code === 'memory-allocation-failed' || error.code === 'out-of-memory') && (
+                <p className="text-[10px] text-slate-300">
+                  Le modèle téléchargé reste intact dans le stockage local (aucun fichier supprimé).
+                </p>
+              )}
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
-            {(error.canFallbackToWasm ||
-              error.code === 'webgpu-failed' ||
-              error.code === 'gpu-device-lost' ||
-              error.code === 'worker-timeout') && (
-              <button
-                type="button"
-                disabled={isDownloading || isBusy}
-                onClick={() => {
-                  void onTryWithWasm();
-                }}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600/35 hover:bg-amber-600/50 border border-amber-400/50 text-amber-50 font-semibold cursor-pointer disabled:opacity-50"
-              >
-                Essayer avec WebAssembly (~14,2 Mo max)
-              </button>
+            {(error.code === 'memory-allocation-failed' || error.code === 'out-of-memory') && (
+              <>
+                <button
+                  type="button"
+                  disabled={isDownloading || isBusy}
+                  onClick={() => {
+                    void onRetryWithLowMemory();
+                  }}
+                  className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600/35 hover:bg-amber-600/50 border border-amber-400/50 text-amber-50 font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  Essayer le mode mémoire réduite
+                </button>
+                <button
+                  type="button"
+                  onClick={onFallbackToStandardVoices}
+                  className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-medium cursor-pointer"
+                >
+                  Utiliser les voix standard
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAdvancedDetails(true);
+                    setTimeout(() => {
+                      advancedSectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+                    }, 50);
+                  }}
+                  className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-medium cursor-pointer"
+                >
+                  Voir le diagnostic
+                </button>
+              </>
             )}
-            {error.canRetry !== false && isModelAvailable && (
-              <button
-                type="button"
-                disabled={isDownloading || isBusy}
-                onClick={() => {
-                  void handlePlayLocal();
-                }}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg bg-rose-600/30 border border-rose-400/40 text-rose-100 font-medium cursor-pointer disabled:opacity-50"
-              >
-                Réessayer
-              </button>
+
+            {error.code !== 'memory-allocation-failed' && error.code !== 'out-of-memory' && (
+              <>
+                {(error.canFallbackToWasm ||
+                  error.code === 'webgpu-failed' ||
+                  error.code === 'gpu-device-lost' ||
+                  error.code === 'worker-timeout') && (
+                  <button
+                    type="button"
+                    disabled={isDownloading || isBusy}
+                    onClick={() => {
+                      void onTryWithWasm();
+                    }}
+                    className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600/35 hover:bg-amber-600/50 border border-amber-400/50 text-amber-50 font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Essayer avec WebAssembly (~14,2 Mo max)
+                  </button>
+                )}
+                {error.canRetry !== false && isModelAvailable && (
+                  <button
+                    type="button"
+                    disabled={isDownloading || isBusy}
+                    onClick={() => {
+                      void handlePlayLocal();
+                    }}
+                    className="min-h-[40px] px-3 py-1.5 rounded-lg bg-rose-600/30 border border-rose-400/40 text-rose-100 font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    Réessayer
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onFallbackToStandardVoices}
+                  className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-medium cursor-pointer"
+                >
+                  Utiliser les voix standard
+                </button>
+              </>
             )}
-            <button
-              type="button"
-              onClick={onFallbackToStandardVoices}
-              className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-medium cursor-pointer"
-            >
-              Utiliser les voix standard
-            </button>
           </div>
         </div>
       )}
@@ -688,7 +822,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
       {lastResult && (
         <div className="p-2.5 rounded-xl bg-slate-900/75 border border-slate-800/80 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
           <div>
-            <span className="text-slate-400 block">Durée audio</span>
+            <span className="text-slate-400 block">Durée audio ({lastResult.extractLabel || 'Extrait'})</span>
             <span className="font-semibold text-slate-100 tabular-nums">
               {lastResult.durationSec.toFixed(2)} s
             </span>
@@ -768,7 +902,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
 
           <button
             type="button"
-            disabled={!isModelAvailable || !activeTextInfo.text || isBusy || isBenchmarking || isDownloading}
+            disabled={!isModelAvailable || !activeTextInfo.text || isBusy || isBenchmarking || isWarmComparing || isDownloading}
             onClick={() => {
               void handlePlayCompareVoiceB();
             }}
@@ -780,7 +914,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
         </div>
       </div>
 
-      {/* Real Device Benchmark Runner & JSON Technical Export (always available, even while blocked) */}
+      {/* Real Device Benchmark Runner, Warm Comparison & JSON Technical Export */}
       <div className="pt-2 border-t border-slate-800/80 space-y-2">
         <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center justify-between gap-2">
           {isBenchmarking ? (
@@ -797,7 +931,7 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
           ) : (
             <button
               type="button"
-              disabled={!isModelAvailable || isBusy || isDownloading}
+              disabled={!isModelAvailable || isBusy || isWarmComparing || isDownloading}
               onClick={() => {
                 void handleRunBenchmark();
               }}
@@ -805,6 +939,31 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
             >
               <Gauge size={13} className="shrink-0" />
               <span>Tester les performances de mon appareil</span>
+            </button>
+          )}
+
+          {isWarmComparing ? (
+            <button
+              type="button"
+              onClick={handleCancelWarmComparison}
+              className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl bg-rose-600/25 border border-rose-500/50 text-rose-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Loader2 size={13} className="animate-spin shrink-0" />
+              <span>
+                À chaud {warmProgress?.completed ?? 0}/{warmProgress?.total ?? 3} (Annuler)
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!isModelAvailable || isBusy || isBenchmarking || isDownloading}
+              onClick={() => {
+                void handleRunWarmComparison();
+              }}
+              className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-slate-100 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Zap size={13} className="text-purple-300 shrink-0" />
+              <span>Comparer les performances à chaud</span>
             </button>
           )}
 
@@ -817,6 +976,43 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
             <span>Télécharger le rapport technique</span>
           </button>
         </div>
+
+        {warmComparisonResult && warmComparisonResult.runs.length > 0 && (
+          <div className="p-2.5 rounded-xl bg-slate-900/70 border border-purple-500/30 space-y-1.5 text-[10px] text-slate-300">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-slate-100">
+                Comparaison à chaud ({warmComparisonResult.runs.length} passes sans rechargement)
+              </span>
+              <span className="uppercase text-purple-300 font-semibold">
+                {warmComparisonResult.backend || activeBackend || 'wasm'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 tabular-nums">
+              {warmComparisonResult.runs.map((r) => (
+                <div
+                  key={r.runIndex}
+                  className="p-1.5 rounded-lg bg-slate-950/60 border border-slate-800/80"
+                >
+                  <span className="text-slate-400 block">Génération {r.runIndex}</span>
+                  <span className="font-semibold text-slate-100">
+                    {r.generationMs} ms · RTF {r.rtf.toFixed(3)}x
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-x-3 gap-y-1 tabular-nums text-slate-300">
+              {warmComparisonResult.averageGenerationMs !== null && (
+                <span>Moyenne : {warmComparisonResult.averageGenerationMs} ms</span>
+              )}
+              {warmComparisonResult.medianGenerationMs !== null && (
+                <span>Médiane : {Math.round(warmComparisonResult.medianGenerationMs)} ms</span>
+              )}
+              {warmComparisonResult.medianRtf !== null && (
+                <span>RTF médian : {warmComparisonResult.medianRtf.toFixed(3)}x</span>
+              )}
+            </div>
+          </div>
+        )}
 
         {benchmarkSummary && benchmarkSummary.sampleCount > 0 && (
           <div className="p-2.5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-1.5 text-[10px] text-slate-300">
@@ -849,139 +1045,195 @@ export const LocalVoicePreview: React.FC<LocalVoicePreviewProps> = ({
           </div>
         )}
 
-        {/* Collapsible Advanced Technical Details (with Compute Engine Selector) */}
-        <button
-          type="button"
-          onClick={() => setShowAdvancedDetails((prev) => !prev)}
-          className="w-full min-h-[44px] px-2.5 py-1.5 rounded-lg text-[11px] text-slate-400 hover:text-slate-200 hover:bg-slate-900/60 flex items-center justify-between cursor-pointer"
-        >
-          <span>Détails techniques avancés</span>
-          {showAdvancedDetails ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-        </button>
+        {/* Collapsible Advanced Technical Details (with Compute Engine & Memory Mode Selectors) */}
+        <div ref={advancedSectionRef}>
+          <button
+            type="button"
+            onClick={() => setShowAdvancedDetails((prev) => !prev)}
+            className="w-full min-h-[44px] px-2.5 py-1.5 rounded-lg text-[11px] text-slate-400 hover:text-slate-200 hover:bg-slate-900/60 flex items-center justify-between cursor-pointer"
+          >
+            <span>Détails techniques avancés</span>
+            {showAdvancedDetails ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
 
-        {showAdvancedDetails && technicalSnapshot && (
-          <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-3 text-[11px] text-slate-300">
-            {/* Compute Engine Selector */}
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-slate-100 font-semibold">
-                <Cpu size={13} className="text-purple-300 shrink-0" />
-                <span>Moteur de calcul</span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
-                {COMPUTE_MODE_OPTIONS.map((opt) => {
-                  const selected = computeMode === opt.mode;
-                  return (
-                    <button
-                      key={opt.mode}
-                      type="button"
-                      disabled={isBusy || isDownloading}
-                      onClick={() => {
-                        void onSwitchComputeMode(opt.mode);
-                      }}
-                      className={`min-h-[44px] px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-50 ${
-                        selected
-                          ? 'bg-purple-600/25 border-purple-500 text-purple-100'
-                          : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-slate-700'
-                      }`}
-                    >
-                      <span className="block text-[11px] font-semibold leading-tight">
-                        {opt.label}
-                      </span>
-                      <span className="block text-[10px] text-slate-400 leading-tight mt-0.5">
-                        {opt.sublabel}
-                      </span>
-                    </button>
-                  );
-                })}
+          {showAdvancedDetails && technicalSnapshot && (
+            <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-3 text-[11px] text-slate-300">
+              {/* Memory Mode Selector */}
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5 text-slate-100 font-semibold">
+                  <Cpu size={13} className="text-amber-300 shrink-0" />
+                  <span>Mode mémoire (ONNX Runtime)</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {MEMORY_MODE_OPTIONS.map((opt) => {
+                    const selected = memoryMode === opt.mode;
+                    return (
+                      <button
+                        key={opt.mode}
+                        type="button"
+                        disabled={isBusy || isDownloading}
+                        onClick={() => {
+                          void onSwitchMemoryMode(opt.mode);
+                        }}
+                        className={`min-h-[44px] px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                          selected
+                            ? 'bg-amber-600/20 border-amber-500 text-amber-100'
+                            : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <span className="block text-[11px] font-semibold leading-tight">
+                          {opt.label}
+                        </span>
+                        <span className="block text-[10px] text-slate-400 leading-tight mt-0.5">
+                          {opt.sublabel}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
-              {pendingBackendSwitch && !pendingBackendSwitch.readyToUse && (
-                <div className="p-2.5 rounded-lg bg-amber-950/40 border border-amber-500/40 space-y-2 text-[11px] text-amber-100">
-                  <p className="leading-snug">
-                    Les poids communs du modèle (118,9 Mo) restent conservés. Seuls{' '}
-                    {pendingBackendSwitch.missingArtifactIds.length} fichier(s) spécifique(s) à{' '}
-                    <strong className="uppercase">{pendingBackendSwitch.targetBackend}</strong> (
-                    {formatBytesHuman(pendingBackendSwitch.missingBytes)}) doivent être
-                    téléchargés.
-                  </p>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={isDownloading}
-                      onClick={() => {
-                        const backend =
-                          pendingBackendSwitch.targetBackend === 'webgpu' ? 'webgpu' : 'wasm';
-                        void onConfirmDownloadMissingBackend(backend);
-                      }}
-                      className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600/35 hover:bg-amber-600/50 border border-amber-400/50 text-amber-50 font-semibold cursor-pointer disabled:opacity-50"
-                    >
-                      Télécharger et activer ({formatBytesHuman(pendingBackendSwitch.missingBytes)})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onCancelPendingBackendSwitch}
-                      className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-medium cursor-pointer"
-                    >
-                      Annuler
-                    </button>
+              {/* Compute Engine Selector */}
+              <div className="space-y-1.5 pt-2 border-t border-slate-800/70">
+                <div className="flex items-center gap-1.5 text-slate-100 font-semibold">
+                  <Cpu size={13} className="text-purple-300 shrink-0" />
+                  <span>Moteur de calcul</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  {COMPUTE_MODE_OPTIONS.map((opt) => {
+                    const selected = computeMode === opt.mode;
+                    return (
+                      <button
+                        key={opt.mode}
+                        type="button"
+                        disabled={isBusy || isDownloading}
+                        onClick={() => {
+                          void onSwitchComputeMode(opt.mode);
+                        }}
+                        className={`min-h-[44px] px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                          selected
+                            ? 'bg-purple-600/25 border-purple-500 text-purple-100'
+                            : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <span className="block text-[11px] font-semibold leading-tight">
+                          {opt.label}
+                        </span>
+                        <span className="block text-[10px] text-slate-400 leading-tight mt-0.5">
+                          {opt.sublabel}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {pendingBackendSwitch && !pendingBackendSwitch.readyToUse && (
+                  <div className="p-2.5 rounded-lg bg-amber-950/40 border border-amber-500/40 space-y-2 text-[11px] text-amber-100">
+                    <p className="leading-snug">
+                      Les poids communs du modèle (118,9 Mo) restent conservés. Seuls{' '}
+                      {pendingBackendSwitch.missingArtifactIds.length} fichier(s) spécifique(s) à{' '}
+                      <strong className="uppercase">{pendingBackendSwitch.targetBackend}</strong> (
+                      {formatBytesHuman(pendingBackendSwitch.missingBytes)}) doivent être
+                      téléchargés.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={isDownloading}
+                        onClick={() => {
+                          const backend =
+                            pendingBackendSwitch.targetBackend === 'webgpu' ? 'webgpu' : 'wasm';
+                          void onConfirmDownloadMissingBackend(backend);
+                        }}
+                        className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600/35 hover:bg-amber-600/50 border border-amber-400/50 text-amber-50 font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        Télécharger et activer ({formatBytesHuman(pendingBackendSwitch.missingBytes)})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onCancelPendingBackendSwitch}
+                        className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-medium cursor-pointer"
+                      >
+                        Annuler
+                      </button>
+                    </div>
                   </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-x-3 gap-y-1 break-words pt-2 border-t border-slate-800/70">
+                <span>Modèle : {technicalSnapshot.model.modelId}</span>
+                <span>Quantification : {technicalSnapshot.model.quantization}</span>
+                <span>Voix : {technicalSnapshot.model.voiceId}</span>
+                <span>Backend actif : {technicalSnapshot.backend.activeBackend || 'non chargé'}</span>
+                <span>Mode calcul : {technicalSnapshot.computeMode}</span>
+                <span>Mode mémoire : {technicalSnapshot.memoryMode}</span>
+                <span>Étape init modèle : {technicalSnapshot.modelLoadStage}</span>
+                <span>
+                  Workers / sessions : {technicalSnapshot.activeWorkerCount} /{' '}
+                  {technicalSnapshot.activeSessionCount}
+                </span>
+                <span>
+                  Allocation échouée : {technicalSnapshot.memoryAllocationFailed ? 'oui' : 'non'}
+                </span>
+                <span>
+                  Récupération mémoire :{' '}
+                  {technicalSnapshot.recoveryAttempted
+                    ? technicalSnapshot.recoverySuccessful === true
+                      ? 'réussie'
+                      : technicalSnapshot.recoverySuccessful === false
+                      ? 'échouée'
+                      : 'en cours'
+                    : 'non tentée'}
+                </span>
+                <span>
+                  Threads WASM : {technicalSnapshot.backend.threadCount} · SIMD :{' '}
+                  {technicalSnapshot.backend.wasmSimd ? 'actif' : 'inactif'}
+                </span>
+                <span>
+                  Cross-origin isolated :{' '}
+                  {technicalSnapshot.backend.crossOriginIsolated ? 'oui' : 'non'}
+                </span>
+                <span>
+                  Repli WebGPU : {technicalSnapshot.backend.webGpuFallbackCount}
+                </span>
+                <span>
+                  Étape trace : {technicalSnapshot.lastCompletedStage}
+                </span>
+                <span>
+                  AudioContext : {technicalSnapshot.audioContextState} · {technicalSnapshot.audioOutcome}
+                </span>
+                <span>
+                  Erreurs init/synthèse : {technicalSnapshot.errors.initErrorCount}/
+                  {technicalSnapshot.errors.generationErrorCount}
+                </span>
+                {technicalSnapshot.cancellationReason && (
+                  <span>Dernière annulation : {technicalSnapshot.cancellationReason}</span>
+                )}
+              </div>
+
+              {technicalSnapshot.samples.length > 0 && (
+                <div className="pt-1.5 border-t border-slate-800/70 space-y-1.5">
+                  <p className="font-semibold text-slate-200">Dernières mesures locales :</p>
+                  {technicalSnapshot.samples.slice(-5).map((s) => (
+                    <div
+                      key={s.id}
+                      className="flex flex-col min-[420px]:flex-row min-[420px]:items-center justify-between gap-1 text-[10px] tabular-nums"
+                    >
+                      <span className="text-slate-300 break-words">
+                        {s.extractLabel} ({s.charCount ?? '?'} car · {s.tokenCount} tok)
+                      </span>
+                      <span className="shrink-0 text-slate-400">
+                        {s.generationMs} ms / {(s.audioDurationMs / 1000).toFixed(2)}s · RTF{' '}
+                        {s.rtf.toFixed(3)}x
+                      </span>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
-
-            <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-x-3 gap-y-1 break-words pt-2 border-t border-slate-800/70">
-              <span>Modèle : {technicalSnapshot.model.modelId}</span>
-              <span>Quantification : {technicalSnapshot.model.quantization}</span>
-              <span>Voix : {technicalSnapshot.model.voiceId}</span>
-              <span>Backend actif : {technicalSnapshot.backend.activeBackend || 'non chargé'}</span>
-              <span>Mode calcul : {technicalSnapshot.computeMode}</span>
-              <span>
-                Threads WASM : {technicalSnapshot.backend.threadCount} · SIMD :{' '}
-                {technicalSnapshot.backend.wasmSimd ? 'actif' : 'inactif'}
-              </span>
-              <span>
-                Cross-origin isolated :{' '}
-                {technicalSnapshot.backend.crossOriginIsolated ? 'oui' : 'non'}
-              </span>
-              <span>
-                Repli WebGPU : {technicalSnapshot.backend.webGpuFallbackCount}
-              </span>
-              <span>
-                Étape trace : {technicalSnapshot.lastCompletedStage}
-              </span>
-              <span>
-                AudioContext : {technicalSnapshot.audioContextState} · {technicalSnapshot.audioOutcome}
-              </span>
-              <span>
-                Erreurs init/synthèse : {technicalSnapshot.errors.initErrorCount}/
-                {technicalSnapshot.errors.generationErrorCount}
-              </span>
-              {technicalSnapshot.cancellationReason && (
-                <span>Dernière annulation : {technicalSnapshot.cancellationReason}</span>
-              )}
-            </div>
-
-            {technicalSnapshot.samples.length > 0 && (
-              <div className="pt-1.5 border-t border-slate-800/70 space-y-1.5">
-                <p className="font-semibold text-slate-200">Dernières mesures locales :</p>
-                {technicalSnapshot.samples.slice(-5).map((s) => (
-                  <div
-                    key={s.id}
-                    className="flex flex-col min-[420px]:flex-row min-[420px]:items-center justify-between gap-1 text-[10px] tabular-nums"
-                  >
-                    <span className="text-slate-300 break-words">
-                      {s.extractLabel} ({s.charCount ?? '?'} car · {s.tokenCount} tok)
-                    </span>
-                    <span className="shrink-0 text-slate-400">
-                      {s.generationMs} ms / {(s.audioDurationMs / 1000).toFixed(2)}s · RTF{' '}
-                      {s.rtf.toFixed(3)}x
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </div>
   );

@@ -4,6 +4,7 @@ import {
   isNeuralVoiceEnabled,
   NEURAL_ACTIVE_VOICE_ID,
   NEURAL_COMPUTE_MODE_STORAGE_KEY,
+  NEURAL_MEMORY_MODE_STORAGE_KEY,
   NEURAL_SAMPLE_RATE,
 } from './localConfig';
 import {
@@ -17,6 +18,9 @@ import type {
   DeviceCapabilitiesReport,
   GenerationPipelineStage,
   GenerationTraceSnapshot,
+  JsHeapMemoryInfo,
+  MemoryDiagnosticsSnapshot,
+  ModelLoadStage,
   NeuralBackend,
   NeuralBenchmarkSample,
   NeuralBenchmarkSummary,
@@ -25,6 +29,7 @@ import type {
   NeuralDiagnosticsSnapshot,
   NeuralErrorInfo,
   NeuralInstallationDiagnosticReport,
+  NeuralMemoryMode,
   NeuralModelStatus,
   NeuralOfflineStatus,
   NeuralTechnicalReport,
@@ -32,6 +37,9 @@ import type {
 
 const MAX_RECENT_SAMPLES = 40;
 const MAX_CANCELLATION_TRACES = 25;
+
+export const MEMORY_ALLOCATION_USER_MESSAGE =
+  "Votre appareil n'a pas pu réserver suffisamment de mémoire pour démarrer cette voix neuronale.";
 
 function perfNowMs(): number {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -63,6 +71,108 @@ export function savePersistedComputeMode(mode: NeuralComputeMode): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+export function loadPersistedMemoryMode(): NeuralMemoryMode {
+  if (typeof globalThis === 'undefined' || !('localStorage' in globalThis)) {
+    return 'standard';
+  }
+  try {
+    const raw = globalThis.localStorage.getItem(NEURAL_MEMORY_MODE_STORAGE_KEY);
+    if (raw === 'standard' || raw === 'low-memory') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'standard';
+}
+
+export function savePersistedMemoryMode(mode: NeuralMemoryMode): void {
+  if (typeof globalThis === 'undefined' || !('localStorage' in globalThis)) {
+    return;
+  }
+  try {
+    globalThis.localStorage.setItem(NEURAL_MEMORY_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function readJsHeapMemoryInfo(): JsHeapMemoryInfo {
+  if (typeof performance === 'undefined') {
+    return { usedBytes: null, totalBytes: null, limitBytes: null };
+  }
+  const perfWithMem = performance as Performance & {
+    memory?: {
+      usedJSHeapSize?: number;
+      totalJSHeapSize?: number;
+      jsHeapSizeLimit?: number;
+    };
+  };
+  const mem = perfWithMem.memory;
+  if (!mem || typeof mem !== 'object') {
+    return { usedBytes: null, totalBytes: null, limitBytes: null };
+  }
+  return {
+    usedBytes:
+      typeof mem.usedJSHeapSize === 'number' && Number.isFinite(mem.usedJSHeapSize)
+        ? mem.usedJSHeapSize
+        : null,
+    totalBytes:
+      typeof mem.totalJSHeapSize === 'number' && Number.isFinite(mem.totalJSHeapSize)
+        ? mem.totalJSHeapSize
+        : null,
+    limitBytes:
+      typeof mem.jsHeapSizeLimit === 'number' && Number.isFinite(mem.jsHeapSizeLimit)
+        ? mem.jsHeapSizeLimit
+        : null,
+  };
+}
+
+export function detectMemoryAllocationFailure(rawError: unknown): {
+  matched: boolean;
+  allocationRequestedBytes: number | null;
+  pattern: string | null;
+} {
+  const rawMsg =
+    rawError instanceof Error ? rawError.message : String(rawError ?? '');
+  const lower = rawMsg.toLowerCase();
+
+  const patterns: Array<{ label: string; regex: RegExp }> = [
+    { label: 'failed to allocate a buffer', regex: /failed to allocate a buffer/i },
+    { label: 'out of memory', regex: /out of memory/i },
+    { label: 'allocation failed', regex: /allocation failed/i },
+    { label: 'memory access out of bounds', regex: /memory access out of bounds/i },
+    { label: 'WebAssembly.Memory', regex: /webassembly\.memory/i },
+    { label: 'Cannot allocate memory', regex: /cannot allocate memory/i },
+    { label: 'bad_alloc / array buffer allocation', regex: /\b(?:std::bad_alloc|rangeerror:.*array buffer allocation)\b/i },
+  ];
+
+  let matchedPattern: string | null = null;
+  for (const p of patterns) {
+    if (p.regex.test(lower)) {
+      matchedPattern = p.label;
+      break;
+    }
+  }
+
+  let allocationRequestedBytes: number | null = null;
+  const sizeMatch =
+    rawMsg.match(/failed\s+to\s+allocate(?:\s+a)?\s+buffer(?:\s+of)?\s+size\s+(\d+)/i) ||
+    rawMsg.match(/(?:buffer|memory|allocation)[^\d]{0,24}(\d{6,})/i);
+  if (sizeMatch && sizeMatch[1]) {
+    const parsed = Number(sizeMatch[1]);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      allocationRequestedBytes = parsed;
+    }
+  }
+
+  return {
+    matched: Boolean(matchedPattern),
+    allocationRequestedBytes,
+    pattern: matchedPattern,
+  };
 }
 
 export function getGenerationStageLabel(stage: GenerationPipelineStage): string {
@@ -163,6 +273,7 @@ export function computeMedian(values: number[]): number | null {
 
 export class NeuralDiagnosticsCollector {
   private computeMode: NeuralComputeMode = loadPersistedComputeMode();
+  private memoryMode: NeuralMemoryMode = loadPersistedMemoryMode();
   private modelStatus: NeuralModelStatus = 'not-downloaded';
   private offlineStatus: NeuralOfflineStatus = 'online-only';
   private activeBackend: NeuralBackend | null = null;
@@ -176,6 +287,19 @@ export class NeuralDiagnosticsCollector {
   private wasmSimd = true;
   private lastError: NeuralErrorInfo | null = null;
   private lastInstallDiagnostic: NeuralInstallationDiagnosticReport | null = null;
+
+  private memoryAllocationFailed = false;
+  private allocationRequestedBytes: number | null = null;
+  private modelByteLength: number | null = null;
+  private modelLoadStage: ModelLoadStage = 'idle';
+  private loadedArtifacts: string[] = [];
+  private activeWorkerCount = 0;
+  private activeSessionCount = 0;
+  private lastSuccessfulInitializationStep: ModelLoadStage | null = null;
+  private failureStage: ModelLoadStage | null = null;
+  private recoveryAttempted = false;
+  private recoverySuccessful: boolean | null = null;
+  private wasmMemoryBytes: number | null = null;
 
   private samples: NeuralBenchmarkSample[] = [];
   private initErrorCount = 0;
@@ -194,6 +318,94 @@ export class NeuralDiagnosticsCollector {
 
   public getComputeMode(): NeuralComputeMode {
     return this.computeMode;
+  }
+
+  public setMemoryMode(mode: NeuralMemoryMode): void {
+    this.memoryMode = mode;
+    savePersistedMemoryMode(mode);
+  }
+
+  public getMemoryMode(): NeuralMemoryMode {
+    return this.memoryMode;
+  }
+
+  public recordModelLoadStage(
+    stage: ModelLoadStage,
+    meta?: {
+      loadedArtifacts?: string[];
+      modelByteLength?: number | null;
+      wasmMemoryBytes?: number | null;
+      activeSessionCount?: number;
+      activeWorkerCount?: number;
+      isFailure?: boolean;
+    }
+  ): void {
+    this.modelLoadStage = stage;
+    if (stage !== 'idle' && stage !== 'error' && !meta?.isFailure) {
+      this.lastSuccessfulInitializationStep = stage;
+    }
+    if (meta?.isFailure || stage === 'error') {
+      this.failureStage = this.failureStage ?? stage;
+    } else if (stage === 'runtime-init') {
+      this.failureStage = null;
+      this.memoryAllocationFailed = false;
+      this.allocationRequestedBytes = null;
+    }
+    if (Array.isArray(meta?.loadedArtifacts)) {
+      this.loadedArtifacts = [...meta.loadedArtifacts];
+    }
+    if (typeof meta?.modelByteLength === 'number' && Number.isFinite(meta.modelByteLength)) {
+      this.modelByteLength = meta.modelByteLength;
+    }
+    if (meta?.wasmMemoryBytes !== undefined) {
+      this.wasmMemoryBytes = meta.wasmMemoryBytes;
+    }
+    if (typeof meta?.activeSessionCount === 'number') {
+      this.activeSessionCount = Math.max(0, meta.activeSessionCount);
+    }
+    if (typeof meta?.activeWorkerCount === 'number') {
+      this.activeWorkerCount = Math.max(0, meta.activeWorkerCount);
+    }
+  }
+
+  public setRuntimeCounts(counts: {
+    activeWorkerCount?: number;
+    activeSessionCount?: number;
+    wasmMemoryBytes?: number | null;
+  }): void {
+    if (typeof counts.activeWorkerCount === 'number') {
+      this.activeWorkerCount = Math.max(0, counts.activeWorkerCount);
+    }
+    if (typeof counts.activeSessionCount === 'number') {
+      this.activeSessionCount = Math.max(0, counts.activeSessionCount);
+    }
+    if (counts.wasmMemoryBytes !== undefined) {
+      this.wasmMemoryBytes = counts.wasmMemoryBytes;
+    }
+  }
+
+  public recordMemoryRecoveryAttempt(attempted: boolean, successful: boolean | null): void {
+    this.recoveryAttempted = attempted;
+    this.recoverySuccessful = successful;
+  }
+
+  public getMemoryDiagnostics(): MemoryDiagnosticsSnapshot {
+    return {
+      memoryMode: this.memoryMode,
+      memoryAllocationFailed: this.memoryAllocationFailed,
+      allocationRequestedBytes: this.allocationRequestedBytes,
+      modelByteLength: this.modelByteLength,
+      modelLoadStage: this.modelLoadStage,
+      loadedArtifacts: [...this.loadedArtifacts],
+      activeWorkerCount: this.activeWorkerCount,
+      activeSessionCount: this.activeSessionCount,
+      lastSuccessfulInitializationStep: this.lastSuccessfulInitializationStep,
+      failureStage: this.failureStage,
+      recoveryAttempted: this.recoveryAttempted,
+      recoverySuccessful: this.recoverySuccessful,
+      wasmMemoryBytes: this.wasmMemoryBytes,
+      jsHeap: readJsHeapMemoryInfo(),
+    };
   }
 
   public setInstallDiagnostic(report: NeuralInstallationDiagnosticReport | null): void {
@@ -421,13 +633,41 @@ export class NeuralDiagnosticsCollector {
   public recordModelLoaded(
     loadMs: number,
     backend: NeuralBackend,
-    runtimeMeta?: { threadCount?: number; wasmSimd?: boolean }
+    runtimeMeta?: {
+      threadCount?: number;
+      wasmSimd?: boolean;
+      loadedArtifacts?: string[];
+      modelByteLength?: number | null;
+      wasmMemoryBytes?: number | null;
+      memoryMode?: NeuralMemoryMode;
+    }
   ): void {
     this.modelLoadMs = Math.max(0, Math.round(loadMs));
     this.activeBackend = backend;
     this.modelStatus = 'ready';
     this.hasGeneratedSinceLoad = false;
     this.lastError = null;
+    this.memoryAllocationFailed = false;
+    this.allocationRequestedBytes = null;
+    this.failureStage = null;
+    this.modelLoadStage = 'ready';
+    this.lastSuccessfulInitializationStep = 'ready';
+    this.activeSessionCount = 1;
+    if (Array.isArray(runtimeMeta?.loadedArtifacts)) {
+      this.loadedArtifacts = [...runtimeMeta.loadedArtifacts];
+    }
+    if (
+      typeof runtimeMeta?.modelByteLength === 'number' &&
+      Number.isFinite(runtimeMeta.modelByteLength)
+    ) {
+      this.modelByteLength = runtimeMeta.modelByteLength;
+    }
+    if (runtimeMeta?.wasmMemoryBytes !== undefined) {
+      this.wasmMemoryBytes = runtimeMeta.wasmMemoryBytes;
+    }
+    if (runtimeMeta?.memoryMode) {
+      this.memoryMode = runtimeMeta.memoryMode;
+    }
     if (typeof runtimeMeta?.threadCount === 'number' && runtimeMeta.threadCount >= 1) {
       this.threadCount = runtimeMeta.threadCount;
     }
@@ -517,6 +757,27 @@ export class NeuralDiagnosticsCollector {
     } else {
       this.generationErrorCount += 1;
     }
+    if (error.code === 'memory-allocation-failed' || error.code === 'out-of-memory') {
+      this.memoryAllocationFailed = true;
+      if (
+        typeof error.allocationRequestedBytes === 'number' &&
+        Number.isFinite(error.allocationRequestedBytes)
+      ) {
+        this.allocationRequestedBytes = error.allocationRequestedBytes;
+      } else {
+        const parsed = detectMemoryAllocationFailure(error.cause || error.message);
+        if (parsed.allocationRequestedBytes !== null) {
+          this.allocationRequestedBytes = parsed.allocationRequestedBytes;
+        }
+      }
+      if (error.failureStage) {
+        this.failureStage = error.failureStage;
+      } else if (this.modelLoadStage !== 'ready' && this.modelLoadStage !== 'idle') {
+        this.failureStage = this.modelLoadStage;
+      }
+    } else if (kind === 'init' && error.failureStage) {
+      this.failureStage = error.failureStage;
+    }
     if (error.code === 'worker-timeout') {
       this.generationTrace.timeoutReason = error.cause || error.message;
     }
@@ -524,7 +785,8 @@ export class NeuralDiagnosticsCollector {
       error.code === 'worker-error' ||
       error.code === 'gpu-device-lost' ||
       error.code === 'webgpu-failed' ||
-      error.code === 'generation-failed'
+      error.code === 'generation-failed' ||
+      error.code === 'memory-allocation-failed'
     ) {
       this.generationTrace.workerError = error.cause || error.message;
     }
@@ -669,11 +931,13 @@ export class NeuralDiagnosticsCollector {
     return {
       enabled: isNeuralVoiceEnabled(),
       computeMode: this.computeMode,
+      memoryMode: this.memoryMode,
       modelStatus: this.modelStatus,
       offlineStatus: this.offlineStatus,
       activeBackend: this.activeBackend,
       capabilities: this.capabilities,
       modelInfo: this.getModelInfo(),
+      memoryDiagnostics: this.getMemoryDiagnostics(),
       benchmark: this.getBenchmarkResults(),
       recentSamples: [...this.samples],
       lastError: this.lastError ? { ...this.lastError } : null,
@@ -684,13 +948,14 @@ export class NeuralDiagnosticsCollector {
 
   /**
    * Builds a strictly anonymized technical JSON report containing ONLY hardware,
-   * model version/quantization, latency, RTF, pipeline stage trace, and error codes
-   * — never user text, PDF contents, passwords, API keys, or authentication tokens.
+   * model version/quantization, memory allocation diagnostics, latency, RTF, pipeline stage trace,
+   * and error codes — never user text, PDF contents, passwords, API keys, or authentication tokens.
    */
   public buildAnonymizedTechnicalReport(): NeuralTechnicalReport {
     const modelInfo = this.getModelInfo();
     const metrics = this.getBenchmarkResults();
     const trace = this.getGenerationTrace();
+    const memDiag = this.getMemoryDiagnostics();
     const lastCancellation =
       this.cancellationTraces.length > 0
         ? { ...this.cancellationTraces[this.cancellationTraces.length - 1] }
@@ -748,6 +1013,28 @@ export class NeuralDiagnosticsCollector {
       generatedAtIso: new Date().toISOString(),
       enabled: isNeuralVoiceEnabled(),
       computeMode: this.computeMode,
+      memoryMode: memDiag.memoryMode,
+      memoryAllocationFailed: memDiag.memoryAllocationFailed,
+      allocationRequestedBytes: memDiag.allocationRequestedBytes,
+      modelByteLength: memDiag.modelByteLength,
+      modelLoadStage: memDiag.modelLoadStage,
+      loadedArtifacts: memDiag.loadedArtifacts,
+      activeWorkerCount: memDiag.activeWorkerCount,
+      activeSessionCount: memDiag.activeSessionCount,
+      threadCount: this.threadCount,
+      deviceMemoryGb: sanitizedCapabilities?.deviceMemoryGb ?? null,
+      hardwareConcurrency: sanitizedCapabilities?.hardwareConcurrency ?? null,
+      runtimeVersion: NEURAL_ENGINE_VERSION_LABEL,
+      lastSuccessfulInitializationStep: memDiag.lastSuccessfulInitializationStep,
+      failureStage: memDiag.failureStage,
+      recoveryAttempted: memDiag.recoveryAttempted,
+      recoverySuccessful: memDiag.recoverySuccessful,
+      errorCode: this.lastError?.code ?? null,
+      sanitizedErrorMessage: this.lastError?.cause
+        ? this.lastError.cause.slice(0, 300)
+        : this.lastError?.message ?? null,
+      wasmMemoryBytes: memDiag.wasmMemoryBytes,
+      jsHeap: memDiag.jsHeap,
       model: {
         modelId: modelInfo.modelId,
         version: KOKORO_V1_MANIFEST.version,
@@ -895,6 +1182,18 @@ export class NeuralDiagnosticsCollector {
     this.hasGeneratedSinceLoad = false;
     this.lastError = null;
     this.lastInstallDiagnostic = null;
+    this.memoryAllocationFailed = false;
+    this.allocationRequestedBytes = null;
+    this.modelByteLength = null;
+    this.modelLoadStage = 'idle';
+    this.loadedArtifacts = [];
+    this.activeWorkerCount = 0;
+    this.activeSessionCount = 0;
+    this.lastSuccessfulInitializationStep = null;
+    this.failureStage = null;
+    this.recoveryAttempted = false;
+    this.recoverySuccessful = null;
+    this.wasmMemoryBytes = null;
     this.generationTrace = createInitialGenerationTrace();
     this.cancellationTraces = [];
   }
@@ -911,6 +1210,7 @@ export function registerNeuralDiagnosticsHooks(): void {
     getStatus: () => neuralDiagnostics.getStatus(),
     getCapabilities: () => neuralDiagnostics.getCapabilities(),
     getModelInfo: () => neuralDiagnostics.getModelInfo(),
+    getMemoryDiagnostics: () => neuralDiagnostics.getMemoryDiagnostics(),
     getBenchmarkResults: () => neuralDiagnostics.getBenchmarkResults(),
     getGenerationTrace: () => neuralDiagnostics.getGenerationTrace(),
     exportReport: () => neuralDiagnostics.exportReport(),

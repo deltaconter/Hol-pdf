@@ -24,14 +24,19 @@ import {
   GENERATION_WAIT_THRESHOLDS_MS,
   getRtfRecommendationLabel,
   isNeuralVoiceEnabled,
+  LOW_MEMORY_MAX_FRAGMENT_CHARS,
   MAX_LOCAL_SYNTHESIS_CHARS,
   NEURAL_ACTIVE_VOICE_ID,
   NEURAL_CACHE_NAME,
   NEURAL_COMPUTE_MODE_STORAGE_KEY,
   NEURAL_DEMO_EXTRACTS,
+  NEURAL_MEMORY_MODE_STORAGE_KEY,
+  NEURAL_MODEL_FILE_BYTE_LENGTH,
   NEURAL_SAMPLE_RATE,
+  QUICK_TEST_EXTRACT_ID,
   QUICK_TEST_PHRASE_FR,
   setNeuralVoiceEnabled,
+  STANDARD_MAX_FRAGMENT_CHARS,
 } from '../src/utils/tts/local/localConfig.ts';
 import {
   formatBytesHuman,
@@ -46,12 +51,16 @@ import {
 import { selectBackendFromCapabilities } from '../src/utils/tts/local/deviceCapabilities.ts';
 import {
   computeMedian,
+  detectMemoryAllocationFailure,
   getGenerationStageLabel,
   loadPersistedComputeMode,
+  loadPersistedMemoryMode,
+  MEMORY_ALLOCATION_USER_MESSAGE,
   NeuralDiagnosticsCollector,
   neuralDiagnostics,
   registerNeuralDiagnosticsHooks,
   savePersistedComputeMode,
+  savePersistedMemoryMode,
 } from '../src/utils/tts/local/localDiagnostics.ts';
 import {
   NeuralModelManager,
@@ -71,14 +80,19 @@ import {
   splitFrenchNeuralChunks,
   type NeuralWorkerLike,
 } from '../src/utils/tts/local/kokoroRuntime.ts';
+import { buildOrtSessionOptions } from '../src/utils/tts/local/kokoro.worker.ts';
 import {
   KOKORO_MAX_TOKEN_IDS,
   prepareTokenBoundedNeuralFragments,
 } from '../src/utils/tts/local/neuralTextSplitter.ts';
-import { runLocalNeuralBenchmark } from '../src/utils/tts/local/localBenchmark.ts';
+import {
+  runLocalNeuralBenchmark,
+  runWarmPerformanceComparison,
+} from '../src/utils/tts/local/localBenchmark.ts';
 import { LocalEngine } from '../src/utils/tts/local/LocalEngine.ts';
 import {
   buildWavDownloadFilename,
+  buildWavDownloadFilenameFromResult,
   encodeFloat32ToWavBytes,
   parseWavHeader,
 } from '../src/utils/tts/local/wavEncoder.ts';
@@ -251,29 +265,34 @@ function makeTestManifest(): {
 
 function makeCompatibleCapabilities(
   overrides?: Partial<{
-    recommendedBackend: 'webgpu' | 'wasm' | 'unavailable';
+    webAssembly: boolean;
     webGpu: boolean;
-    webGpuAdapterAvailable: boolean;
+    webGpuAdapterAvailable: boolean | null;
+    webWorkers: boolean;
+    deviceMemoryGb: number | null;
+    hardwareConcurrency: number | null;
+    recommendedBackend: 'webgpu' | 'wasm' | 'unavailable';
+    supportsAnyBackend: boolean;
   }>
 ) {
   return {
-    webAssembly: true,
+    webAssembly: overrides?.webAssembly ?? true,
     webGpu: overrides?.webGpu ?? false,
     webGpuAdapterAvailable: overrides?.webGpuAdapterAvailable ?? false,
-    webWorkers: true,
+    webWorkers: overrides?.webWorkers ?? true,
     audioContext: true,
     cacheStorage: true,
     indexedDB: true,
     crossOriginIsolated: false,
-    deviceMemoryGb: null,
-    hardwareConcurrency: 4,
+    deviceMemoryGb: overrides?.deviceMemoryGb ?? null,
+    hardwareConcurrency: overrides?.hardwareConcurrency ?? 4,
     storageEstimate: {
       quotaBytes: 2_000_000_000,
       usageBytes: 0,
       availableBytes: 2_000_000_000,
     },
     recommendedBackend: overrides?.recommendedBackend ?? ('wasm' as const),
-    supportsAnyBackend: true,
+    supportsAnyBackend: overrides?.supportsAnyBackend ?? true,
     checkedAtMs: Date.now(),
   };
 }
@@ -3274,7 +3293,8 @@ test('74. Worker implementation verifies pinned ORT version, uses cached Blob gl
   assert.ok(workerSrc.includes('NEURAL_RUNTIME_BASE_PATH'));
   assert.ok(workerSrc.includes("'text/javascript'"));
   assert.ok(workerSrc.includes('URL.revokeObjectURL'));
-  assert.ok(workerSrc.includes('buffers.clear()'));
+  assert.ok(workerSrc.includes('wasmBinary = undefined'));
+  assert.ok(workerSrc.includes('ucWasmBuf = null'));
 });
 
 test('75. Retry loop automatically purges poisoned holpdf-neural-runtime-v1 cache entry and succeeds without manual deletion', async () => {
@@ -4909,5 +4929,865 @@ test('106. Main Holpdf architecture (ContinuousPlaybackEngine, BrowserEngine, Ph
   assert.equal(new ContinuousPlaybackEngine().getState().status, 'idle');
   assert.equal(new BrowserEngine().type, 'browser');
 });
+
+test('107. Exact Android allocation error Failed to allocate a buffer of size 92361116 is detected with requested byte count', () => {
+  const detected = detectMemoryAllocationFailure(
+    "Can't create a session. Failed to allocate a buffer of size 92361116."
+  );
+  assert.equal(detected.matched, true);
+  assert.equal(detected.allocationRequestedBytes, NEURAL_MODEL_FILE_BYTE_LENGTH);
+  assert.equal(detected.allocationRequestedBytes, 92361116);
+});
+
+test('108. Allocation pattern detector matches OOM variants safely', () => {
+  const patterns = [
+    'RuntimeError: abort(out of memory)',
+    'allocation failed while resizing linear memory',
+    'RuntimeError: memory access out of bounds',
+    'WebAssembly.Memory(): could not allocate memory',
+    'Cannot allocate memory for WASM tensor',
+  ];
+  for (const raw of patterns) {
+    const res = detectMemoryAllocationFailure(raw);
+    assert.equal(res.matched, true, `Expected pattern match for: ${raw}`);
+  }
+  assert.equal(detectMemoryAllocationFailure('Network timeout').matched, false);
+});
+
+test('109. Worker/session creation allocation failure cleans up worker and activeSessionCount cleanly', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  let terminateCount = 0;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => {
+      const w = new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          selfWorker.emit({
+            type: 'MODEL_LOAD_STAGE',
+            operationId: cmd.operationId,
+            payload: {
+              stage: 'session-create',
+              loadedArtifacts: ['ort-wasm-simd', 'kokoro-model-q8'],
+              modelByteLength: 92361116,
+              isFailure: true,
+            },
+          });
+          selfWorker.emit({
+            type: 'GENERATION_ERROR',
+            operationId: cmd.operationId,
+            payload: {
+              code: 'memory-allocation-failed',
+              message: MEMORY_ALLOCATION_USER_MESSAGE,
+              cause: "Can't create a session. Failed to allocate a buffer of size 92361116.",
+              allocationRequestedBytes: 92361116,
+              failureStage: 'session-create',
+            },
+          });
+        }
+      });
+      const origTerminate = w.terminate.bind(w);
+      w.terminate = () => {
+        terminateCount += 1;
+        origTerminate();
+      };
+      return w;
+    },
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'wasm', webGpu: false, deviceMemoryGb: 2 })
+  );
+  runtime.setComputeMode('wasm');
+  runtime.setMemoryMode('low-memory');
+
+  const res = await runtime.ensureModelLoaded();
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.code, 'memory-allocation-failed');
+    assert.equal(res.error.message, MEMORY_ALLOCATION_USER_MESSAGE);
+    assert.equal(res.error.allocationRequestedBytes, 92361116);
+  }
+  assert.ok(terminateCount >= 1);
+  assert.equal(runtime.getSnapshot().activeWorkerCount, 0);
+  assert.equal(runtime.getSnapshot().activeSessionCount, 0);
+});
+
+test('110. Memory allocation failure preserves downloaded cache intact and never marks model corrupt or incomplete', async () => {
+  const { openCache, deleteCache, cachesMap } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  let reDownloadCalls = 0;
+
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => {
+        reDownloadCalls += 1;
+        return new Response(new Uint8Array(payloads[String(input)]), { status: 200 });
+      },
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+  const initialDownloads = reDownloadCalls;
+  const cachedKeysBefore = cachesMap.get(NEURAL_CACHE_NAME)?.size ?? 0;
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () =>
+      new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          selfWorker.emit({
+            type: 'GENERATION_ERROR',
+            operationId: cmd.operationId,
+            payload: {
+              code: 'memory-allocation-failed',
+              message: MEMORY_ALLOCATION_USER_MESSAGE,
+              cause: 'Failed to allocate a buffer of size 92361116.',
+              allocationRequestedBytes: 92361116,
+              failureStage: 'session-create',
+            },
+          });
+        }
+      }),
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'wasm', webGpu: false, deviceMemoryGb: 2 })
+  );
+  runtime.setMemoryMode('low-memory');
+
+  await assert.rejects(
+    () => runtime.generate({ text: QUICK_TEST_PHRASE_FR, extractId: QUICK_TEST_EXTRACT_ID, extractLabel: 'Test rapide' }),
+    (err: { code?: string }) => err.code === 'memory-allocation-failed'
+  );
+
+  // Model remains downloaded, never incomplete/corrupt, zero cache entries deleted, zero automatic redownload
+  assert.equal(runtime.getSnapshot().modelStatus, 'downloaded');
+  assert.equal(reDownloadCalls, initialDownloads);
+  const cachedKeysAfter = cachesMap.get(NEURAL_CACHE_NAME)?.size ?? 0;
+  assert.equal(cachedKeysAfter, cachedKeysBefore);
+  assert.ok(cachedKeysAfter > 0);
+  const postInspection = await manager.inspectStoredModel('wasm', { silent: true });
+  assert.equal(postInspection.status, 'downloaded');
+});
+
+test('111. Memory allocation failure never silently substitutes browser standard voice', async () => {
+  const runtimeSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/utils/tts/local/kokoroRuntime.ts'),
+    'utf-8'
+  );
+  assert.ok(!runtimeSrc.includes('speechSynthesis'));
+  assert.ok(!runtimeSrc.includes('BrowserEngine'));
+});
+
+test('112. Worker progressive loading removes simultaneous buffers Map and orders stages correctly', async () => {
+  const workerSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/utils/tts/local/kokoro.worker.ts'),
+    'utf-8'
+  );
+  assert.ok(!workerSrc.includes('new Map<string, ArrayBuffer>'));
+  const idxRuntimeInit = workerSrc.indexOf("emitLoadStage(operationId, 'runtime-init'");
+  const idxModelRead = workerSrc.indexOf("emitLoadStage(operationId, 'model-read'");
+  const idxSessionCreate = workerSrc.indexOf("emitLoadStage(operationId, 'session-create'");
+  const idxG2pLoad = workerSrc.indexOf("emitLoadStage(operationId, 'g2p-load'");
+  const idxVoiceLoad = workerSrc.indexOf("emitLoadStage(operationId, 'voice-load'");
+  const idxReady = workerSrc.indexOf("emitLoadStage(operationId, 'ready'");
+
+  assert.ok(idxRuntimeInit > 0);
+  assert.ok(idxModelRead > idxRuntimeInit);
+  assert.ok(idxSessionCreate > idxModelRead);
+  assert.ok(idxG2pLoad > idxSessionCreate);
+  assert.ok(idxVoiceLoad > idxG2pLoad);
+  assert.ok(idxReady > idxVoiceLoad);
+});
+
+test('113. buildOrtSessionOptions applies low-memory ONNX options without breaking standard options', () => {
+  const lowMemWasm = buildOrtSessionOptions('wasm', 'low-memory');
+  assert.deepEqual(lowMemWasm.executionProviders, ['wasm']);
+  assert.equal(lowMemWasm.enableCpuMemArena, false);
+  assert.equal(lowMemWasm.enableMemPattern, false);
+  assert.equal(lowMemWasm.executionMode, 'sequential');
+  assert.equal(lowMemWasm.graphOptimizationLevel, 'basic');
+
+  const stdWasm = buildOrtSessionOptions('wasm', 'standard');
+  assert.deepEqual(stdWasm, { executionProviders: ['wasm'] });
+});
+
+test('114. Memory mode persists across storage reads and switchMemoryMode reloads session cleanly', async () => {
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const kv = new Map<string, string>();
+  (globalThis as { localStorage?: Storage }).localStorage = {
+    get length() {
+      return kv.size;
+    },
+    clear: () => kv.clear(),
+    getItem: (k: string) => kv.get(k) ?? null,
+    key: (i: number) => Array.from(kv.keys())[i] ?? null,
+    removeItem: (k: string) => {
+      kv.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      kv.set(k, v);
+    },
+  };
+
+  try {
+    savePersistedMemoryMode('low-memory');
+    assert.equal(kv.get(NEURAL_MEMORY_MODE_STORAGE_KEY), 'low-memory');
+    assert.equal(loadPersistedMemoryMode(), 'low-memory');
+    savePersistedMemoryMode('standard');
+    assert.equal(loadPersistedMemoryMode(), 'standard');
+  } finally {
+    (globalThis as { localStorage?: Storage }).localStorage = prevStorage;
+  }
+
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  const loadModes: string[] = [];
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () =>
+      new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          loadModes.push(String(cmd.payload?.memoryMode || 'standard'));
+          selfWorker.emit({
+            type: 'MODEL_READY',
+            operationId: cmd.operationId,
+            payload: { backend: 'wasm', memoryMode: cmd.payload?.memoryMode, loadMs: 2 },
+          });
+        }
+      }),
+    async () => makeCompatibleCapabilities()
+  );
+  runtime.setMemoryMode('standard');
+  await runtime.ensureModelLoaded();
+  await runtime.switchMemoryMode('low-memory');
+  assert.equal(runtime.getMemoryMode(), 'low-memory');
+  assert.equal(runtime.getSnapshot().activeSessionCount, 0);
+  await runtime.ensureModelLoaded();
+  assert.deepEqual(loadModes, ['standard', 'low-memory']);
+});
+
+test('115. Runtime never spawns more than one active worker or one active ONNX session simultaneously', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  let createdWorkers = 0;
+  let activeWorkers = 0;
+  let maxConcurrentWorkers = 0;
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () => {
+      createdWorkers += 1;
+      activeWorkers += 1;
+      maxConcurrentWorkers = Math.max(maxConcurrentWorkers, activeWorkers);
+      const w = new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          selfWorker.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 2 } });
+        }
+      });
+      const origTerm = w.terminate.bind(w);
+      w.terminate = () => {
+        activeWorkers = Math.max(0, activeWorkers - 1);
+        origTerm();
+      };
+      return w;
+    },
+    async () => makeCompatibleCapabilities()
+  );
+
+  runtime.setMemoryMode('standard');
+  await Promise.all([runtime.ensureModelLoaded(), runtime.ensureModelLoaded()]);
+  assert.equal(createdWorkers, 1);
+  assert.equal(maxConcurrentWorkers, 1);
+  assert.equal(runtime.getSnapshot().activeWorkerCount, 1);
+  assert.equal(runtime.getSnapshot().activeSessionCount, 1);
+
+  await runtime.switchMemoryMode('low-memory');
+  assert.equal(activeWorkers, 0);
+  await runtime.ensureModelLoaded();
+  assert.equal(maxConcurrentWorkers, 1);
+  await runtime.dispose();
+  assert.equal(activeWorkers, 0);
+});
+
+test('116. Single controlled recovery succeeds once when standard fails with allocation error and low-memory succeeds', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  const loadModes: string[] = [];
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () =>
+      new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          const mode = String(cmd.payload?.memoryMode || 'standard');
+          loadModes.push(mode);
+          if (mode === 'standard') {
+            selfWorker.emit({
+              type: 'GENERATION_ERROR',
+              operationId: cmd.operationId,
+              payload: {
+                code: 'memory-allocation-failed',
+                message: MEMORY_ALLOCATION_USER_MESSAGE,
+                cause: 'Failed to allocate a buffer of size 92361116.',
+                allocationRequestedBytes: 92361116,
+                failureStage: 'session-create',
+              },
+            });
+          } else {
+            selfWorker.emit({
+              type: 'MODEL_READY',
+              operationId: cmd.operationId,
+              payload: { backend: 'wasm', memoryMode: 'low-memory', loadMs: 3 },
+            });
+          }
+        } else if (cmd.type === 'GENERATE') {
+          const pcm = new Float32Array(2400).fill(0.15);
+          selfWorker.emit({
+            type: 'GENERATION_COMPLETE',
+            operationId: cmd.operationId,
+            payload: {
+              backend: 'wasm',
+              memoryMode: 'low-memory',
+              sampleRate: 24000,
+              samplesBuffer: pcm.buffer,
+              durationSec: 0.1,
+              generationMs: 12,
+              phonemizationMs: 2,
+              inferenceMs: 10,
+              rtf: 0.12,
+              tokenCount: 10,
+              phonemesLength: 9,
+              completenessVerified: true,
+            },
+          });
+        }
+      }),
+    async () => makeCompatibleCapabilities()
+  );
+  runtime.setMemoryMode('standard');
+
+  const res = await runtime.generate({
+    text: QUICK_TEST_PHRASE_FR,
+    extractId: QUICK_TEST_EXTRACT_ID,
+    extractLabel: 'Test rapide',
+  });
+  assert.deepEqual(loadModes, ['standard', 'low-memory']);
+  assert.equal(res.memoryMode, 'low-memory');
+  const report = neuralDiagnostics.buildAnonymizedTechnicalReport();
+  assert.equal(report.recoveryAttempted, true);
+  assert.equal(report.recoverySuccessful, true);
+  assert.equal(report.memoryMode, 'low-memory');
+});
+
+test('117. Controlled recovery runs at most once when low-memory also fails (no infinite retry loop)', async () => {
+  neuralDiagnostics.clear();
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  const loadModes: string[] = [];
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () =>
+      new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          loadModes.push(String(cmd.payload?.memoryMode || 'standard'));
+          selfWorker.emit({
+            type: 'GENERATION_ERROR',
+            operationId: cmd.operationId,
+            payload: {
+              code: 'memory-allocation-failed',
+              message: MEMORY_ALLOCATION_USER_MESSAGE,
+              cause: 'Failed to allocate a buffer of size 92361116.',
+              allocationRequestedBytes: 92361116,
+              failureStage: 'session-create',
+            },
+          });
+        }
+      }),
+    async () => makeCompatibleCapabilities({ recommendedBackend: 'wasm', webGpu: false, deviceMemoryGb: 2 })
+  );
+  runtime.setMemoryMode('standard');
+
+  await assert.rejects(
+    () => runtime.generate({ text: QUICK_TEST_PHRASE_FR, extractLabel: 'Test rapide' }),
+    (err: { code?: string }) => err.code === 'memory-allocation-failed'
+  );
+  assert.deepEqual(loadModes, ['standard', 'low-memory']);
+  const report = neuralDiagnostics.buildAnonymizedTechnicalReport();
+  assert.equal(report.recoveryAttempted, true);
+  assert.equal(report.recoverySuccessful, false);
+  assert.equal(report.memoryAllocationFailed, true);
+});
+
+test('118. Android 2 Go profile remains eligible in deviceCapabilities (never auto-disabled)', () => {
+  const android2Gb = makeCompatibleCapabilities({
+    webAssembly: true,
+    webWorkers: true,
+    webGpu: true,
+    webGpuAdapterAvailable: false,
+    deviceMemoryGb: 2,
+    hardwareConcurrency: 4,
+    recommendedBackend: 'wasm',
+  });
+  assert.equal(selectBackendFromCapabilities(android2Gb), 'wasm');
+  assert.equal(android2Gb.supportsAnyBackend, true);
+});
+
+test('119. Technical JSON report includes all Phase 4.1.4 memory diagnostics fields even when session creation fails', async () => {
+  neuralDiagnostics.clear();
+  const collector = new NeuralDiagnosticsCollector();
+  collector.setMemoryMode('low-memory');
+  collector.setCapabilities(
+    makeCompatibleCapabilities({
+      deviceMemoryGb: 2,
+      hardwareConcurrency: 4,
+      recommendedBackend: 'wasm',
+      webGpuAdapterAvailable: false,
+    })
+  );
+  collector.recordModelLoadStage('runtime-init', { activeWorkerCount: 1, activeSessionCount: 0 });
+  collector.recordModelLoadStage('model-read', {
+    loadedArtifacts: ['kokoro-model-q8'],
+    modelByteLength: 92361116,
+  });
+  collector.recordModelLoadStage('session-create', {
+    loadedArtifacts: ['kokoro-model-q8'],
+    modelByteLength: 92361116,
+    isFailure: true,
+  });
+  collector.recordMemoryRecoveryAttempt(true, false);
+  collector.recordError(
+    {
+      code: 'memory-allocation-failed',
+      message: MEMORY_ALLOCATION_USER_MESSAGE,
+      recoverable: true,
+      canRetry: true,
+      canDeleteModel: false,
+      canFallbackToStandard: true,
+      canTryLowMemory: true,
+      allocationRequestedBytes: 92361116,
+      failureStage: 'session-create',
+      cause: "Can't create a session. Failed to allocate a buffer of size 92361116.",
+    },
+    'init'
+  );
+
+  const report = collector.buildAnonymizedTechnicalReport();
+  assert.equal(report.memoryMode, 'low-memory');
+  assert.equal(report.memoryAllocationFailed, true);
+  assert.equal(report.allocationRequestedBytes, 92361116);
+  assert.equal(report.modelByteLength, 92361116);
+  assert.equal(report.modelLoadStage, 'session-create');
+  assert.deepEqual(report.loadedArtifacts, ['kokoro-model-q8']);
+  assert.equal(report.activeWorkerCount, 1);
+  assert.equal(report.activeSessionCount, 0);
+  assert.equal(report.deviceMemoryGb, 2);
+  assert.equal(report.hardwareConcurrency, 4);
+  assert.ok(report.runtimeVersion.includes('onnxruntime-web'));
+  assert.equal(report.lastSuccessfulInitializationStep, 'model-read');
+  assert.equal(report.failureStage, 'session-create');
+  assert.equal(report.recoveryAttempted, true);
+  assert.equal(report.recoverySuccessful, false);
+  assert.equal(report.errorCode, 'memory-allocation-failed');
+  assert.ok(report.sanitizedErrorMessage?.includes('92361116'));
+});
+
+test('120. WAV export filename comes from generated audio metadata, fixing Test rapide vs Dialogue mismatch bug', async () => {
+  const { openCache, deleteCache } = createMemoryCacheStore();
+  const { manifest, payloads } = makeFull8ArtifactManifest();
+  let storedMeta: StoredModelMetadata | null = null;
+  const manager = new NeuralModelManager(
+    {
+      openCache,
+      deleteCache,
+      readMeta: async () => storedMeta,
+      writeMeta: async (m) => {
+        storedMeta = m;
+      },
+      isOnline: () => true,
+      estimateStorage: async () => ({ quotaBytes: 10e9, usageBytes: 0, availableBytes: 10e9 }),
+      fetchFn: async (input) => new Response(new Uint8Array(payloads[String(input)]), { status: 200 }),
+    },
+    manifest
+  );
+  await manager.downloadModel({ consentGranted: true, backend: 'wasm' });
+
+  const runtime = new KokoroRuntimeController(
+    manager,
+    () =>
+      new FakeWorker((cmd, selfWorker) => {
+        if (cmd.type === 'LOAD_MODEL') {
+          selfWorker.emit({ type: 'MODEL_READY', operationId: cmd.operationId, payload: { backend: 'wasm', loadMs: 2 } });
+        } else if (cmd.type === 'GENERATE') {
+          const pcm = new Float32Array(2400).fill(0.1);
+          selfWorker.emit({
+            type: 'GENERATION_COMPLETE',
+            operationId: cmd.operationId,
+            payload: {
+              backend: 'wasm',
+              sampleRate: 24000,
+              samplesBuffer: pcm.buffer,
+              durationSec: 0.1,
+              generationMs: 10,
+              phonemizationMs: 1,
+              inferenceMs: 9,
+              rtf: 0.1,
+              tokenCount: 10,
+              phonemesLength: 9,
+              completenessVerified: true,
+            },
+          });
+        }
+      }),
+    async () => makeCompatibleCapabilities()
+  );
+
+  // User clicks "Test rapide" even while "Dialogue" might later be selected in the UI
+  const quickRes = await runtime.generate({
+    text: QUICK_TEST_PHRASE_FR,
+    extractId: QUICK_TEST_EXTRACT_ID,
+    extractLabel: 'Test rapide',
+  });
+  assert.equal(quickRes.extractId, 'quick-test');
+  assert.equal(quickRes.extractLabel, 'Test rapide');
+  assert.ok(typeof quickRes.generationId === 'string' && quickRes.generationId.length > 0);
+  assert.ok(typeof quickRes.generatedAt === 'number');
+  assert.equal(buildWavDownloadFilenameFromResult(quickRes), 'Holpdf_Kokoro_ff_siwis_test_rapide.wav');
+
+  // Verify each canonical extract mapping
+  assert.equal(
+    buildWavDownloadFilenameFromResult({ extractId: 'narration', extractLabel: 'Narration', voiceId: 'ff_siwis' }),
+    'Holpdf_Kokoro_ff_siwis_narration.wav'
+  );
+  assert.equal(
+    buildWavDownloadFilenameFromResult({ extractId: 'dialogue', extractLabel: 'Dialogue', voiceId: 'ff_siwis' }),
+    'Holpdf_Kokoro_ff_siwis_dialogue.wav'
+  );
+  assert.equal(
+    buildWavDownloadFilenameFromResult({ extractId: 'educational', extractLabel: 'Éducatif', voiceId: 'ff_siwis' }),
+    'Holpdf_Kokoro_ff_siwis_educatif.wav'
+  );
+  assert.equal(
+    buildWavDownloadFilenameFromResult({ extractId: 'custom', extractLabel: 'Personnalisé', voiceId: 'ff_siwis' }),
+    'Holpdf_Kokoro_ff_siwis_personnalise.wav'
+  );
+});
+
+test('121. LocalVoicePreview WAV export handler source reads lastResult metadata instead of selectedExtractId', async () => {
+  const previewSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/components/neural/LocalVoicePreview.tsx'),
+    'utf-8'
+  );
+  assert.ok(previewSrc.includes('buildWavDownloadFilenameFromResult(lastResult)'));
+  assert.ok(!previewSrc.includes("selectedExtractId === 'narration'\n        ? 'Holpdf_Kokoro_ff_siwis_demo.wav'"));
+});
+
+test('122. runWarmPerformanceComparison runs 3 consecutive warm syntheses without reloading the model', async () => {
+  const calls: Array<boolean | undefined> = [];
+  const fakeRuntime = {
+    generate: async (params: { forceBackendReload?: boolean; text: string }) => {
+      calls.push(params.forceBackendReload);
+      const idx = calls.length;
+      return {
+        operationId: `warm-${idx}`,
+        voiceId: 'ff_siwis',
+        backend: 'wasm' as const,
+        sampleRate: 24000,
+        samples: new Float32Array(24000),
+        durationSec: 1.0,
+        generationMs: 1000 + idx * 100,
+        phonemizationMs: 40,
+        inferenceMs: 900 + idx * 100,
+        rtf: Number(((1000 + idx * 100) / 1000).toFixed(4)),
+        tokenCount: 40,
+        phonemesLength: 35,
+      };
+    },
+  };
+
+  const result = await runWarmPerformanceComparison(fakeRuntime, {
+    text: QUICK_TEST_PHRASE_FR,
+    extractLabel: 'Test rapide (à chaud)',
+    runsCount: 3,
+  });
+
+  assert.equal(result.cancelled, false);
+  assert.equal(result.isSimulated, false);
+  assert.equal(result.runs.length, 3);
+  assert.deepEqual(calls, [false, false, false]);
+  assert.equal(result.averageGenerationMs, 1200);
+  assert.equal(result.medianGenerationMs, 1200);
+  assert.equal(result.backend, 'wasm');
+});
+
+test('123. LocalVoicePreview memory-allocation-failed error banner renders the 3 required actions', () => {
+  const htmlMemErr = renderToStaticMarkup(
+    React.createElement(LocalVoicePreview, {
+      isModelAvailable: true,
+      isGenerating: false,
+      computeMode: 'wasm',
+      memoryMode: 'standard',
+      activeBackend: null,
+      currentStage: 'error',
+      playerSnapshot: {
+        status: 'idle',
+        durationSec: 0,
+        currentTimeSec: 0,
+        sampleRate: 24000,
+        volume: 0.9,
+        audioContextState: 'none',
+        isBlockedByAutoplay: false,
+        errorMessage: null,
+      },
+      lastResult: null,
+      error: {
+        code: 'memory-allocation-failed',
+        message: MEMORY_ALLOCATION_USER_MESSAGE,
+        recoverable: true,
+        canRetry: true,
+        canDeleteModel: false,
+        canFallbackToStandard: true,
+        canTryLowMemory: true,
+        allocationRequestedBytes: 92361116,
+        failureStage: 'session-create',
+        cause: "Can't create a session. Failed to allocate a buffer of size 92361116.",
+      },
+      selectedBrowserVoice: {
+        id: 'default',
+        name: 'Français',
+        language: 'fr-FR',
+        tone: 'neutral',
+        rate: 1,
+        pitch: 1,
+      },
+      onGenerateAndPlay: async () => {},
+      onCancelGeneration: () => {},
+      onPauseAudio: () => {},
+      onResumeAudio: async () => {},
+      onStopAudio: () => {},
+      onReplayAudio: async () => {},
+      onChangeVolume: () => {},
+      onStopExternalSpeech: () => {},
+      onFallbackToStandardVoices: () => {},
+      onBenchmarkComplete: () => {},
+      benchmarkSummary: null,
+    })
+  );
+
+  assert.ok(htmlMemErr.includes("pu réserver suffisamment de mémoire"));
+  assert.ok(htmlMemErr.includes('Essayer le mode mémoire réduite'));
+  assert.ok(htmlMemErr.includes('Utiliser les voix standard'));
+  assert.ok(htmlMemErr.includes('Voir le diagnostic'));
+  assert.ok(htmlMemErr.includes('Comparer les performances à chaud'));
+});
+
+test('124. splitFrenchNeuralChunks respects custom low-memory fragment limit while keeping standard limit intact', () => {
+  const longFrenchSentence =
+    "Bonjour à tous, ceci est une phrase française assez longue destinée à tester le découpage adaptatif en mode mémoire réduite avec plusieurs propositions et détails supplémentaires pour vérifier les bornes.";
+  const stdChunks = splitFrenchNeuralChunks(longFrenchSentence, {
+    maxFragmentLength: STANDARD_MAX_FRAGMENT_CHARS,
+  });
+  const lowMemChunks = splitFrenchNeuralChunks(longFrenchSentence, {
+    maxFragmentLength: LOW_MEMORY_MAX_FRAGMENT_CHARS,
+  });
+  assert.ok(lowMemChunks.length >= stdChunks.length);
+  for (const chunk of lowMemChunks) {
+    assert.ok(chunk.length <= LOW_MEMORY_MAX_FRAGMENT_CHARS);
+  }
+});
+
+test('125. Low-memory mode banner suggests reduced memory softly for 2 Go devices without disabling the feature', () => {
+  const htmlHint = renderToStaticMarkup(
+    React.createElement(LocalVoicePreview, {
+      isModelAvailable: true,
+      isGenerating: false,
+      computeMode: 'auto',
+      memoryMode: 'standard',
+      activeBackend: null,
+      deviceMemoryGb: 2,
+      playerSnapshot: {
+        status: 'idle',
+        durationSec: 0,
+        currentTimeSec: 0,
+        sampleRate: 24000,
+        volume: 0.9,
+        audioContextState: 'none',
+        isBlockedByAutoplay: false,
+        errorMessage: null,
+      },
+      lastResult: null,
+      error: null,
+      selectedBrowserVoice: {
+        id: 'default',
+        name: 'Français',
+        language: 'fr-FR',
+        tone: 'neutral',
+        rate: 1,
+        pitch: 1,
+      },
+      onGenerateAndPlay: async () => {},
+      onCancelGeneration: () => {},
+      onPauseAudio: () => {},
+      onResumeAudio: async () => {},
+      onStopAudio: () => {},
+      onReplayAudio: async () => {},
+      onChangeVolume: () => {},
+      onStopExternalSpeech: () => {},
+      onFallbackToStandardVoices: () => {},
+      onBenchmarkComplete: () => {},
+      benchmarkSummary: null,
+    })
+  );
+
+  assert.ok(htmlHint.includes('Activer mémoire réduite'));
+  assert.ok(htmlHint.includes('Tester la voix'));
+  assert.ok(htmlHint.includes('Test rapide'));
+});
+
+test('126. Sequential LocalAudioPlayer play() cleanly stops previous active source before starting next', async () => {
+  let stoppedCount = 0;
+  let startedCount = 0;
+  const player = new LocalAudioPlayer(() => ({
+    state: 'running',
+    currentTime: 0,
+    destination: {} as AudioNode,
+    resume: async () => {},
+    close: async () => {},
+    createBuffer: () =>
+      ({
+        copyToChannel: () => {},
+      }) as unknown as AudioBuffer,
+    createBufferSource: () =>
+      ({
+        buffer: null,
+        onended: null,
+        connect: () => {},
+        disconnect: () => {},
+        stop: () => {
+          stoppedCount += 1;
+        },
+        start: () => {
+          startedCount += 1;
+        },
+      }) as unknown as AudioBufferSourceNode,
+    createGain: () =>
+      ({
+        gain: { value: 1 },
+        connect: () => {},
+      }) as unknown as GainNode,
+  }));
+
+  await player.play(new Float32Array(2400).fill(0.1), 24000);
+  await player.play(new Float32Array(2400).fill(0.2), 24000);
+  assert.equal(startedCount, 2);
+  assert.ok(stoppedCount >= 1);
+  await player.dispose();
+  assert.equal(player.hasLastAudio(), false);
+});
+
+test('127. Phase 1-4.1.4 architecture remains free of Piper/Gemini/paid API integrations in Neural Voice sources', async () => {
+  const localFiles = [
+    'src/utils/tts/local/localConfig.ts',
+    'src/utils/tts/local/modelManifest.ts',
+    'src/utils/tts/local/kokoro.worker.ts',
+    'src/utils/tts/local/kokoroRuntime.ts',
+  ];
+  for (const rel of localFiles) {
+    const src = await fs.readFile(path.resolve(process.cwd(), rel), 'utf-8');
+    assert.ok(!/piper|gemini-tts|openai/i.test(src), `Unexpected external engine ref in ${rel}`);
+  }
+});
+
 
 

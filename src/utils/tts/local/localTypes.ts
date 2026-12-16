@@ -16,6 +16,18 @@ export type NeuralOfflineStatus =
   | 'downloaded-unverified'
   | 'offline-verified';
 
+export type NeuralMemoryMode = 'standard' | 'low-memory';
+
+export type ModelLoadStage =
+  | 'idle'
+  | 'runtime-init'
+  | 'model-read'
+  | 'session-create'
+  | 'g2p-load'
+  | 'voice-load'
+  | 'ready'
+  | 'error';
+
 export type NeuralErrorCode =
   | 'incompatible-device'
   | 'init-failed'
@@ -30,6 +42,7 @@ export type NeuralErrorCode =
   | 'gpu-device-lost'
   | 'worker-timeout'
   | 'generation-in-progress'
+  | 'memory-allocation-failed'
   | 'out-of-memory'
   | 'generation-failed'
   | 'invalid-audio'
@@ -144,6 +157,9 @@ export interface NeuralErrorInfo {
   canFallbackToStandard: boolean;
   canRepair?: boolean;
   canFallbackToWasm?: boolean;
+  canTryLowMemory?: boolean;
+  allocationRequestedBytes?: number | null;
+  failureStage?: ModelLoadStage | null;
   failedArtifactId?: string | null;
   anomaly?: ArtifactAnomalyKind;
   cause?: string;
@@ -328,8 +344,13 @@ export interface NeuralSynthesisChunkMeta {
 
 export interface NeuralSynthesisResult {
   operationId: string;
+  generationId?: string;
+  extractId?: string;
+  extractLabel?: string;
+  generatedAt?: number;
   voiceId: string;
   backend: NeuralBackend;
+  memoryMode?: NeuralMemoryMode;
   sampleRate: number;
   samples: Float32Array;
   durationSec: number;
@@ -402,11 +423,54 @@ export interface NeuralBenchmarkSummary {
   webGpuFallbackCount: number;
 }
 
+export interface JsHeapMemoryInfo {
+  usedBytes: number | null;
+  totalBytes: number | null;
+  limitBytes: number | null;
+}
+
+export interface MemoryDiagnosticsSnapshot {
+  memoryMode: NeuralMemoryMode;
+  memoryAllocationFailed: boolean;
+  allocationRequestedBytes: number | null;
+  modelByteLength: number | null;
+  modelLoadStage: ModelLoadStage;
+  loadedArtifacts: string[];
+  activeWorkerCount: number;
+  activeSessionCount: number;
+  lastSuccessfulInitializationStep: ModelLoadStage | null;
+  failureStage: ModelLoadStage | null;
+  recoveryAttempted: boolean;
+  recoverySuccessful: boolean | null;
+  wasmMemoryBytes: number | null;
+  jsHeap: JsHeapMemoryInfo;
+}
+
 export interface NeuralTechnicalReport {
   schemaVersion: 'holpdf-neural-report-v1';
   generatedAtIso: string;
   enabled: boolean;
   computeMode: NeuralComputeMode;
+  memoryMode: NeuralMemoryMode;
+  memoryAllocationFailed: boolean;
+  allocationRequestedBytes: number | null;
+  modelByteLength: number | null;
+  modelLoadStage: ModelLoadStage;
+  loadedArtifacts: string[];
+  activeWorkerCount: number;
+  activeSessionCount: number;
+  threadCount: number;
+  deviceMemoryGb: number | null;
+  hardwareConcurrency: number | null;
+  runtimeVersion: string;
+  lastSuccessfulInitializationStep: ModelLoadStage | null;
+  failureStage: ModelLoadStage | null;
+  recoveryAttempted: boolean;
+  recoverySuccessful: boolean | null;
+  errorCode: NeuralErrorCode | null;
+  sanitizedErrorMessage: string | null;
+  wasmMemoryBytes: number | null;
+  jsHeap: JsHeapMemoryInfo;
   model: {
     modelId: string;
     version: string;
@@ -473,6 +537,7 @@ export interface NeuralTechnicalReport {
 export interface NeuralDiagnosticsSnapshot {
   enabled: boolean;
   computeMode: NeuralComputeMode;
+  memoryMode: NeuralMemoryMode;
   modelStatus: NeuralModelStatus;
   offlineStatus: NeuralOfflineStatus;
   activeBackend: NeuralBackend | null;
@@ -487,6 +552,7 @@ export interface NeuralDiagnosticsSnapshot {
     integrityVerified: boolean;
     offlineVerifiedAtMs: number | null;
   };
+  memoryDiagnostics: MemoryDiagnosticsSnapshot;
   benchmark: NeuralBenchmarkSummary;
   recentSamples: NeuralBenchmarkSample[];
   lastError: NeuralErrorInfo | null;
@@ -511,6 +577,7 @@ export interface WorkerCommand {
 
 export type WorkerEventType =
   | 'DOWNLOAD_PROGRESS'
+  | 'MODEL_LOAD_STAGE'
   | 'MODEL_READY'
   | 'GENERATION_STARTED'
   | 'GENERATION_STAGE'

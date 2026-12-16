@@ -3,6 +3,8 @@ import { ChevronDown, ChevronUp, Sparkles } from 'lucide-react';
 import {
   isNeuralVoiceEnabled,
   NEURAL_SAMPLE_RATE,
+  QUICK_TEST_EXTRACT_ID,
+  QUICK_TEST_PHRASE_FR,
 } from '../../utils/tts/local/localConfig';
 import {
   getArtifactsForBackend,
@@ -27,6 +29,7 @@ import type {
   NeuralComputeMode,
   NeuralErrorInfo,
   NeuralInstallationDiagnosticReport,
+  NeuralMemoryMode,
   NeuralOfflineStatus,
   NeuralSynthesisResult,
 } from '../../utils/tts/local/localTypes';
@@ -83,7 +86,11 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
   const [playerSnap, setPlayerSnap] = useState(() => localPlayer.getSnapshot());
 
   const isDispatchLockedRef = useRef(false);
-  const lastGenerationRequestRef = useRef<{ text: string; extractLabel: string } | null>(null);
+  const lastGenerationRequestRef = useRef<{
+    text: string;
+    extractId?: string;
+    extractLabel: string;
+  } | null>(null);
 
   useEffect(() => {
     onConsentModalOpenChange?.(isConsentOpen);
@@ -373,6 +380,7 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
 
   const handleGenerateAndPlay = async (params: {
     text: string;
+    extractId?: string;
     extractLabel: string;
     preferredBackend?: NeuralBackend;
   }) => {
@@ -383,9 +391,14 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
     isDispatchLockedRef.current = true;
     lastGenerationRequestRef.current = {
       text: params.text,
+      extractId: params.extractId,
       extractLabel: params.extractLabel,
     };
     setLocalError(null);
+    if (runtimeSnap.memoryMode === 'low-memory') {
+      // Release previous audio buffer early in low-memory mode
+      setLastResult(null);
+    }
     onStopExternalSpeech();
 
     // Unlock AudioContext immediately inside the user click gesture
@@ -394,6 +407,7 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
     try {
       const result = await kokoroRuntime.generate({
         text: params.text,
+        extractId: params.extractId,
         extractLabel: params.extractLabel,
         speed: 1.0,
         preferredBackend: params.preferredBackend,
@@ -434,6 +448,53 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
     }
   };
 
+  const handleSwitchMemoryMode = async (mode: NeuralMemoryMode) => {
+    setLocalError(null);
+    await kokoroRuntime.switchMemoryMode(mode, { resetSession: true });
+  };
+
+  const handleRetryWithLowMemory = async () => {
+    if (isDispatchLockedRef.current || runtimeSnap.isGenerating || runtimeSnap.isLoadingModel) {
+      return;
+    }
+    isDispatchLockedRef.current = true;
+    setLocalError(null);
+    setLastResult(null);
+    onStopExternalSpeech();
+    void localPlayer.prepareFromUserGesture(NEURAL_SAMPLE_RATE);
+
+    const preservedText =
+      lastGenerationRequestRef.current?.text ||
+      runtimeSnap.preservedFailedText ||
+      QUICK_TEST_PHRASE_FR;
+    const preservedId =
+      lastGenerationRequestRef.current?.extractId || QUICK_TEST_EXTRACT_ID;
+    const preservedLabel =
+      lastGenerationRequestRef.current?.extractLabel || 'Test rapide';
+
+    try {
+      const result = await kokoroRuntime.retryWithLowMemory({
+        text: preservedText,
+        extractId: preservedId,
+        extractLabel: preservedLabel,
+        speed: 1.0,
+      });
+      setLastResult(result);
+      await localPlayer.play(result.samples, result.sampleRate, {
+        volume: playerSnap.volume,
+      });
+    } catch (err: unknown) {
+      if (err && typeof err === 'object' && 'code' in err) {
+        const typedErr = err as NeuralErrorInfo;
+        if (typedErr.code !== 'download-cancelled') {
+          setLocalError(typedErr);
+        }
+      }
+    } finally {
+      isDispatchLockedRef.current = false;
+    }
+  };
+
   const handleConfirmDownloadMissingBackend = async (backend: 'webgpu' | 'wasm') => {
     const ok = await runInstallFlow(backend === 'wasm' ? 'wasm-fallback' : 'webgpu-runtime');
     if (ok) {
@@ -457,10 +518,12 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
 
     const preservedText =
       lastGenerationRequestRef.current?.text || runtimeSnap.preservedFailedText;
+    const preservedId = lastGenerationRequestRef.current?.extractId;
     const preservedLabel = lastGenerationRequestRef.current?.extractLabel || 'Reprise WASM';
     if (preservedText) {
       await handleGenerateAndPlay({
         text: preservedText,
+        extractId: preservedId,
         extractLabel: preservedLabel,
         preferredBackend: 'wasm',
       });
@@ -572,7 +635,9 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
               isLoadingModel={runtimeSnap.isLoadingModel}
               isDownloading={isDownloading}
               computeMode={runtimeSnap.computeMode}
+              memoryMode={runtimeSnap.memoryMode}
               activeBackend={runtimeSnap.activeBackend}
+              deviceMemoryGb={runtimeSnap.capabilities?.deviceMemoryGb ?? null}
               currentStage={runtimeSnap.currentStage}
               fragmentIndex={runtimeSnap.fragmentIndex}
               fragmentCount={runtimeSnap.fragmentCount}
@@ -590,6 +655,8 @@ export const NeuralVoicePanel: React.FC<NeuralVoicePanelProps> = ({
                 )
               }
               onSwitchComputeMode={handleSwitchComputeMode}
+              onSwitchMemoryMode={handleSwitchMemoryMode}
+              onRetryWithLowMemory={handleRetryWithLowMemory}
               onConfirmDownloadMissingBackend={handleConfirmDownloadMissingBackend}
               onCancelPendingBackendSwitch={() => setPendingBackendSwitch(null)}
               onTryWithWasm={handleTryWithWasm}

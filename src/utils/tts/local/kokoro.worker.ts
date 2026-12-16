@@ -3,12 +3,18 @@
 import { init as initUccharan, kokoroIds, loadLanguage, phonemizeSync } from 'uccharan';
 import {
   DEFAULT_LOCAL_SPEED,
+  LOW_MEMORY_MAX_FRAGMENT_CHARS,
   NEURAL_ACTIVE_VOICE_ID,
   NEURAL_CACHE_NAME,
+  NEURAL_MODEL_FILE_BYTE_LENGTH,
   NEURAL_SAMPLE_RATE,
+  STANDARD_MAX_FRAGMENT_CHARS,
 } from './localConfig';
 import {
-  getArtifactsForBackend,
+  detectMemoryAllocationFailure,
+  MEMORY_ALLOCATION_USER_MESSAGE,
+} from './localDiagnostics';
+import {
   KOKORO_V1_MANIFEST,
   NEURAL_RUNTIME_BASE_PATH,
   ORT_PINNED_VERSION,
@@ -21,7 +27,9 @@ import {
 } from './neuralTextSplitter';
 import type {
   GenerationPipelineStage,
+  ModelLoadStage,
   NeuralBackend,
+  NeuralMemoryMode,
   NeuralSynthesisChunkMeta,
   WorkerCommand,
   WorkerEvent,
@@ -45,6 +53,14 @@ interface OrtSessionLike {
 interface WebGpuDeviceLike {
   lost?: Promise<{ reason?: string; message?: string }>;
   onuncapturederror?: ((event: { error?: { message?: string } }) => void) | null;
+}
+
+export interface OrtSessionCreateOptions {
+  executionProviders: string[];
+  enableCpuMemArena?: boolean;
+  enableMemPattern?: boolean;
+  executionMode?: 'sequential' | 'parallel';
+  graphOptimizationLevel?: 'disabled' | 'basic' | 'extended' | 'layout' | 'all';
 }
 
 interface OrtModuleLike {
@@ -71,19 +87,40 @@ interface OrtModuleLike {
   ) => OrtTensorLike;
   InferenceSession: {
     create(
-      buffer: ArrayBuffer | Uint8Array,
-      options?: { executionProviders?: string[] }
+      modelOrUri: ArrayBuffer | Uint8Array | string,
+      options?: OrtSessionCreateOptions
     ): Promise<OrtSessionLike>;
   };
 }
 
-const workerScope = self as unknown as DedicatedWorkerGlobalScope;
+export function buildOrtSessionOptions(
+  backend: 'webgpu' | 'wasm',
+  memoryMode: NeuralMemoryMode
+): OrtSessionCreateOptions {
+  if (memoryMode === 'low-memory') {
+    return {
+      executionProviders: [backend],
+      enableCpuMemArena: false,
+      enableMemPattern: false,
+      executionMode: 'sequential',
+      graphOptimizationLevel: 'basic',
+    };
+  }
+  return {
+    executionProviders: [backend],
+  };
+}
+
+const workerScope = (
+  typeof self !== 'undefined' ? self : undefined
+) as unknown as DedicatedWorkerGlobalScope | undefined;
 
 let ortModule: OrtModuleLike | null = null;
 let loadedOrtFlavor: 'webgpu' | 'wasm' | null = null;
 let loadedSession: OrtSessionLike | null = null;
 let voiceEmbeddings: Float32Array | null = null;
 let activeBackend: NeuralBackend | null = null;
+let activeMemoryMode: NeuralMemoryMode = 'standard';
 let activeThreadCount = 1;
 let activeWasmSimd = true;
 let g2pInitialized = false;
@@ -98,6 +135,7 @@ let currentLoadOpId: string | null = null;
 let currentGenOpId: string | null = null;
 
 function postWorkerEvent(event: WorkerEvent, transfer?: Transferable[]): void {
+  if (!workerScope || typeof workerScope.postMessage !== 'function') return;
   if (transfer && transfer.length > 0) {
     workerScope.postMessage(event, transfer);
   } else {
@@ -170,7 +208,7 @@ function attachGpuDeviceMonitors(ort: OrtModuleLike): void {
   }
 }
 
-if (typeof workerScope.addEventListener === 'function') {
+if (workerScope && typeof workerScope.addEventListener === 'function') {
   workerScope.addEventListener('error', (event: ErrorEvent) => {
     const activeOp = currentGenOpId || currentLoadOpId;
     if (!activeOp) return;
@@ -216,6 +254,41 @@ async function readArtifactFromCache(cache: Cache, cacheKey: string): Promise<Ar
   return buf;
 }
 
+function emitLoadStage(
+  operationId: string,
+  stage: ModelLoadStage,
+  extra?: {
+    loadedArtifacts?: string[];
+    modelByteLength?: number | null;
+    memoryMode?: NeuralMemoryMode;
+    isFailure?: boolean;
+  }
+): void {
+  postWorkerEvent({
+    type: 'MODEL_LOAD_STAGE',
+    operationId,
+    payload: {
+      stage,
+      loadedArtifacts: extra?.loadedArtifacts,
+      modelByteLength: extra?.modelByteLength,
+      memoryMode: extra?.memoryMode ?? activeMemoryMode,
+      isFailure: Boolean(extra?.isFailure),
+    },
+  });
+}
+
+function getArtifactDescriptor(artifactId: string) {
+  return KOKORO_V1_MANIFEST.artifacts.find((a) => a.id === artifactId);
+}
+
+async function readSingleArtifactById(cache: Cache, artifactId: string): Promise<ArrayBuffer> {
+  const descriptor = getArtifactDescriptor(artifactId);
+  if (!descriptor) {
+    throw new Error(`MISSING_CACHED_ARTIFACT:${artifactId}`);
+  }
+  return readArtifactFromCache(cache, descriptor.cacheKey);
+}
+
 async function importOrtForBackend(flavor: 'webgpu' | 'wasm'): Promise<OrtModuleLike> {
   if (ortModule && loadedOrtFlavor === flavor) {
     return ortModule;
@@ -246,21 +319,89 @@ async function disposeSessionOnly(): Promise<void> {
   gpuDeviceLostReason = null;
   lastWebGpuUncapturedError = null;
   monitoredGpuDevice = null;
+  if (ortModule?.env?.wasm) {
+    ortModule.env.wasm.wasmBinary = undefined;
+  }
+}
+
+async function createSessionFromCachedModel(
+  cache: Cache,
+  ort: OrtModuleLike,
+  backend: 'webgpu' | 'wasm',
+  memoryMode: NeuralMemoryMode
+): Promise<{ session: OrtSessionLike; modelByteLength: number }> {
+  const modelDescriptor = getArtifactDescriptor('kokoro-model-q8');
+  if (!modelDescriptor) {
+    throw new Error('MISSING_CACHED_ARTIFACT:kokoro-model-q8');
+  }
+  const resp = await cache.match(modelDescriptor.cacheKey);
+  if (!resp) {
+    throw new Error(`MISSING_CACHED_ARTIFACT:${modelDescriptor.cacheKey}`);
+  }
+
+  const sessionOptions = buildOrtSessionOptions(backend, memoryMode);
+
+  // In low-memory mode on browsers supporting Blob URLs, let ORT's internal loader
+  // fetch & release the temporary Uint8Array inside fetchModelAndCopyToWasmMemory
+  // rather than retaining a persistent 92 MB ArrayBuffer reference in JS scope.
+  if (
+    memoryMode === 'low-memory' &&
+    typeof resp.blob === 'function' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  ) {
+    let modelBlob: Blob | null = await resp.blob();
+    const modelByteLength = modelBlob.size;
+    if (modelByteLength === 0) {
+      modelBlob = null;
+      throw new Error(`EMPTY_CACHED_ARTIFACT:${modelDescriptor.cacheKey}`);
+    }
+    const blobUrl = URL.createObjectURL(modelBlob);
+    modelBlob = null;
+    try {
+      const session = await ort.InferenceSession.create(blobUrl, sessionOptions);
+      return { session, modelByteLength };
+    } finally {
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch {
+        // Ignore revoke errors
+      }
+    }
+  }
+
+  let modelBuf: ArrayBuffer | null = await resp.arrayBuffer();
+  const modelByteLength = modelBuf.byteLength;
+  if (modelByteLength === 0) {
+    modelBuf = null;
+    throw new Error(`EMPTY_CACHED_ARTIFACT:${modelDescriptor.cacheKey}`);
+  }
+  try {
+    const modelView = new Uint8Array(modelBuf);
+    const session = await ort.InferenceSession.create(modelView, sessionOptions);
+    return { session, modelByteLength };
+  } finally {
+    modelBuf = null;
+  }
 }
 
 async function handleLoadModel(
   operationId: string,
   requestedBackend: NeuralBackend,
-  forceReload: boolean = false
+  forceReload: boolean = false,
+  requestedMemoryMode: NeuralMemoryMode = 'standard'
 ): Promise<void> {
   const targetFlavor: 'webgpu' | 'wasm' = requestedBackend === 'webgpu' ? 'webgpu' : 'wasm';
+  const memoryMode: NeuralMemoryMode =
+    requestedMemoryMode === 'low-memory' ? 'low-memory' : 'standard';
 
-  // Strict flavor match: never reuse a WebGPU session when WASM is requested!
+  // Strict flavor & memory-mode match: reload when switching memoryMode or backend!
   if (
     !forceReload &&
     loadedSession &&
     voiceEmbeddings &&
     activeBackend === targetFlavor &&
+    activeMemoryMode === memoryMode &&
     !gpuDeviceLostReason
   ) {
     postWorkerEvent({
@@ -268,6 +409,7 @@ async function handleLoadModel(
       operationId,
       payload: {
         backend: activeBackend,
+        memoryMode: activeMemoryMode,
         loadMs: 0,
         reused: true,
         fallbackUsed: false,
@@ -275,12 +417,17 @@ async function handleLoadModel(
         wasmSimd: activeWasmSimd,
         voiceId: NEURAL_ACTIVE_VOICE_ID,
         sampleRate: NEURAL_SAMPLE_RATE,
+        modelByteLength: NEURAL_MODEL_FILE_BYTE_LENGTH,
       },
     });
     return;
   }
 
-  if (forceReload || (loadedSession && activeBackend !== targetFlavor) || gpuDeviceLostReason) {
+  if (
+    forceReload ||
+    (loadedSession && (activeBackend !== targetFlavor || activeMemoryMode !== memoryMode)) ||
+    gpuDeviceLostReason
+  ) {
     await disposeSessionOnly();
   }
 
@@ -298,7 +445,11 @@ async function handleLoadModel(
 
   isLoading = true;
   currentLoadOpId = operationId;
+  activeMemoryMode = memoryMode;
   const loadStart = nowMs();
+  const loadedArtifacts: string[] = [];
+  let currentStage: ModelLoadStage = 'runtime-init';
+  let modelByteLength: number | null = NEURAL_MODEL_FILE_BYTE_LENGTH;
 
   try {
     if (typeof caches === 'undefined') {
@@ -306,59 +457,31 @@ async function handleLoadModel(
     }
 
     const cache = await caches.open(NEURAL_CACHE_NAME);
-    const required = getArtifactsForBackend(targetFlavor, KOKORO_V1_MANIFEST);
-    const buffers = new Map<string, ArrayBuffer>();
 
-    for (const artifact of required) {
-      if (isCancelled(operationId)) {
-        postWorkerEvent({ type: 'CANCELLED', operationId });
-        return;
-      }
-      buffers.set(artifact.id, await readArtifactFromCache(cache, artifact.cacheKey));
-    }
+    // Phase 1: Runtime configuration (load ONLY runtime wasm + glue first)
+    currentStage = 'runtime-init';
+    emitLoadStage(operationId, 'runtime-init', {
+      loadedArtifacts: [...loadedArtifacts],
+      memoryMode,
+    });
 
-    const ucWasmBuf = buffers.get('uccharan-wasm');
-    const frPackBuf = buffers.get('uccharan-fr-pack');
-    const modelBuf = buffers.get('kokoro-model-q8');
-    const voiceBuf = buffers.get('voice-ff-siwis');
-
-    if (!ucWasmBuf || !frPackBuf || !modelBuf || !voiceBuf) {
-      throw new Error('MISSING_CACHED_ARTIFACT:core');
-    }
-
-    if (!g2pInitialized) {
-      await initUccharan({
-        wasm: ucWasmBuf,
-        dataBaseUrl: NEURAL_RUNTIME_BASE_PATH,
-      });
-      await loadLanguage('fr', new Uint8Array(frPackBuf));
-      g2pInitialized = true;
-    }
-    buffers.delete('uccharan-wasm');
-    buffers.delete('uccharan-fr-pack');
-
-    if (isCancelled(operationId)) {
-      buffers.clear();
-      postWorkerEvent({ type: 'CANCELLED', operationId });
-      return;
-    }
-
-    const threadCount = workerScope.crossOriginIsolated
-      ? Math.min(4, Math.max(1, workerScope.navigator?.hardwareConcurrency || 2))
-      : 1;
+    const threadCount =
+      memoryMode === 'low-memory'
+        ? 1
+        : workerScope?.crossOriginIsolated
+        ? Math.min(4, Math.max(1, workerScope?.navigator?.hardwareConcurrency || 2))
+        : 1;
     activeThreadCount = threadCount;
     activeWasmSimd = true;
 
     let resolvedBackend: NeuralBackend = targetFlavor;
     let fallbackUsed = false;
     let fallbackReason: string | null = null;
-    let ort: OrtModuleLike;
     const blobUrlsToRevoke: string[] = [];
 
-    const configureOrtWasmFromCache = (
+    const configureOrtRuntimeFromCache = async (
       targetOrt: OrtModuleLike,
-      wasmBuf: ArrayBuffer | undefined,
-      glueBuf: ArrayBuffer | undefined
+      flavor: 'webgpu' | 'wasm'
     ) => {
       if (targetOrt.versions?.web && targetOrt.versions.web !== ORT_PINNED_VERSION) {
         throw new Error(
@@ -369,10 +492,17 @@ async function handleLoadModel(
       targetOrt.env.wasm.proxy = false;
       targetOrt.env.wasm.simd = true;
 
-      if (wasmBuf) {
-        targetOrt.env.wasm.wasmBinary = new Uint8Array(wasmBuf);
-      }
-      if (glueBuf && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      const ortWasmId = flavor === 'webgpu' ? 'ort-webgpu-wasm' : 'ort-wasm-simd';
+      const ortGlueId = flavor === 'webgpu' ? 'ort-webgpu-glue' : 'ort-wasm-glue';
+
+      let wasmBuf: ArrayBuffer | null = await readSingleArtifactById(cache, ortWasmId);
+      loadedArtifacts.push(ortWasmId);
+      targetOrt.env.wasm.wasmBinary = new Uint8Array(wasmBuf);
+      wasmBuf = null;
+
+      let glueBuf: ArrayBuffer | null = await readSingleArtifactById(cache, ortGlueId);
+      loadedArtifacts.push(ortGlueId);
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
         const glueUrl = URL.createObjectURL(
           new Blob([glueBuf], { type: 'text/javascript' })
         );
@@ -381,73 +511,67 @@ async function handleLoadModel(
       } else {
         targetOrt.env.wasm.wasmPaths = NEURAL_RUNTIME_BASE_PATH;
       }
+      glueBuf = null;
     };
 
     try {
-      try {
-        ort = await importOrtForBackend(targetFlavor);
-        const ortWasmKey = targetFlavor === 'webgpu' ? 'ort-webgpu-wasm' : 'ort-wasm-simd';
-        const ortGlueKey = targetFlavor === 'webgpu' ? 'ort-webgpu-glue' : 'ort-wasm-glue';
-        configureOrtWasmFromCache(ort, buffers.get(ortWasmKey), buffers.get(ortGlueKey));
+      const ort = await importOrtForBackend(targetFlavor);
+      await configureOrtRuntimeFromCache(ort, targetFlavor);
 
-        loadedSession = await ort.InferenceSession.create(new Uint8Array(modelBuf), {
-          executionProviders: [targetFlavor],
-        });
+      if (isCancelled(operationId)) {
+        postWorkerEvent({ type: 'CANCELLED', operationId });
+        return;
+      }
+
+      // Phase 2 & 3: Model read + InferenceSession creation BEFORE loading G2P or voice embeddings
+      currentStage = 'model-read';
+      emitLoadStage(operationId, 'model-read', {
+        loadedArtifacts: [...loadedArtifacts],
+        memoryMode,
+      });
+
+      currentStage = 'session-create';
+      emitLoadStage(operationId, 'session-create', {
+        loadedArtifacts: [...loadedArtifacts],
+        memoryMode,
+      });
+
+      try {
+        const created = await createSessionFromCachedModel(cache, ort, targetFlavor, memoryMode);
+        loadedSession = created.session;
+        modelByteLength = created.modelByteLength;
+        loadedArtifacts.push('kokoro-model-q8');
         if (targetFlavor === 'webgpu') {
           attachGpuDeviceMonitors(ort);
         }
       } catch (primaryErr) {
-        if (targetFlavor === 'webgpu') {
+        const primaryMsg = sanitizeErrorCause(primaryErr);
+        const primaryIsMem = detectMemoryAllocationFailure(primaryMsg).matched;
+        // In low-memory mode or when WebGPU memory allocation failed, never fall back implicitly
+        if (targetFlavor === 'webgpu' && !primaryIsMem && memoryMode !== 'low-memory') {
           fallbackUsed = true;
-          fallbackReason = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+          fallbackReason = primaryMsg;
           resolvedBackend = 'wasm';
-
-          try {
-            const fallbackOrt = await importOrtForBackend(loadedOrtFlavor ?? 'wasm');
-            const cachedWasm = buffers.get(
-              loadedOrtFlavor === 'webgpu' ? 'ort-webgpu-wasm' : 'ort-wasm-simd'
-            );
-            const cachedGlue = buffers.get(
-              loadedOrtFlavor === 'webgpu' ? 'ort-webgpu-glue' : 'ort-wasm-glue'
-            );
-            configureOrtWasmFromCache(fallbackOrt, cachedWasm, cachedGlue);
-
-            loadedSession = await fallbackOrt.InferenceSession.create(new Uint8Array(modelBuf), {
-              executionProviders: ['wasm'],
-            });
-          } catch (wasmFallbackErr) {
-            const wasmArtifact = KOKORO_V1_MANIFEST.artifacts.find(
-              (a) => a.id === 'ort-wasm-simd'
-            );
-            const glueArtifact = KOKORO_V1_MANIFEST.artifacts.find(
-              (a) => a.id === 'ort-wasm-glue'
-            );
-            const wasmCacheResp = wasmArtifact
-              ? await cache.match(wasmArtifact.cacheKey)
-              : undefined;
-            const glueCacheResp = glueArtifact
-              ? await cache.match(glueArtifact.cacheKey)
-              : undefined;
-            if (!wasmCacheResp) {
-              throw wasmFallbackErr;
-            }
-            const wasmOnlyOrt = await importOrtForBackend('wasm');
-            configureOrtWasmFromCache(
-              wasmOnlyOrt,
-              await wasmCacheResp.arrayBuffer(),
-              glueCacheResp ? await glueCacheResp.arrayBuffer() : undefined
-            );
-            loadedSession = await wasmOnlyOrt.InferenceSession.create(new Uint8Array(modelBuf), {
-              executionProviders: ['wasm'],
-            });
-          }
+          const wasmOnlyOrt = await importOrtForBackend('wasm');
+          await configureOrtRuntimeFromCache(wasmOnlyOrt, 'wasm');
+          const fallbackCreated = await createSessionFromCachedModel(
+            cache,
+            wasmOnlyOrt,
+            'wasm',
+            memoryMode
+          );
+          loadedSession = fallbackCreated.session;
+          modelByteLength = fallbackCreated.modelByteLength;
+          loadedArtifacts.push('kokoro-model-q8');
         } else {
           throw primaryErr;
         }
       }
     } finally {
-      // Immediately release large 92 MB model + 28 MB WASM temporary buffers and glue Blob URLs
-      buffers.clear();
+      // Immediately release runtime glue Blob URLs and cached wasmBinary reference once session is instantiated
+      if (ortModule?.env?.wasm) {
+        ortModule.env.wasm.wasmBinary = undefined;
+      }
       for (const u of blobUrlsToRevoke) {
         try {
           URL.revokeObjectURL(u);
@@ -463,15 +587,73 @@ async function handleLoadModel(
       return;
     }
 
+    // Phase 4: Phonemizer loading (loaded strictly after ONNX session creation to minimize peak overlap)
+    currentStage = 'g2p-load';
+    emitLoadStage(operationId, 'g2p-load', {
+      loadedArtifacts: [...loadedArtifacts],
+      modelByteLength,
+      memoryMode,
+    });
+
+    if (!g2pInitialized) {
+      let ucWasmBuf: ArrayBuffer | null = await readSingleArtifactById(cache, 'uccharan-wasm');
+      loadedArtifacts.push('uccharan-wasm');
+      await initUccharan({
+        wasm: ucWasmBuf,
+        dataBaseUrl: NEURAL_RUNTIME_BASE_PATH,
+      });
+      ucWasmBuf = null;
+
+      let frPackBuf: ArrayBuffer | null = await readSingleArtifactById(cache, 'uccharan-fr-pack');
+      loadedArtifacts.push('uccharan-fr-pack');
+      await loadLanguage('fr', new Uint8Array(frPackBuf));
+      frPackBuf = null;
+      g2pInitialized = true;
+    } else {
+      loadedArtifacts.push('uccharan-wasm', 'uccharan-fr-pack');
+    }
+
+    if (isCancelled(operationId)) {
+      await disposeSessionOnly();
+      postWorkerEvent({ type: 'CANCELLED', operationId });
+      return;
+    }
+
+    // Phase 5: Voice embeddings loading (~522 KB)
+    currentStage = 'voice-load';
+    emitLoadStage(operationId, 'voice-load', {
+      loadedArtifacts: [...loadedArtifacts],
+      modelByteLength,
+      memoryMode,
+    });
+
+    let voiceBuf: ArrayBuffer | null = await readSingleArtifactById(cache, 'voice-ff-siwis');
+    loadedArtifacts.push('voice-ff-siwis');
     voiceEmbeddings = new Float32Array(voiceBuf);
+    voiceBuf = null;
+
+    if (isCancelled(operationId)) {
+      await disposeSessionOnly();
+      postWorkerEvent({ type: 'CANCELLED', operationId });
+      return;
+    }
+
+    // Phase 6: Final readiness check
     activeBackend = resolvedBackend;
     const loadMs = Math.max(0, Math.round(nowMs() - loadStart));
+    currentStage = 'ready';
+    emitLoadStage(operationId, 'ready', {
+      loadedArtifacts: [...loadedArtifacts],
+      modelByteLength,
+      memoryMode,
+    });
 
     postWorkerEvent({
       type: 'MODEL_READY',
       operationId,
       payload: {
         backend: resolvedBackend,
+        memoryMode,
         loadMs,
         reused: false,
         fallbackUsed,
@@ -480,10 +662,14 @@ async function handleLoadModel(
         wasmSimd: activeWasmSimd,
         voiceId: NEURAL_ACTIVE_VOICE_ID,
         sampleRate: NEURAL_SAMPLE_RATE,
+        modelByteLength,
+        loadedArtifacts: [...loadedArtifacts],
       },
     });
   } catch (err: unknown) {
+    await disposeSessionOnly();
     const rawMsg = sanitizeErrorCause(err);
+    const memInfo = detectMemoryAllocationFailure(rawMsg);
     let code: string = 'init-failed';
     let message = 'Impossible de charger le modèle vocal local.';
 
@@ -491,13 +677,20 @@ async function handleLoadModel(
       code = 'missing-resource';
       message =
         'Des fichiers requis du modèle sont absents ou incomplets dans le stockage local.';
-    } else if (/memory|oom|allocation/i.test(rawMsg)) {
-      code = 'out-of-memory';
-      message = 'Mémoire insuffisante sur cet appareil pour charger le modèle neuronal.';
+    } else if (memInfo.matched) {
+      code = 'memory-allocation-failed';
+      message = MEMORY_ALLOCATION_USER_MESSAGE;
     } else if (/webgpu|gpu/i.test(rawMsg)) {
       code = 'webgpu-failed';
       message = "L'accélération WebGPU a échoué et le repli WebAssembly n'a pas pu démarrer.";
     }
+
+    emitLoadStage(operationId, currentStage, {
+      loadedArtifacts: [...loadedArtifacts],
+      modelByteLength,
+      memoryMode,
+      isFailure: true,
+    });
 
     postWorkerEvent({
       type: 'GENERATION_ERROR',
@@ -506,6 +699,10 @@ async function handleLoadModel(
         code,
         message,
         cause: rawMsg,
+        allocationRequestedBytes: memInfo.allocationRequestedBytes,
+        failureStage: currentStage,
+        loadedArtifacts: [...loadedArtifacts],
+        modelByteLength,
       },
     });
   } finally {
@@ -643,6 +840,11 @@ async function handleGenerate(
   try {
     emitStage(operationId, 'text-normalized');
 
+    const maxFragmentLength =
+      activeMemoryMode === 'low-memory'
+        ? LOW_MEMORY_MAX_FRAGMENT_CHARS
+        : STANDARD_MAX_FRAGMENT_CHARS;
+
     const pStart = nowMs();
     const { preparedText, fragments, totalTokens, totalPhonemesLength } =
       prepareTokenBoundedNeuralFragments(
@@ -655,7 +857,8 @@ async function handleGenerate(
             punctuation: true,
           }),
         (phonemes) => kokoroIds(phonemes),
-        KOKORO_MAX_TOKEN_IDS
+        KOKORO_MAX_TOKEN_IDS,
+        { maxFragmentLength }
       );
     const phonemizationMs = nowMs() - pStart;
 
@@ -827,6 +1030,7 @@ async function handleGenerate(
         offset += part.length;
       }
     }
+    waveParts.length = 0;
 
     for (let i = 0; i < merged.length; i += 1) {
       if (!Number.isFinite(merged[i])) {
@@ -858,6 +1062,7 @@ async function handleGenerate(
           payload: {
             voiceId: NEURAL_ACTIVE_VOICE_ID,
             backend: activeBackend,
+            memoryMode: activeMemoryMode,
             sampleRate: NEURAL_SAMPLE_RATE,
             samplesBuffer: merged.buffer,
             sampleCount: merged.length,
@@ -891,7 +1096,7 @@ async function handleGenerate(
 
     const isGpuLost =
       rawMsg.includes('GPU_DEVICE_LOST') || /device lost|gpudevice/i.test(rawMsg);
-    const isOom = /memory|oom|allocation/i.test(rawMsg);
+    const memInfo = detectMemoryAllocationFailure(rawMsg);
     const isTransferErr = rawMsg.includes('BUFFER_TRANSFER_FAILED');
     const isInvalidAudio =
       rawMsg.includes('EMPTY_WAVEFORM') ||
@@ -900,7 +1105,7 @@ async function handleGenerate(
       rawMsg.includes('MISSING_WAVEFORM_OUTPUT') ||
       rawMsg === 'NON_FINITE_AUDIO' ||
       rawMsg === 'INCOMPLETE_SYNTHESIS';
-    const isWebGpuFailure = activeBackend === 'webgpu' && !isInvalidAudio && !isTransferErr;
+    const isWebGpuFailure = activeBackend === 'webgpu' && !isInvalidAudio && !isTransferErr && !memInfo.matched;
 
     postWorkerEvent({
       type: 'GENERATION_ERROR',
@@ -908,8 +1113,10 @@ async function handleGenerate(
       payload: {
         code: isGpuLost
           ? 'gpu-device-lost'
-          : isOom
-          ? 'out-of-memory'
+          : memInfo.matched
+          ? 'memory-allocation-failed'
+          : isTransferErr
+          ? 'generation-failed'
           : isInvalidAudio
           ? 'invalid-audio'
           : isWebGpuFailure
@@ -917,8 +1124,8 @@ async function handleGenerate(
           : 'generation-failed',
         message: isGpuLost
           ? 'Le périphérique WebGPU a été perdu pendant la génération.'
-          : isOom
-          ? 'Mémoire insuffisante pendant la synthèse vocale locale.'
+          : memInfo.matched
+          ? MEMORY_ALLOCATION_USER_MESSAGE
           : isTransferErr
           ? 'Le transfert du buffer audio généré vers le lecteur a échoué.'
           : isInvalidAudio
@@ -929,6 +1136,7 @@ async function handleGenerate(
           ? 'L’inférence WebGPU a échoué sur cet appareil.'
           : 'La génération vocale locale a échoué.',
         cause: combinedCause,
+        allocationRequestedBytes: memInfo.allocationRequestedBytes,
       },
     });
   } finally {
@@ -939,7 +1147,8 @@ async function handleGenerate(
   }
 }
 
-workerScope.onmessage = async (event: MessageEvent<WorkerCommand>) => {
+if (workerScope) {
+  workerScope.onmessage = async (event: MessageEvent<WorkerCommand>) => {
   const cmd = event.data;
   if (!cmd || !cmd.type || !cmd.operationId) return;
 
@@ -975,7 +1184,9 @@ workerScope.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       const requestedBackend =
         cmd.payload?.backend === 'webgpu' ? 'webgpu' : ('wasm' as NeuralBackend);
       const forceReload = Boolean(cmd.payload?.forceReload);
-      await handleLoadModel(cmd.operationId, requestedBackend, forceReload);
+      const requestedMemoryMode: NeuralMemoryMode =
+        cmd.payload?.memoryMode === 'low-memory' ? 'low-memory' : 'standard';
+      await handleLoadModel(cmd.operationId, requestedBackend, forceReload, requestedMemoryMode);
       break;
     }
 
@@ -1025,4 +1236,5 @@ workerScope.onmessage = async (event: MessageEvent<WorkerCommand>) => {
       break;
     }
   }
-};
+  };
+}

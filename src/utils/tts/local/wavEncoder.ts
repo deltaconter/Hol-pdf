@@ -1,4 +1,5 @@
-import { NEURAL_SAMPLE_RATE } from './localConfig';
+import { NEURAL_SAMPLE_RATE, QUICK_TEST_EXTRACT_ID } from './localConfig';
+import type { NeuralSynthesisResult } from './localTypes';
 
 export interface ParsedWavHeader {
   chunkId: string;
@@ -146,6 +147,42 @@ export function buildWavDownloadFilename(extractLabel?: string): string {
     return 'Holpdf_Kokoro_ff_siwis_demo.wav';
   }
   return `Holpdf_Kokoro_ff_siwis_${safeSlug}.wav`;
+}
+
+export function buildWavDownloadFilenameFromResult(
+  result: Pick<NeuralSynthesisResult, 'extractId' | 'extractLabel' | 'voiceId'>
+): string {
+  const voiceSlug = (result.voiceId || 'ff_siwis')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'ff_siwis';
+
+  const normalizedId = (result.extractId || '').trim().toLowerCase();
+  const normalizedLabel = (result.extractLabel || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
+  let extractSlug: string;
+  if (normalizedId === QUICK_TEST_EXTRACT_ID || normalizedLabel === 'test_rapide') {
+    extractSlug = 'test_rapide';
+  } else if (normalizedId === 'narration' || normalizedLabel === 'narration') {
+    extractSlug = 'narration';
+  } else if (normalizedId === 'dialogue' || normalizedLabel === 'dialogue') {
+    extractSlug = 'dialogue';
+  } else if (normalizedId === 'educational' || normalizedLabel === 'educatif') {
+    extractSlug = 'educatif';
+  } else if (normalizedId === 'custom' || normalizedLabel === 'personnalise') {
+    extractSlug = 'personnalise';
+  } else {
+    extractSlug = normalizedLabel || 'extrait';
+  }
+
+  return `Holpdf_Kokoro_${voiceSlug}_${extractSlug}.wav`;
 }
 
 export function triggerBrowserBlobDownload(blob: Blob, filename: string): boolean {

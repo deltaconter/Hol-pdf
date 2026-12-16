@@ -86,14 +86,21 @@ function splitTextAtBalancedBoundary(text: string): [string, string] | null {
   return null;
 }
 
-export function splitFrenchNeuralChunks(rawText: string): string[] {
+export function splitFrenchNeuralChunks(
+  rawText: string,
+  options?: { maxFragmentLength?: number; softTargetLength?: number }
+): string[] {
   const prepared = prepareFrenchNeuralText(rawText);
   if (!prepared) return [];
 
+  const maxFragmentLength = options?.maxFragmentLength ?? 190;
+  const softTargetLength =
+    options?.softTargetLength ?? Math.min(150, Math.max(80, Math.round(maxFragmentLength * 0.8)));
+
   const segments = segmentTextNaturally(prepared, {
     language: 'fr-FR',
-    maxFragmentLength: 190,
-    softTargetLength: 150,
+    maxFragmentLength,
+    softTargetLength,
     minFragmentLength: 24,
     enableIntelligentSegmentation: true,
   });
@@ -130,7 +137,8 @@ export function prepareTokenBoundedNeuralFragments(
   rawText: string,
   phonemizeFn: PhonemizeFn,
   toIdsFn: TokensFromPhonemesFn,
-  maxTokenIds: number = KOKORO_MAX_TOKEN_IDS
+  maxTokenIds: number = KOKORO_MAX_TOKEN_IDS,
+  chunkOptions?: { maxFragmentLength?: number; softTargetLength?: number }
 ): {
   preparedText: string;
   fragments: NeuralPreparedFragment[];
@@ -142,7 +150,7 @@ export function prepareTokenBoundedNeuralFragments(
     throw new Error('EMPTY_TEXT');
   }
 
-  const initialChunks = splitFrenchNeuralChunks(rawText);
+  const initialChunks = splitFrenchNeuralChunks(rawText, chunkOptions);
   if (initialChunks.length === 0) {
     throw new Error('EMPTY_CHUNKS');
   }

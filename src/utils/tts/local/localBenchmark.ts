@@ -176,3 +176,124 @@ export async function runLocalNeuralBenchmark(
     warmAvgGenerationMs: summary.subsequentAvgGenerationMs,
   };
 }
+
+export interface WarmPerformanceRun {
+  runIndex: number;
+  generationMs: number;
+  inferenceMs: number;
+  phonemizationMs: number;
+  audioDurationMs: number;
+  rtf: number;
+  backend: NeuralBackend;
+}
+
+export interface WarmPerformanceComparisonResult {
+  runs: WarmPerformanceRun[];
+  averageGenerationMs: number | null;
+  medianGenerationMs: number | null;
+  averageRtf: number | null;
+  medianRtf: number | null;
+  backend: NeuralBackend | null;
+  cancelled: boolean;
+  isSimulated: false;
+}
+
+export async function runWarmPerformanceComparison(
+  runtime: NeuralBenchmarkRunner,
+  options: {
+    text: string;
+    extractLabel?: string;
+    extractId?: string;
+    runsCount?: number;
+    speed?: number;
+    preferredBackend?: NeuralBackend;
+    onRunComplete?: (runIndex: number, totalRuns: number, run: WarmPerformanceRun) => void;
+    signal?: AbortSignal;
+  }
+): Promise<WarmPerformanceComparisonResult> {
+  const totalRuns = Math.max(1, Math.min(5, options.runsCount ?? 3));
+  const runs: WarmPerformanceRun[] = [];
+  let cancelled = false;
+
+  const onAbort = () => {
+    cancelled = true;
+    runtime.cancelActiveGeneration?.('benchmark-cancel', 'warmComparison.onAbort');
+  };
+
+  if (options.signal) {
+    if (options.signal.aborted) {
+      cancelled = true;
+    } else {
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  try {
+    for (let i = 0; i < totalRuns; i += 1) {
+      if (options.signal?.aborted || cancelled) {
+        cancelled = true;
+        break;
+      }
+
+      try {
+        const res = await runtime.generate({
+          text: options.text,
+          extractLabel: options.extractLabel || 'Test à chaud',
+          speed: options.speed ?? 1.0,
+          preferredBackend: options.preferredBackend,
+          forceBackendReload: false,
+        });
+
+        if (options.signal?.aborted || cancelled) {
+          cancelled = true;
+          break;
+        }
+
+        const run: WarmPerformanceRun = {
+          runIndex: i + 1,
+          generationMs: Math.round(res.generationMs),
+          inferenceMs: Math.round(res.inferenceMs),
+          phonemizationMs: Math.round(res.phonemizationMs),
+          audioDurationMs: Math.round(res.durationSec * 1000),
+          rtf: res.rtf,
+          backend: res.backend,
+        };
+        runs.push(run);
+        options.onRunComplete?.(i + 1, totalRuns, run);
+      } catch (err: unknown) {
+        const code =
+          err && typeof err === 'object' && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
+        if (options.signal?.aborted || code === 'download-cancelled') {
+          cancelled = true;
+          break;
+        }
+        throw err;
+      }
+    }
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort);
+  }
+
+  const genTimes = runs.map((r) => r.generationMs);
+  const rtfs = runs.map((r) => r.rtf);
+
+  return {
+    runs,
+    averageGenerationMs:
+      genTimes.length > 0
+        ? Math.round(genTimes.reduce((sum, val) => sum + val, 0) / genTimes.length)
+        : null,
+    medianGenerationMs: computeMedian(genTimes),
+    averageRtf:
+      rtfs.length > 0
+        ? Number((rtfs.reduce((sum, val) => sum + val, 0) / rtfs.length).toFixed(4))
+        : null,
+    medianRtf: computeMedian(rtfs),
+    backend: runs.length > 0 ? runs[runs.length - 1].backend : null,
+    cancelled,
+    isSimulated: false,
+  };
+}
+
