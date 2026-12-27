@@ -109,10 +109,26 @@ export class ContinuousPlaybackEngine {
   private speakRequestedAtMs: number | null = null;
   private lastTransitionPlannedPauseMs: number | null = null;
   private isAdvancing = false;
+  private activeUserId: string | null = null;
 
   constructor(engine?: TTSEngine, options?: { readingConfig?: Partial<NaturalReadingConfig> }) {
     this.engine = engine || new BrowserEngine();
     this.readingConfigOverrides = options?.readingConfig;
+  }
+
+  public getEngine(): TTSEngine {
+    return this.engine;
+  }
+
+  public setActiveUserId(userId: string | null): void {
+    this.activeUserId = userId;
+    const maybeRemote = this.engine as TTSEngine & {
+      setContext?: (ctx: { userId?: string | null; documentId?: string | null }) => void;
+    };
+    maybeRemote.setContext?.({
+      userId,
+      documentId: this.document?.id ?? null,
+    });
   }
 
   public setReadingConfig(overrides?: Partial<NaturalReadingConfig>): void {
@@ -248,6 +264,10 @@ export class ContinuousPlaybackEngine {
    * Synchronizes active voice with stored user profile when needed without silently replacing missing voices.
    */
   private syncVoiceFromProfile() {
+    if (this.engine.type === 'remote') {
+      // Preserve explicit HolPdf remote voice IDs without falling back to browser catalog.
+      return;
+    }
     try {
       const profile = loadStoredProfile();
       if (profile?.currentVoiceId && profile.currentVoiceId !== 'default') {
@@ -429,6 +449,14 @@ export class ContinuousPlaybackEngine {
     if (this.speed === newSpeed) return;
     this.speed = newSpeed;
 
+    if (this.engine.type === 'remote') {
+      // RemoteEngine adjusts playbackRate locally without regenerating audio.
+      const maybeRemote = this.engine as TTSEngine & { setSpeed?: (speed: number) => void };
+      maybeRemote.setSpeed?.(newSpeed);
+      this.notify();
+      return;
+    }
+
     if (this.status === 'paused') {
       if (!this.pendingAdvance && this.engineStartedForCurrentFragment) {
         this.needsRestartOnResume = true;
@@ -464,6 +492,8 @@ export class ContinuousPlaybackEngine {
 
   public setVolume(newVolume: number) {
     this.volume = Math.max(0, Math.min(1, newVolume));
+    const maybeVolume = this.engine as TTSEngine & { setVolume?: (volume: number) => void };
+    maybeVolume.setVolume?.(this.volume);
     this.notify();
   }
 
@@ -923,6 +953,31 @@ export class ContinuousPlaybackEngine {
     const plannedPauseBeforeMs = this.lastTransitionPlannedPauseMs;
     this.lastTransitionPlannedPauseMs = null;
 
+    const prefetchTexts: string[] = [];
+    if (this.engine.type === 'remote' && this.document) {
+      const nextTarget = this.computeNextAdvanceTarget();
+      if (nextTarget) {
+        const nextPlan = planParagraphForReading(
+          this.document,
+          nextTarget.targetPage,
+          nextTarget.targetParagraphIndex,
+          {
+            language: activeVoice.language || 'fr-FR',
+            engineProfile: this.engine.type,
+            speed: this.speed,
+            config: this.readingConfigOverrides,
+          }
+        );
+        const nextUnits =
+          nextPlan.utterances && nextPlan.utterances.length > 0
+            ? nextPlan.utterances
+            : nextPlan.segments;
+        if (nextUnits[0]?.spokenText) {
+          prefetchTexts.push(nextUnits[0].spokenText);
+        }
+      }
+    }
+
     this.engine.play(
       {
         text: plan.spokenText,
@@ -942,6 +997,9 @@ export class ContinuousPlaybackEngine {
         playbackSource: 'main',
         plannedPauseBeforeMs,
         selectionMode: activeVoice.id === 'default' ? 'automatic' : 'explicit',
+        documentId: this.document?.id ?? null,
+        userId: this.activeUserId,
+        prefetchTexts: prefetchTexts.length > 0 ? prefetchTexts : undefined,
       },
       {
         onStart: (info) => {
@@ -1032,10 +1090,20 @@ export class ContinuousPlaybackEngine {
           this.engine.stop();
           this.isAdvancing = false;
           this.status = 'error';
-          const errorMessage =
-            err.code === 'voice-unavailable' || err.code === 'language-unavailable'
-              ? err.message || VOICE_UNAVAILABLE_MESSAGE
-              : INTERRUPTED_MESSAGE;
+          const preserveExactMessage =
+            err.code === 'voice-unavailable' ||
+            err.code === 'language-unavailable' ||
+            err.code === 'consent-required' ||
+            err.code === 'provider-unavailable' ||
+            err.code === 'provider-timeout' ||
+            err.code === 'provider-quota-exceeded' ||
+            err.code === 'provider-api-changed' ||
+            err.code === 'network-offline' ||
+            err.code === 'audio-invalid' ||
+            err.code === 'audio-playback-blocked';
+          const errorMessage = preserveExactMessage
+            ? err.message || VOICE_UNAVAILABLE_MESSAGE
+            : INTERRUPTED_MESSAGE;
           this.error = {
             code: err.code,
             message: errorMessage,

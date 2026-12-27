@@ -47,6 +47,13 @@ import { SoundscapeModal } from '../components/SoundscapeModal';
 import { AskTheBookModal } from '../components/AskTheBookModal';
 import { PremiumModal } from '../components/PremiumModal';
 import { AdaptiveVoiceBanner } from '../components/AdaptiveVoiceBanner';
+import { RemoteConsentModal } from '../components/remote/RemoteConsentModal';
+import {
+  getMainRemoteEngine,
+  grantRemoteTTSConsent,
+  isRemoteTTSEnabled,
+} from '../utils/tts/remote';
+import { getProfileStorageUserId } from '../utils/profileStorage';
 import { getDefaultVoiceOption } from '../utils/browserVoices';
 import { PREMIUM_ENABLED } from '../config';
 
@@ -143,6 +150,14 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   const [soundscapeType, setSoundscapeType] = useState<SoundscapeType>(soundscapeEngine.getCurrentType());
   const [playbackStatus, setPlaybackStatus] = useState<string>(() => continuousPlayback.getState().status);
   const [diagnosticsRefreshTick, setDiagnosticsRefreshTick] = useState(0);
+  const [remoteStatusMessage, setRemoteStatusMessage] = useState('');
+
+  useEffect(() => {
+    if (!isRemoteTTSEnabled()) return;
+    return getMainRemoteEngine().onStatus((snap) => {
+      setRemoteStatusMessage(snap.message || '');
+    });
+  }, []);
 
   useEffect(() => {
     return soundscapeEngine.subscribe((type) => {
@@ -528,9 +543,8 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
             )}
             <span>
               {isLoadingAudio
-                ? isSlowVoiceStartup
-                  ? 'Préparation de la voix...'
-                  : 'Chargement...'
+                ? remoteStatusMessage ||
+                  (isSlowVoiceStartup ? 'Préparation de la voix…' : 'Préparation de la voix…')
                 : isAutoReading
                 ? 'Pause audio'
                 : 'Écouter la page'}
@@ -1076,6 +1090,29 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
           customDescription="Dialoguez sans limite avec votre livre, obtenez des citations textuelles directes et des explications personnalisées."
         />
       )}
+
+      {/* Remote TTS Privacy Consent Modal */}
+      <RemoteConsentModal
+        isOpen={Boolean(playbackError && playbackError.code === 'consent-required')}
+        providerDescriptor={isRemoteTTSEnabled() ? getMainRemoteEngine().getActiveProviderDescriptor() : null}
+        documentTitle={document.title}
+        onAuthorize={() => {
+          const descriptor = getMainRemoteEngine().getActiveProviderDescriptor();
+          if (descriptor) {
+            grantRemoteTTSConsent({
+              userId: getProfileStorageUserId(),
+              documentId: document.id,
+              providerId: descriptor.id,
+              providerVersion: descriptor.version,
+              providerTarget: descriptor.targetLabel,
+            });
+          }
+          continuousPlayback.retry();
+        }}
+        onCancel={() => {
+          continuousPlayback.stop();
+        }}
+      />
     </div>
   );
 };

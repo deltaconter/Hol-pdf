@@ -47,7 +47,7 @@ export interface VoiceOption {
   voiceGenderStyle?: string;
   isPremiumOnly?: boolean;
   isGeminiHd?: boolean;
-  engine?: 'browser' | 'gemini';
+  engine?: 'browser' | 'gemini' | 'remote';
 }
 
 export interface SearchResult {

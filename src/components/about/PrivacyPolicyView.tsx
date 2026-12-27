@@ -52,13 +52,22 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({ onBack }) 
         "Lorsque vous posez une question, celle-ci et des extraits du document nécessaires pour répondre sont envoyés à notre serveur, puis à l'API Gemini de Google qui génère la réponse. HolPdf n'enregistre ni vos questions ni ces extraits dans sa base de données. Google traite ces données selon ses propres conditions.",
     },
     {
+      id: 'remote_tts',
+      title: 'Synthèse vocale en ligne',
+      subtitle: 'Extraits lus transmis uniquement après votre autorisation',
+      icon: Cpu,
+      iconColor: 'bg-red-600',
+      details:
+        "Pour proposer une voix naturelle sans surcharger la mémoire de votre appareil, HolPdf peut transmettre uniquement les extraits de texte à lire à un service de synthèse vocale en ligne après votre autorisation explicite liée au document et au fournisseur actif. Votre fichier PDF complet, vos identifiants Supabase, votre adresse e-mail, vos mots de passe et vos autres documents ne sont jamais envoyés. Vous pouvez interrompre ou changer de fournisseur ; tout changement de service invalide automatiquement l'autorisation précédente.",
+    },
+    {
       id: 'tech',
       title: 'Informations techniques',
       subtitle: "Appareil, système d'exploitation...",
       icon: Cpu,
       iconColor: 'bg-emerald-500',
       details:
-        "Utilisées pour adapter l'affichage (mode sombre, taille d'écran). Les voix de lecture sont celles fournies par votre appareil et votre navigateur. Pour afficher le bouton « Se connecter avec Google », l'app charge un script fourni par Google sur l'écran de connexion.",
+        "Utilisées pour adapter l'affichage (mode sombre, taille d'écran). Pour afficher le bouton « Se connecter avec Google », l'app charge un script fourni par Google sur l'écran de connexion.",
     },
     {
       id: 'contact',

@@ -1,4 +1,4 @@
-export type TTSEngineProfile = 'browser' | 'local' | 'studio';
+export type TTSEngineProfile = 'browser' | 'local' | 'studio' | 'remote';
 
 export type UtteranceProfile = 'conservative' | 'balanced' | 'extended';
 

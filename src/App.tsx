@@ -55,10 +55,23 @@ import {
 } from './utils/profileStorage';
 import { AlertTriangle, X } from 'lucide-react';
 import { registerNeuralDiagnosticsHooks } from './utils/tts/local/localDiagnostics';
+import {
+  getDefaultRemoteVoiceOption,
+  getMainRemoteEngine,
+  getRemoteVoiceById,
+  isRemoteTTSEnabled,
+  isRemoteVoiceId,
+  remoteVoiceToVoiceOption,
+} from './utils/tts/remote';
 
 registerNeuralDiagnosticsHooks();
 
-const getDefaultVoice = (): VoiceOption => getDefaultVoiceOption();
+if (isRemoteTTSEnabled()) {
+  continuousPlayback.setEngine(getMainRemoteEngine());
+}
+
+const getDefaultVoice = (): VoiceOption =>
+  isRemoteTTSEnabled() ? getDefaultRemoteVoiceOption() : getDefaultVoiceOption();
 
 export default function App() {
   const [currentScreen, setCurrentScreen] = useState<AppScreen>('splash');
@@ -94,6 +107,27 @@ export default function App() {
   const resolveAppVoice = React.useCallback(
     (preferredId?: string | null, previousVoice?: VoiceOption): VoiceOption => {
       const cleanPref = preferredId && preferredId !== 'default' ? preferredId : null;
+      if (isRemoteTTSEnabled()) {
+        if (cleanPref && isRemoteVoiceId(cleanPref)) {
+          const remoteVoice = getRemoteVoiceById(cleanPref);
+          if (remoteVoice) {
+            return remoteVoiceToVoiceOption(remoteVoice);
+          }
+          // Preserve explicit unavailable ID without silent replacement
+          return {
+            id: cleanPref,
+            name: cleanPref,
+            tone: 'Naturelle',
+            engine: 'remote',
+            isPremiumOnly: false,
+            isGeminiHd: false,
+            language: previousVoice?.language || 'fr-FR',
+            rate: 1,
+            pitch: 1,
+          };
+        }
+        return getDefaultRemoteVoiceOption();
+      }
       if (cleanPref) {
         const { resolution, voiceOption } = resolveVoiceOptionForPlayback({
           explicitVoiceId: cleanPref,
@@ -274,9 +308,13 @@ export default function App() {
         // 2.a Flush outgoing user's debounced saves BEFORE switching databases
         await flushPendingDocumentSaves();
 
-        // 2.b Stop ongoing audio playback and close open modals
+        // 2.b Stop ongoing audio playback and clear outgoing user's remote audio cache/consent
         continuousPlayback.stop();
         speechController.stop();
+        if (prevUserId && isRemoteTTSEnabled()) {
+          getMainRemoteEngine().clearUserData(prevUserId);
+        }
+        continuousPlayback.setActiveUserId(normalizedNext);
         setIsImportModalOpen(false);
         setIsPremiumModalOpen(false);
         setAskTheBookDoc(null);
@@ -464,6 +502,9 @@ export default function App() {
 
   const handleDeleteDocument = async (id: string) => {
     setDocuments((prev) => prev.filter((d) => d.id !== id));
+    if (isRemoteTTSEnabled()) {
+      getMainRemoteEngine().clearDocumentData(id);
+    }
     try {
       await deleteDocument(id);
     } catch (err) {
@@ -747,10 +788,14 @@ export default function App() {
               speechController.stop();
 
               if (targetId) {
+                if (isRemoteTTSEnabled()) {
+                  getMainRemoteEngine().clearUserData(targetId);
+                }
                 void deleteUserStorage(targetId);
                 removeStoredProfile(targetId);
                 removeStoredVoicePreferences(targetId);
               }
+              continuousPlayback.setActiveUserId(null);
               lastActiveUserIdRef.current = null;
               currentUserIdRef.current = null;
 

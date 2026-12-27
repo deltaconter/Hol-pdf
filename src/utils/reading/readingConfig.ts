@@ -59,6 +59,11 @@ export const NATURAL_READING_CONFIG: NaturalReadingConfig = {
       softTargetLength: 460,
       minFragmentLength: 36,
     },
+    remote: {
+      maxFragmentLength: 420,
+      softTargetLength: 320,
+      minFragmentLength: 36,
+    },
   },
   pauseTargetsMs: {
     comma: 150,
@@ -94,6 +99,7 @@ function cloneConfig(cfg: NaturalReadingConfig): NaturalReadingConfig {
       browser: { ...cfg.engineLimits.browser },
       local: { ...cfg.engineLimits.local },
       studio: { ...cfg.engineLimits.studio },
+      remote: { ...cfg.engineLimits.remote },
     },
     pauseTargetsMs: { ...cfg.pauseTargetsMs },
   };
@@ -137,6 +143,10 @@ export function mergeNaturalReadingConfig(
       studio: {
         ...base.engineLimits.studio,
         ...overrides.engineLimits?.studio,
+      },
+      remote: {
+        ...base.engineLimits.remote,
+        ...overrides.engineLimits?.remote,
       },
     },
     pauseTargetsMs: {

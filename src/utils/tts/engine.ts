@@ -6,17 +6,25 @@ import type { VoiceSelectionMode } from '../voices/voiceTypes';
  * Supported TTS engine backends.
  * Phase 1 implements BrowserEngine; LocalEngine and StudioEngine will be added in later phases.
  */
-export type TTSEngineType = 'browser' | 'local' | 'studio';
+export type TTSEngineType = 'browser' | 'local' | 'studio' | 'remote';
 
 export type TTSErrorCode =
   | 'canceled'
   | 'interrupted'
   | 'network'
+  | 'network-offline'
   | 'synthesis-failed'
   | 'voice-unavailable'
   | 'language-unavailable'
   | 'audio-busy'
   | 'audio-hardware'
+  | 'audio-invalid'
+  | 'audio-playback-blocked'
+  | 'provider-unavailable'
+  | 'provider-timeout'
+  | 'provider-quota-exceeded'
+  | 'provider-api-changed'
+  | 'consent-required'
   | 'unavailable'
   | 'timeout'
   | 'unknown';
@@ -28,6 +36,7 @@ export interface TTSEngineError {
   cause?: unknown;
   unavailableVoiceId?: string | null;
   suggestedAlternatives?: VoiceOption[];
+  remoteErrorCode?: string | null;
 }
 
 export interface TTSPlayParams {
@@ -53,6 +62,9 @@ export interface TTSPlayParams {
   allowUnknownOrigin?: boolean;
   remoteConsentGranted?: boolean;
   strictLanguageMatch?: boolean;
+  documentId?: string | null;
+  userId?: string | null;
+  prefetchTexts?: string[];
 }
 
 export interface TTSStartEvent {

@@ -22,6 +22,8 @@ import { continuousPlayback } from '../utils/continuousPlayback';
 import { speechController } from '../utils/audioSpeech';
 import { isNeuralVoiceEnabled } from '../utils/tts/local/localConfig';
 import type { LocalAudioPlayer } from '../utils/tts/local/localAudioPlayer';
+import { RemoteVoicesSection } from '../components/remote/RemoteVoicesSection';
+import { isLocalTTSEnabledByConfig, isRemoteTTSEnabled } from '../utils/tts/remote';
 
 const LazyNeuralVoicePanel = React.lazy(() =>
   import('../components/neural/NeuralVoicePanel').then((mod) => ({
@@ -733,8 +735,17 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
             </div>
           )}
 
+          {/* Independent HolPdf Online Voices (Phase 4.3.1) */}
+          {isRemoteTTSEnabled() && (
+            <RemoteVoicesSection
+              selectedVoice={selectedVoice}
+              onSelectVoice={onSelectVoice}
+              searchQuery={searchQuery}
+            />
+          )}
+
           {/* Missing Saved Voice Notice */}
-          {isSavedVoiceMissing && (
+          {isSavedVoiceMissing && selectedVoice.engine !== 'remote' && (
             <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-500/35 text-[11px] text-amber-200 flex items-start gap-2">
               <AlertCircle size={15} className="text-amber-400 shrink-0 mt-0.5" />
               <span>
@@ -743,8 +754,8 @@ export const VoiceSelectorScreen: React.FC<VoiceSelectorScreenProps> = ({
             </div>
           )}
 
-          {/* Experimental Holpdf Neural Voice (lazy-loaded & isolated in Phase 4.1) */}
-          {isNeuralVoiceEnabled() && !hasActiveFilter && (
+          {/* Experimental Holpdf Neural Voice (lazy-loaded & isolated; disabled when VITE_LOCAL_TTS_ENABLED=false) */}
+          {isNeuralVoiceEnabled() && isLocalTTSEnabledByConfig() && !hasActiveFilter && (
             <Suspense fallback={null}>
               <LazyNeuralVoicePanel
                 selectedBrowserVoice={selectedVoice}

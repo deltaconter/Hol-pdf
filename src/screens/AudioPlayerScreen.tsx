@@ -36,6 +36,13 @@ import { soundscapeEngine, SoundscapeType, SOUNDSCAPE_OPTIONS } from '../utils/s
 import { SoundscapeModal } from '../components/SoundscapeModal';
 import { AdSenseBanner } from '../components/ads/AdSenseBanner';
 import { AdaptiveVoiceBanner } from '../components/AdaptiveVoiceBanner';
+import { RemoteConsentModal } from '../components/remote/RemoteConsentModal';
+import {
+  getMainRemoteEngine,
+  grantRemoteTTSConsent,
+  isRemoteTTSEnabled,
+} from '../utils/tts/remote';
+import { getProfileStorageUserId } from '../utils/profileStorage';
 import { DocumentItem, VoiceOption, AppScreen } from '../types';
 
 interface AudioPlayerScreenProps {
@@ -128,6 +135,14 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
   const [showSoundscapeModal, setShowSoundscapeModal] = useState(false);
   const [soundscapeType, setSoundscapeType] = useState<SoundscapeType>(soundscapeEngine.getCurrentType());
   const [diagnosticsRefreshTick, setDiagnosticsRefreshTick] = useState(0);
+  const [remoteStatusMessage, setRemoteStatusMessage] = useState('');
+
+  useEffect(() => {
+    if (!isRemoteTTSEnabled()) return;
+    return getMainRemoteEngine().onStatus((snap) => {
+      setRemoteStatusMessage(snap.message || '');
+    });
+  }, []);
 
   useEffect(() => {
     return soundscapeEngine.subscribe((type) => {
@@ -440,8 +455,15 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
                 <span className="flex items-center gap-1.5 text-red-400">
                   <span className={`w-2 h-2 rounded-full ${isPlaying ? 'bg-red-500 animate-ping' : 'bg-slate-600'}`} />
                   <span>
-                    {playbackStatus === 'loading' && isSlowVoiceStartup
-                      ? 'Préparation de la voix...'
+                    {playbackStatus === 'loading' && remoteStatusMessage
+                      ? remoteStatusMessage
+                      : playbackStatus === 'loading' && isSlowVoiceStartup
+                      ? 'Préparation de la voix…'
+                      : playbackStatus === 'paused'
+                      ? 'Lecture en pause.'
+                      : playbackStatus === 'playing' &&
+                        remoteStatusMessage === 'Préparation du prochain extrait…'
+                      ? remoteStatusMessage
                       : `Paragraphe ${currentParagraphIndex + 1} sur ${pageContent.paragraphs.length}`}
                   </span>
                 </span>
@@ -526,7 +548,7 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
                   <button
                     type="button"
                     onClick={() => continuousPlayback.retry()}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                    className={`min-h-[44px] px-3 py-1.5 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
                       playbackError.code === 'voice-unavailable' ||
                       playbackError.code === 'language-unavailable'
                         ? 'bg-slate-800 hover:bg-slate-700 text-slate-200'
@@ -737,6 +759,29 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
       <SoundscapeModal
         isOpen={showSoundscapeModal}
         onClose={() => setShowSoundscapeModal(false)}
+      />
+
+      {/* Remote TTS Privacy Consent Modal */}
+      <RemoteConsentModal
+        isOpen={Boolean(playbackError && playbackError.code === 'consent-required')}
+        providerDescriptor={isRemoteTTSEnabled() ? getMainRemoteEngine().getActiveProviderDescriptor() : null}
+        documentTitle={document.title}
+        onAuthorize={() => {
+          const descriptor = getMainRemoteEngine().getActiveProviderDescriptor();
+          if (descriptor) {
+            grantRemoteTTSConsent({
+              userId: getProfileStorageUserId(),
+              documentId: document.id,
+              providerId: descriptor.id,
+              providerVersion: descriptor.version,
+              providerTarget: descriptor.targetLabel,
+            });
+          }
+          continuousPlayback.retry();
+        }}
+        onCancel={() => {
+          continuousPlayback.stop();
+        }}
       />
     </div>
   );

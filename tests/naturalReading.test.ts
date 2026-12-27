@@ -436,6 +436,7 @@ test('20. Conservation des positions sources et support multi-spans', () => {
       engineLimits: {
         browser: { maxFragmentLength: 90, softTargetLength: 85, minFragmentLength: 20 },
         local: { maxFragmentLength: 360, softTargetLength: 280, minFragmentLength: 32 },
+        remote: { maxFragmentLength: 420, softTargetLength: 320, minFragmentLength: 36 },
         studio: { maxFragmentLength: 600, softTargetLength: 460, minFragmentLength: 36 },
       },
     },

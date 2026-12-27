@@ -19,10 +19,12 @@
     "test:reading": "tsx --test tests/naturalReading.test.ts",
     "test:continuity": "tsx --test tests/playbackContinuity.test.ts",
     "test:voices": "tsx --test tests/smartVoice.test.ts",
-    "test:neural": "tsx --test tests/neuralVoice.test.ts"
+    "test:neural": "tsx --test tests/neuralVoice.test.ts",
+    "test:remote": "tsx --test tests/remoteTTS.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.32.0",
+    "@gradio/client": "2.9.0",
     "@supabase/supabase-js": "^2.117.2",
     "@tailwindcss/vite": "^4.3.3",
     "@types/canvas-confetti": "^1.9.0",
