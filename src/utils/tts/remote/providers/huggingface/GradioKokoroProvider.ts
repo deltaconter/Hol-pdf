@@ -5,6 +5,8 @@ import {
   isRemoteTTSError,
 } from '../../RemoteErrorHandler';
 import {
+  DEFAULT_HF_FRENCH_LANGUAGE,
+  DEFAULT_HF_FRENCH_VOICE,
   DEFAULT_HF_KOKORO_ENDPOINT,
   DEFAULT_HF_SPACE_ID,
   DEFAULT_REMOTE_PROVIDER_ID,
@@ -41,6 +43,7 @@ import {
   inspectKokoroEndpoint,
   looksLikeHtmlOrJsonErrorPayload,
   parseWavMetadata,
+  type GradioApiSchema,
   type ParsedKokoroEndpoint,
 } from './GradioResponseParser';
 
@@ -161,6 +164,45 @@ export class GradioKokoroProvider implements RemoteTTSProvider {
     };
   }
 
+  private inspectEndpoint(schema: GradioApiSchema | null | undefined): ParsedKokoroEndpoint {
+    const parsed = inspectKokoroEndpoint(schema, this.endpoint, this.id);
+
+    const isDefaultPublicSpace = this.spaceId === DEFAULT_HF_SPACE_ID;
+    const isDefaultEndpoint =
+      this.endpoint === DEFAULT_HF_KOKORO_ENDPOINT &&
+      parsed.endpoint === DEFAULT_HF_KOKORO_ENDPOINT;
+    const hasFrenchLanguage = parsed.availableLanguages.some(
+      (lang) => lang.trim().toLowerCase() === DEFAULT_HF_FRENCH_LANGUAGE.toLowerCase()
+    );
+    const hasInitialVoices = parsed.availableVoices.length > 0;
+    const allInitialVoicesAreAmerican =
+      hasInitialVoices &&
+      parsed.availableVoices.every((voice) => {
+        const normalized = voice.trim().toLowerCase();
+        return normalized.startsWith('af_') || normalized.startsWith('am_');
+      });
+
+    if (
+      isDefaultPublicSpace &&
+      isDefaultEndpoint &&
+      hasFrenchLanguage &&
+      hasInitialVoices &&
+      allInitialVoicesAreAmerican
+    ) {
+      const alreadyIncluded = parsed.availableVoices.some(
+        (voice) => voice.trim().toLowerCase() === DEFAULT_HF_FRENCH_VOICE.toLowerCase()
+      );
+      if (!alreadyIncluded) {
+        return {
+          ...parsed,
+          availableVoices: [...parsed.availableVoices, DEFAULT_HF_FRENCH_VOICE],
+        };
+      }
+    }
+
+    return parsed;
+  }
+
   public async initialize(signal?: AbortSignal): Promise<void> {
     if (this.disposed) {
       throw createRemoteError('provider-unavailable', {
@@ -170,7 +212,7 @@ export class GradioKokoroProvider implements RemoteTTSProvider {
     }
     await this.connection.connect(signal);
     const schema = await this.connection.getSchema(signal);
-    this.parsedEndpoint = inspectKokoroEndpoint(schema, this.endpoint, this.id);
+    this.parsedEndpoint = this.inspectEndpoint(schema);
   }
 
   public async getVoices(signal?: AbortSignal): Promise<RemoteVoice[]> {
@@ -179,7 +221,7 @@ export class GradioKokoroProvider implements RemoteTTSProvider {
     if (availableList.length === 0 && this.connection.isConnected()) {
       try {
         const schema = await this.connection.getSchema(signal);
-        this.parsedEndpoint = inspectKokoroEndpoint(schema, this.endpoint, this.id);
+        this.parsedEndpoint = this.inspectEndpoint(schema);
         availableList = this.parsedEndpoint.availableVoices;
       } catch {
         // Keep base catalog without inventing voices
@@ -379,7 +421,7 @@ export class GradioKokoroProvider implements RemoteTTSProvider {
 
           if (!this.parsedEndpoint) {
             const schema = await this.connection.getSchema(signal);
-            this.parsedEndpoint = inspectKokoroEndpoint(schema, this.endpoint, this.id);
+            this.parsedEndpoint = this.inspectEndpoint(schema);
           }
 
           if (

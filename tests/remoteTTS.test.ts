@@ -1271,6 +1271,190 @@ test('35. Nettoyage complet des ressources après dispose() et HolpdfProvider d�
   });
 });
 
+test('36. Exception ciblée DroolingPanda/tts_gallery /tts_kokoro : Lucie (ff_siwis) disponible avec French et voix US uniquement', async () => {
+  const wav = makeValidWavBuffer(0.4);
+  let capturedPayload: Record<string, unknown> | undefined;
+  let capturedEndpoint = '';
+
+  const schema = {
+    named_endpoints: {
+      '/tts_kokoro': {
+        parameters: [
+          { parameter_name: 'text', type: 'string' },
+          { parameter_name: 'language', choices: ['American English', 'French'] },
+          { parameter_name: 'voice', choices: ['af_heart', 'am_adam'] },
+          { parameter_name: 'speed', type: 'number', parameter_has_default: true, parameter_default: 1.0 },
+        ],
+      },
+    },
+  };
+
+  const provider = new GradioKokoroProvider({
+    providerId: 'hf-public-kokoro',
+    spaceId: 'DroolingPanda/tts_gallery',
+    endpoint: '/tts_kokoro',
+    clientFactory: async () => ({
+      view_api: async () => schema,
+      predict: async (endpoint, data) => {
+        capturedEndpoint = endpoint;
+        capturedPayload = (data || {}) as Record<string, unknown>;
+        return { data: [wav] };
+      },
+    }),
+  });
+
+  await provider.initialize();
+  const voices = await provider.getVoices();
+  const lucie = voices.find((v) => v.id === 'holpdf-fr-lucie');
+  const thomas = voices.find((v) => v.id === 'holpdf-fr-thomas');
+  const heart = voices.find((v) => v.id === 'holpdf-en-us-heart');
+  const adam = voices.find((v) => v.id === 'holpdf-en-us-adam');
+  const bella = voices.find((v) => v.id === 'holpdf-en-us-bella');
+  const aliceGb = voices.find((v) => v.id === 'holpdf-en-gb-alice');
+  const doraEs = voices.find((v) => v.id === 'holpdf-es-dora');
+
+  assert.equal(lucie?.available, true);
+  assert.equal(lucie?.displayName, 'Lucie');
+  assert.equal(lucie?.language, 'fr-FR');
+  assert.equal(lucie?.providerLanguage, 'French');
+  assert.equal(lucie?.providerVoiceId, 'ff_siwis');
+  assert.equal(heart?.available, true);
+  assert.equal(adam?.available, true);
+  assert.equal(thomas?.available, false);
+  assert.equal(bella?.available, false);
+  assert.equal(aliceGb?.available, false);
+  assert.equal(doraEs?.available, false);
+
+  const result = await provider.synthesize({
+    text: 'Bonjour HolPdf, test de la voix française.',
+    voiceId: 'holpdf-fr-lucie',
+    language: 'fr-FR',
+    speed: 1.0,
+  });
+
+  assert.equal(capturedEndpoint, '/tts_kokoro');
+  const payload = capturedPayload as Record<string, unknown> | undefined;
+  assert.ok(payload);
+  assert.equal(payload.language, 'French');
+  assert.equal(payload.voice, 'ff_siwis');
+  assert.equal(result.voiceId, 'holpdf-fr-lucie');
+  assert.ok(result.audioData.byteLength > 100);
+  provider.dispose();
+});
+
+test('37. Langue French absente : Lucie reste indisponible et la synthèse est refusée proprement', async () => {
+  let predictCalls = 0;
+  const schemaWithoutFrench = {
+    named_endpoints: {
+      '/tts_kokoro': {
+        parameters: [
+          { parameter_name: 'text', type: 'string' },
+          { parameter_name: 'language', choices: ['American English'] },
+          { parameter_name: 'voice', choices: ['af_heart', 'am_adam'] },
+        ],
+      },
+    },
+  };
+
+  const provider = new GradioKokoroProvider({
+    providerId: 'hf-public-kokoro',
+    spaceId: 'DroolingPanda/tts_gallery',
+    endpoint: '/tts_kokoro',
+    clientFactory: async () => ({
+      view_api: async () => schemaWithoutFrench,
+      predict: async () => {
+        predictCalls += 1;
+        return { data: [makeValidWavBuffer(0.2)] };
+      },
+    }),
+  });
+
+  await provider.initialize();
+  const voices = await provider.getVoices();
+  const lucie = voices.find((v) => v.id === 'holpdf-fr-lucie');
+  assert.equal(lucie?.available, false);
+
+  await assert.rejects(
+    async () => {
+      await provider.synthesize({
+        text: 'Texte en français.',
+        voiceId: 'holpdf-fr-lucie',
+        language: 'fr-FR',
+      });
+    },
+    (err: unknown) => {
+      assert.equal((err as { code?: string })?.code, 'voice-unavailable');
+      return true;
+    }
+  );
+
+  assert.equal(predictCalls, 0);
+  provider.dispose();
+});
+
+test('38. Exception ff_siwis non appliquée aux autres Spaces ni après reconnexion sur un Space personnel', async () => {
+  const schemaAmericanOnlyWithFrench = {
+    named_endpoints: {
+      '/tts_kokoro': {
+        parameters: [
+          { parameter_name: 'text', type: 'string' },
+          { parameter_name: 'language', choices: ['American English', 'French'] },
+          { parameter_name: 'voice', choices: ['af_heart', 'am_adam'] },
+        ],
+      },
+    },
+  };
+
+  // Personal Space must stay strictly validated
+  const personalProvider = new GradioKokoroProvider({
+    providerId: 'holpdf-hf-space',
+    spaceId: 'holpdf/my-personal-space',
+    endpoint: '/tts_kokoro',
+    clientFactory: async () => ({
+      view_api: async () => schemaAmericanOnlyWithFrench,
+      predict: async () => ({ data: [makeValidWavBuffer(0.2)] }),
+    }),
+  });
+
+  await personalProvider.initialize();
+  const personalVoices = await personalProvider.getVoices();
+  assert.equal(personalVoices.find((v) => v.id === 'holpdf-fr-lucie')?.available, false);
+  personalProvider.dispose();
+
+  // Reconnection on DroolingPanda/tts_gallery re-runs inspectEndpoint()
+  let attempts = 0;
+  let retryPayload: Record<string, unknown> | undefined;
+  const retryProvider = new GradioKokoroProvider({
+    providerId: 'hf-public-kokoro',
+    spaceId: 'DroolingPanda/tts_gallery',
+    endpoint: '/tts_kokoro',
+    clientFactory: async () => ({
+      view_api: async () => schemaAmericanOnlyWithFrench,
+      predict: async (_ep, data) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error('503 Service Unavailable');
+        }
+        retryPayload = (data || {}) as Record<string, unknown>;
+        return { data: [makeValidWavBuffer(0.2)] };
+      },
+    }),
+  });
+
+  const retryRes = await retryProvider.synthesize({
+    text: 'Test de reconnexion avec Lucie.',
+    voiceId: 'holpdf-fr-lucie',
+    language: 'fr-FR',
+  });
+  assert.equal(attempts, 2);
+  const confirmedRetryPayload = retryPayload as Record<string, unknown> | undefined;
+  assert.ok(confirmedRetryPayload);
+  assert.equal(confirmedRetryPayload.language, 'French');
+  assert.equal(confirmedRetryPayload.voice, 'ff_siwis');
+  assert.ok(retryRes.audioData.byteLength > 100);
+  retryProvider.dispose();
+});
+
 test(
   'Intégration distante réelle facultative (HOLPDF_RUN_LIVE_REMOTE_TEST=1)',
   { skip: process.env.HOLPDF_RUN_LIVE_REMOTE_TEST !== '1' },
