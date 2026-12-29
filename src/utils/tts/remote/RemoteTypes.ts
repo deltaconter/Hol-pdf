@@ -126,6 +126,8 @@ export interface RemoteSynthesisResult {
   reconnectCount?: number;
   /** Character length of the text sent to the provider */
   fragmentChars?: number | null;
+  /** Unique ID identifying the single physical synthesis request that produced this audio */
+  physicalRequestId?: string | null;
   /** Speed factor actually baked into the synthesized audio (1.0 when applied client-side) */
   synthesizedSpeed: number;
 }
@@ -138,7 +140,11 @@ export type RemoteRtfClassification =
 
 export type RemoteAdaptiveMode = 'fluid' | 'cautious' | 'prepare';
 
+export type RemoteStartupStrategy = 'fluid' | 'balanced' | 'auto-prepare';
+
 export interface RemoteBufferConfig {
+  /** Whether HolPdf manages startup and lookahead automatically (default: true) */
+  autoPreparationEnabled: boolean;
   /** Minimum desired ready audio reserve in playback-adjusted seconds (default: 8s) */
   minBufferSec: number;
   /** Target ready audio reserve in playback-adjusted seconds (default: 20s) */
@@ -155,10 +161,30 @@ export interface RemoteBufferConfig {
   hysteresisMargin: number;
   /** Minimum additional valid samples before allowing another mode transition (default: 2) */
   modeCooldownSamples: number;
+  /** Max extra ms to wait after first fragment is ready in balanced/auto-prepare mode (default: 5000ms) */
+  startupAdditionalWaitMaxMs: number;
+  /** Target ready fragments (including first) for auto-prepare startup (default: 2) */
+  autoPrepareTargetFragments: number;
+  /** Target ready seconds (including first) for auto-prepare startup (default: 12s) */
+  autoPrepareTargetSec: number;
+  /** Max age of persisted anonymous performance stats in ms (default: 7 days) */
+  statsRetentionMs: number;
 }
 
 export interface RemoteBufferSnapshot {
-  /** Real ready audio reserve remaining (current fragment remaining + consecutive cached), adjusted by playback speed */
+  /** Whether automatic preparation is enabled */
+  autoPreparationEnabled: boolean;
+  /** Active startup strategy selected by the adaptive controller */
+  startupStrategy: RemoteStartupStrategy;
+  /** Initial buffer target in playback-adjusted seconds chosen at session start */
+  startupBufferTargetSec: number;
+  /** Remaining playback-adjusted seconds of the currently playing fragment */
+  currentFragmentRemainingSec: number;
+  /** Total playback-adjusted seconds of consecutive READY upcoming fragments (never includes current or in-flight) */
+  futureReadyAudioSec: number;
+  /** Total playable reserve before underrun (currentFragmentRemainingSec + futureReadyAudioSec) */
+  totalPlayableBufferSec: number;
+  /** Alias equal to totalPlayableBufferSec for compatibility */
   availableBufferSec: number;
   /** Unadjusted real ready audio duration in seconds */
   rawAvailableAudioSec: number;
@@ -177,26 +203,43 @@ export interface RemoteBufferSnapshot {
   rtfStdDev: number | null;
   unstableNetwork: boolean;
   isBufferingAhead: boolean;
+  isInitialPreparing: boolean;
+  isWaitingForAudio: boolean;
   pausedByReserve: boolean;
-  prebufferRecommended: boolean;
-  slowConnectionNotice: string | null;
   hasMoreToPrefetch: boolean;
 }
 
 export interface RemoteBufferSummary {
+  autoPreparationEnabled: boolean;
+  startupStrategy: RemoteStartupStrategy;
+  startupBufferTargetSec: number;
+  startupBufferReachedSec: number | null;
+  startupAdditionalWaitMs: number | null;
+  firstAudioReadyMs: number | null;
+  firstAudiblePlaybackMs: number | null;
+  currentFragmentRemainingSec: number;
+  futureReadyAudioSec: number;
+  totalPlayableBufferSec: number;
   currentAvailableBufferSec: number;
   minObservedBufferSec: number | null;
   maxObservedBufferSec: number | null;
+  physicalSynthesisRequests: number;
+  logicalPlaybackFragments: number;
+  promotedPrefetchCount: number;
   bufferUnderrunCount: number;
   seamlessTransitionsCount: number;
   cumulativeInvoluntaryWaitMs: number;
   medianInterruptionMs: number | null;
   p95InterruptionMs: number | null;
   prefetchedFragmentsUsed: number;
+  prefetchRefillCount: number;
   prefetchedFragmentsAbandoned: number;
+  prefetchAbandonedCount: number;
   requestsAvoidedByCache: number;
+  totalUniqueAudioBytesDownloaded: number;
   totalAudioBytesDownloaded: number;
   effectiveRtf: number | null;
+  cacheHitRatePercent: number | null;
   activeAdaptiveMode: RemoteAdaptiveMode;
 }
 
@@ -313,6 +356,10 @@ export interface RemoteDiagnosticEntry {
   stale: boolean;
   retryCount: number;
   cancelled: boolean;
+  physicalRequestId?: string | null;
+  logicalFragmentId?: string | null;
+  promotedPrefetch?: boolean;
+  isInitialSessionStart?: boolean;
   errorCode: RemoteTTSErrorCode | null;
   recordedAt: string;
 }

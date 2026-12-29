@@ -7,15 +7,20 @@ export interface PrefetchTaskDescriptor {
   userId: string;
   providerId: string;
   priority: 'current' | 'prefetch';
+  /** Optional unique ID for this physical request (auto-generated if omitted) */
+  physicalRequestId?: string;
   /** Optional estimated duration in seconds (observability ONLY — never counted as available audio) */
   estimatedDurationSec?: number | null;
-  run: (signal: AbortSignal) => Promise<RemoteSynthesisResult>;
-  onPrefetchSuccess?: (result: RemoteSynthesisResult) => void;
+  run: (signal: AbortSignal, physicalRequestId: string) => Promise<RemoteSynthesisResult>;
+  onPrefetchSuccess?: (result: RemoteSynthesisResult, physicalRequestId: string) => void;
   onPrefetchAbandoned?: (cacheKey: string, reason: string) => void;
+  onPromoted?: (cacheKey: string, physicalRequestId: string) => void;
 }
 
 interface QueuedTask {
   descriptor: PrefetchTaskDescriptor;
+  physicalRequestId: string;
+  wasPromoted: boolean;
   controller: AbortController;
   promise: Promise<RemoteSynthesisResult>;
   resolve: (result: RemoteSynthesisResult) => void;
@@ -27,7 +32,10 @@ interface QueuedTask {
  *
  * Guarantees:
  * - Strictly 1 remote synthesis request in flight per player.
+ * - Releases activeTask, activeCount, and inFlightByKey BEFORE firing onPrefetchSuccess
+ *   and BEFORE resolving/notifying idle listeners so refill chains never stall prematurely.
  * - Deduplicates identical cacheKey requests automatically.
+ * - Tracks unique physicalRequestId per actual synthesis call and detects task promotion.
  * - Suspends starting new prefetch jobs when paused.
  * - Tracks abandoned prefetches cleanly for diagnostics.
  * - Never counts estimated in-flight durations as ready audio.
@@ -47,6 +55,8 @@ export class RemotePrefetchQueue {
   private pendingQueue: QueuedTask[] = [];
   private inFlightByKey = new Map<string, Promise<RemoteSynthesisResult>>();
   private abandonedCount = 0;
+  private reqSeq = 0;
+  private idleListeners = new Set<() => void>();
 
   constructor(options?: {
     maxPrefetchCount?: number;
@@ -63,8 +73,26 @@ export class RemotePrefetchQueue {
       0,
       Math.min(4, Math.trunc(options?.maxPrefetchCount ?? this.bufferConfig.maxPrefetchFragments))
     );
-    // Strict Phase 4.4.2 rule: strictly 1 simultaneous remote synthesis per player.
+    // Strict rule: strictly 1 simultaneous remote synthesis per player.
     this.maxConcurrent = Math.max(1, Math.min(1, options?.maxConcurrent ?? 1));
+  }
+
+  public onAvailable(listener: () => void): () => void {
+    this.idleListeners.add(listener);
+    return () => {
+      this.idleListeners.delete(listener);
+    };
+  }
+
+  private notifyAvailable(): void {
+    if (this.activeCount !== 0 || this.pendingQueue.length > 0) return;
+    this.idleListeners.forEach((cb) => {
+      try {
+        cb();
+      } catch {
+        // Ignore listener errors
+      }
+    });
   }
 
   public setBufferConfig(overrides?: Partial<RemoteBufferConfig>): void {
@@ -101,8 +129,20 @@ export class RemotePrefetchQueue {
     return this.activeTask?.descriptor.priority === 'prefetch';
   }
 
+  public hasAnyActiveTask(): boolean {
+    return this.activeTask !== null || this.activeCount > 0;
+  }
+
   public getInFlightCacheKey(): string | null {
     return this.activeTask?.descriptor.cacheKey ?? null;
+  }
+
+  public getInFlightPhysicalRequestId(cacheKey: string): string | null {
+    if (this.activeTask?.descriptor.cacheKey === cacheKey) {
+      return this.activeTask.physicalRequestId;
+    }
+    const queued = this.pendingQueue.find((t) => t.descriptor.cacheKey === cacheKey);
+    return queued?.physicalRequestId ?? null;
   }
 
   public hasInFlightOrQueued(cacheKey: string): boolean {
@@ -185,7 +225,6 @@ export class RemotePrefetchQueue {
       ).length;
       const activeIsPrefetch = this.activeTask?.descriptor.priority === 'prefetch' ? 1 : 0;
       if (existingPrefetches + activeIsPrefetch >= this.maxPrefetchCount) {
-        // Keep only the latest prefetch request without flooding the remote provider.
         const existingInFlight = this.inFlightByKey.get(descriptor.cacheKey);
         if (existingInFlight) return existingInFlight;
         const dropped = this.pendingQueue.find((t) => t.descriptor.priority === 'prefetch');
@@ -207,16 +246,43 @@ export class RemotePrefetchQueue {
 
     const existing = this.inFlightByKey.get(descriptor.cacheKey);
     if (existing) {
-      // Promote queued prefetch to current priority if needed
+      // Promote queued or active prefetch to current priority if requested by player
       if (descriptor.priority === 'current') {
         const queued = this.pendingQueue.find((t) => t.descriptor.cacheKey === descriptor.cacheKey);
         if (queued) {
-          queued.descriptor.priority = 'current';
+          if (queued.descriptor.priority === 'prefetch') {
+            queued.descriptor.priority = 'current';
+            queued.wasPromoted = true;
+            try {
+              queued.descriptor.onPromoted?.(queued.descriptor.cacheKey, queued.physicalRequestId);
+            } catch {
+              // ignore
+            }
+          }
           this.pendingQueue = [queued, ...this.pendingQueue.filter((t) => t !== queued)];
+        } else if (
+          this.activeTask &&
+          this.activeTask.descriptor.cacheKey === descriptor.cacheKey &&
+          this.activeTask.descriptor.priority === 'prefetch'
+        ) {
+          this.activeTask.descriptor.priority = 'current';
+          this.activeTask.wasPromoted = true;
+          try {
+            this.activeTask.descriptor.onPromoted?.(
+              this.activeTask.descriptor.cacheKey,
+              this.activeTask.physicalRequestId
+            );
+          } catch {
+            // ignore
+          }
         }
       }
       return existing;
     }
+
+    this.reqSeq += 1;
+    const physicalRequestId =
+      descriptor.physicalRequestId || `phys-${this.reqSeq}-${Date.now()}`;
 
     let resolveFn!: (result: RemoteSynthesisResult) => void;
     let rejectFn!: (err: unknown) => void;
@@ -227,6 +293,8 @@ export class RemotePrefetchQueue {
 
     const task: QueuedTask = {
       descriptor,
+      physicalRequestId,
+      wasPromoted: false,
       controller: new AbortController(),
       promise,
       resolve: resolveFn,
@@ -259,14 +327,34 @@ export class RemotePrefetchQueue {
     this.activeTask = task;
     this.activeCount += 1;
 
+    const releaseSlot = () => {
+      this.inFlightByKey.delete(task.descriptor.cacheKey);
+      if (this.activeTask === task) {
+        this.activeTask = null;
+      }
+      this.activeCount = Math.max(0, this.activeCount - 1);
+    };
+
     task.descriptor
-      .run(task.controller.signal)
+      .run(task.controller.signal, task.physicalRequestId)
       .then((result) => {
+        // CRITICAL FIX (Phase 4.4.3): Release slot state BEFORE firing onPrefetchSuccess
+        // so that refill chains triggered inside onPrefetchSuccess see the queue as FREE.
+        releaseSlot();
+
         if (!task.controller.signal.aborted) {
-          if (task.descriptor.priority === 'prefetch') {
-            task.descriptor.onPrefetchSuccess?.(result);
+          const taggedResult: RemoteSynthesisResult = {
+            ...result,
+            physicalRequestId: result.physicalRequestId ?? task.physicalRequestId,
+          };
+          if (task.descriptor.priority === 'prefetch' && !task.wasPromoted) {
+            try {
+              task.descriptor.onPrefetchSuccess?.(taggedResult, task.physicalRequestId);
+            } catch {
+              // Ignore callback errors
+            }
           }
-          task.resolve(result);
+          task.resolve(taggedResult);
         } else {
           const abortErr = new Error('Synthèse annulée.');
           abortErr.name = 'AbortError';
@@ -274,15 +362,19 @@ export class RemotePrefetchQueue {
         }
       })
       .catch((err) => {
+        releaseSlot();
         task.reject(err);
       })
       .finally(() => {
-        this.inFlightByKey.delete(task.descriptor.cacheKey);
+        // Guarantee slot is released even on unexpected synchronous throws
         if (this.activeTask === task) {
-          this.activeTask = null;
+          releaseSlot();
         }
-        this.activeCount = Math.max(0, this.activeCount - 1);
-        this.pump();
+        if (this.pendingQueue.length > 0) {
+          this.pump();
+        } else if (this.activeCount === 0) {
+          this.notifyAvailable();
+        }
       });
   }
 
@@ -314,11 +406,21 @@ export class RemotePrefetchQueue {
    * Cancels all queued and in-flight requests EXCEPT the one matching `keepCacheKey`,
    * allowing a paragraph transition to adopt an already-running prefetch without wasting a request.
    */
-  public cancelExcept(keepCacheKey: string | null, reason: string = 'cancel'): void {
+  public cancelExcept(keepCacheKey: string | null, reason: string = 'cancel'): boolean {
+    let adopted = false;
     const keep: QueuedTask[] = [];
     for (const task of this.pendingQueue) {
       if (keepCacheKey && task.descriptor.cacheKey === keepCacheKey) {
-        task.descriptor.priority = 'current';
+        if (task.descriptor.priority === 'prefetch') {
+          task.descriptor.priority = 'current';
+          task.wasPromoted = true;
+          try {
+            task.descriptor.onPromoted?.(task.descriptor.cacheKey, task.physicalRequestId);
+          } catch {
+            // ignore
+          }
+        }
+        adopted = true;
         keep.push(task);
       } else {
         this.inFlightByKey.delete(task.descriptor.cacheKey);
@@ -338,9 +440,27 @@ export class RemotePrefetchQueue {
       this.inFlightByKey.delete(this.activeTask.descriptor.cacheKey);
       this.markAbandoned(this.activeTask, reason);
       this.activeTask.controller.abort();
-    } else if (this.activeTask && keepCacheKey && this.activeTask.descriptor.cacheKey === keepCacheKey) {
-      this.activeTask.descriptor.priority = 'current';
+    } else if (
+      this.activeTask &&
+      keepCacheKey &&
+      this.activeTask.descriptor.cacheKey === keepCacheKey
+    ) {
+      if (this.activeTask.descriptor.priority === 'prefetch') {
+        this.activeTask.descriptor.priority = 'current';
+        this.activeTask.wasPromoted = true;
+        try {
+          this.activeTask.descriptor.onPromoted?.(
+            this.activeTask.descriptor.cacheKey,
+            this.activeTask.physicalRequestId
+          );
+        } catch {
+          // ignore
+        }
+      }
+      adopted = true;
     }
+
+    return adopted;
   }
 
   public cancelAll(reason: string = 'cancel'): void {

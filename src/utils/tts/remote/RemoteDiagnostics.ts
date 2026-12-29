@@ -7,6 +7,7 @@ import type {
   RemotePerformanceSummary,
   RemoteProviderVoiceStats,
   RemoteRtfClassification,
+  RemoteStartupStrategy,
   RemoteTTSErrorCode,
 } from './RemoteTypes';
 
@@ -50,7 +51,10 @@ function median(values: number[]): number | null {
 function percentile(values: number[], pct: number): number | null {
   if (values.length === 0) return null;
   const sorted = [...values].sort((a, b) => a - b);
-  const rank = Math.min(sorted.length - 1, Math.max(0, Math.ceil((pct / 100) * sorted.length) - 1));
+  const rank = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil((pct / 100) * sorted.length) - 1)
+  );
   return round3(sorted[rank]);
 }
 
@@ -104,14 +108,20 @@ function isValidGenerationEntry(e: RemoteDiagnosticEntry): boolean {
 }
 
 /**
- * Anonymized remote TTS diagnostics collector.
+ * Anonymized remote TTS diagnostics collector (Phase 4.4.3 / v1.3.3).
  *
  * Strictly isolated from Web Speech browser voice metrics.
+ * Deduplicates physical synthesis requests via `physicalRequestId` so promoted
+ * prefetches are never double-counted in RTF, bytes downloaded, or synthesis totals.
  * NEVER stores PDF content, text excerpts, document titles, user emails, tokens, or URLs.
  */
 export class RemoteDiagnosticsCollector {
   private entries: RemoteDiagnosticEntry[] = [];
+  private duplicatePhysicalEntryIds = new Set<number>();
+  private seenPhysicalRequestIds = new Set<string>();
+  private seenAudioBytesRequestIds = new Set<string>();
   private seq = 0;
+
   private activeProviderId: string | null = null;
   private activeProviderVersion: string | null = null;
   private activeModelName: string | null = null;
@@ -119,16 +129,31 @@ export class RemoteDiagnosticsCollector {
   private lastPlaybackEndAtMs: number | null = null;
   private lastPlannedPauseMs: number | null = null;
 
-  // Phase 4.4.2 adaptive buffer telemetry
+  // Phase 4.4.2 / 4.4.3 adaptive & autonomous startup telemetry
+  private autoPreparationEnabled = true;
+  private startupStrategy: RemoteStartupStrategy = 'fluid';
+  private startupBufferTargetSec = 0;
+  private startupBufferReachedSec: number | null = null;
+  private startupAdditionalWaitMs: number | null = null;
+  private firstAudioReadyMs: number | null = null;
+  private firstAudiblePlaybackMs: number | null = null;
+
   private activeAdaptiveMode: RemoteAdaptiveMode = 'fluid';
+  private currentFragmentRemainingSec = 0;
+  private futureReadyAudioSec = 0;
   private currentAvailableBufferSec = 0;
   private minObservedBufferSec: number | null = null;
   private maxObservedBufferSec: number | null = null;
+
+  private physicalSynthesisRequests = 0;
+  private logicalPlaybackFragments = 0;
+  private promotedPrefetchCount = 0;
+  private prefetchRefillCount = 0;
   private bufferUnderrunCount = 0;
   private seamlessTransitionsCount = 0;
   private prefetchedFragmentsUsed = 0;
   private prefetchedFragmentsAbandoned = 0;
-  private totalAudioBytesDownloaded = 0;
+  private totalUniqueAudioBytesDownloaded = 0;
   private cumulativeInvoluntaryWaitMs = 0;
   private interruptionDurationsMs: number[] = [];
 
@@ -148,6 +173,70 @@ export class RemoteDiagnosticsCollector {
     this.activeVoiceId = voiceId;
   }
 
+  public setAutoPreparationEnabled(enabled: boolean): void {
+    this.autoPreparationEnabled = Boolean(enabled);
+  }
+
+  public recordStartupMetrics(input: {
+    strategy?: RemoteStartupStrategy;
+    targetSec?: number;
+    reachedSec?: number | null;
+    additionalWaitMs?: number | null;
+    firstAudioReadyMs?: number | null;
+    firstAudiblePlaybackMs?: number | null;
+  }): void {
+    if (input.strategy) {
+      this.startupStrategy = input.strategy;
+    }
+    if (typeof input.targetSec === 'number' && Number.isFinite(input.targetSec)) {
+      this.startupBufferTargetSec = Math.max(0, round2(input.targetSec));
+    }
+    if (input.reachedSec !== undefined) {
+      this.startupBufferReachedSec = nonNeg(input.reachedSec);
+    }
+    if (input.additionalWaitMs !== undefined) {
+      this.startupAdditionalWaitMs = nonNeg(input.additionalWaitMs);
+    }
+    if (input.firstAudioReadyMs !== undefined && input.firstAudioReadyMs !== null) {
+      this.firstAudioReadyMs = nonNeg(input.firstAudioReadyMs);
+    }
+    if (input.firstAudiblePlaybackMs !== undefined && input.firstAudiblePlaybackMs !== null) {
+      this.firstAudiblePlaybackMs = nonNeg(input.firstAudiblePlaybackMs);
+    }
+  }
+
+  public recordFirstAudiblePlaybackMs(ms: number): void {
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
+      this.firstAudiblePlaybackMs = round2(ms);
+    }
+  }
+
+  public recordBufferBreakdown(
+    currentFragmentRemainingSec: number,
+    futureReadyAudioSec: number,
+    adaptiveMode: RemoteAdaptiveMode
+  ): void {
+    const cleanCurrent = Math.max(
+      0,
+      round2(Number.isFinite(currentFragmentRemainingSec) ? currentFragmentRemainingSec : 0)
+    );
+    const cleanFuture = Math.max(
+      0,
+      round2(Number.isFinite(futureReadyAudioSec) ? futureReadyAudioSec : 0)
+    );
+    const total = round2(cleanCurrent + cleanFuture);
+    this.currentFragmentRemainingSec = cleanCurrent;
+    this.futureReadyAudioSec = cleanFuture;
+    this.currentAvailableBufferSec = total;
+    this.activeAdaptiveMode = adaptiveMode;
+    if (this.minObservedBufferSec === null || total < this.minObservedBufferSec) {
+      this.minObservedBufferSec = total;
+    }
+    if (this.maxObservedBufferSec === null || total > this.maxObservedBufferSec) {
+      this.maxObservedBufferSec = total;
+    }
+  }
+
   public recordBufferState(availableSec: number, adaptiveMode: RemoteAdaptiveMode): void {
     const clean = Math.max(0, round2(Number.isFinite(availableSec) ? availableSec : 0));
     this.currentAvailableBufferSec = clean;
@@ -158,6 +247,18 @@ export class RemoteDiagnosticsCollector {
     if (this.maxObservedBufferSec === null || clean > this.maxObservedBufferSec) {
       this.maxObservedBufferSec = clean;
     }
+  }
+
+  public recordLogicalPlaybackFragment(): void {
+    this.logicalPlaybackFragments += 1;
+  }
+
+  public recordPromotedPrefetch(count: number = 1): void {
+    this.promotedPrefetchCount += Math.max(0, Math.trunc(count));
+  }
+
+  public recordPrefetchRefill(count: number = 1): void {
+    this.prefetchRefillCount += Math.max(0, Math.trunc(count));
   }
 
   public recordBufferUnderrun(): void {
@@ -176,10 +277,15 @@ export class RemoteDiagnosticsCollector {
     this.prefetchedFragmentsAbandoned += Math.max(0, Math.trunc(count));
   }
 
-  public recordAudioBytesDownloaded(bytes: number): void {
-    if (typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0) {
-      this.totalAudioBytesDownloaded += Math.trunc(bytes);
+  public recordAudioBytesDownloaded(bytes: number, physicalRequestId?: string | null): void {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return;
+    if (physicalRequestId) {
+      if (this.seenAudioBytesRequestIds.has(physicalRequestId)) {
+        return;
+      }
+      this.seenAudioBytesRequestIds.add(physicalRequestId);
     }
+    this.totalUniqueAudioBytesDownloaded += Math.trunc(bytes);
   }
 
   public recordPlannedPause(pauseMs: number | null): void {
@@ -254,17 +360,55 @@ export class RemoteDiagnosticsCollector {
     stale?: boolean;
     retryCount?: number;
     cancelled?: boolean;
+    physicalRequestId?: string | null;
+    logicalFragmentId?: string | null;
+    promotedPrefetch?: boolean;
+    isInitialSessionStart?: boolean;
     errorCode?: RemoteTTSErrorCode | null;
   }): RemoteDiagnosticEntry {
     this.seq += 1;
+    const entryId = this.seq;
 
-    const synthesisMs = nonNeg(input.synthesisMs);
-    const totalRequestMs = nonNeg(input.totalRequestMs) ?? synthesisMs;
+    const physicalRequestId = input.physicalRequestId ?? null;
+    let isDuplicatePhysical = false;
+    if (physicalRequestId && !input.cacheHit) {
+      if (this.seenPhysicalRequestIds.has(physicalRequestId)) {
+        isDuplicatePhysical = true;
+      } else {
+        this.seenPhysicalRequestIds.add(physicalRequestId);
+        if (!input.cancelled && !input.stale) {
+          this.physicalSynthesisRequests += 1;
+        }
+      }
+    } else if (
+      !input.cacheHit &&
+      !input.cancelled &&
+      !input.stale &&
+      input.errorCode == null &&
+      input.audioDurationMs != null &&
+      input.audioDurationMs > 0
+    ) {
+      // Legacy callers without physicalRequestId
+      this.physicalSynthesisRequests += 1;
+    }
+
+    if (isDuplicatePhysical) {
+      this.duplicatePhysicalEntryIds.add(entryId);
+    }
+
+    const synthesisMs = isDuplicatePhysical ? 0 : nonNeg(input.synthesisMs);
+    const totalRequestMs = isDuplicatePhysical
+      ? 0
+      : nonNeg(input.totalRequestMs) ?? synthesisMs;
     const audioDurationMs = nonNeg(input.audioDurationMs);
-    const audioBytes =
-      typeof input.audioBytes === 'number' && Number.isFinite(input.audioBytes) && input.audioBytes >= 0
+    const rawAudioBytes =
+      typeof input.audioBytes === 'number' &&
+      Number.isFinite(input.audioBytes) &&
+      input.audioBytes >= 0
         ? Math.trunc(input.audioBytes)
         : null;
+    const audioBytes = isDuplicatePhysical ? 0 : rawAudioBytes;
+
     const playbackSpeed =
       typeof input.playbackSpeed === 'number' &&
       Number.isFinite(input.playbackSpeed) &&
@@ -272,8 +416,9 @@ export class RemoteDiagnosticsCollector {
         ? round2(input.playbackSpeed)
         : 1.0;
 
-    // RTF = total audio preparation time / generated audio duration (excluded for cache hits)
+    // RTF = total audio preparation time / generated audio duration (excluded for cache hits & duplicate physical refs)
     const rtf =
+      !isDuplicatePhysical &&
       !input.cacheHit &&
       !input.cancelled &&
       !input.stale &&
@@ -283,8 +428,7 @@ export class RemoteDiagnosticsCollector {
         ? round3(totalRequestMs / audioDurationMs)
         : null;
 
-    const effectiveRtf =
-      rtf !== null ? round3(rtf * playbackSpeed) : null;
+    const effectiveRtf = rtf !== null ? round3(rtf * playbackSpeed) : null;
 
     const interFragmentSilenceMs = nonNeg(input.interFragmentSilenceMs);
     const plannedPauseMs = nonNeg(input.plannedPauseMs);
@@ -293,8 +437,15 @@ export class RemoteDiagnosticsCollector {
         ? Math.max(0, round2(interFragmentSilenceMs - (plannedPauseMs ?? 0)))
         : null;
 
-    if (involuntarySilenceMs !== null && involuntarySilenceMs > 0 && !input.cancelled && !input.stale) {
-      this.cumulativeInvoluntaryWaitMs = round2(this.cumulativeInvoluntaryWaitMs + involuntarySilenceMs);
+    if (
+      involuntarySilenceMs !== null &&
+      involuntarySilenceMs > 0 &&
+      !input.cancelled &&
+      !input.stale
+    ) {
+      this.cumulativeInvoluntaryWaitMs = round2(
+        this.cumulativeInvoluntaryWaitMs + involuntarySilenceMs
+      );
       if (this.interruptionDurationsMs.length >= MAX_REMOTE_DIAGNOSTIC_ENTRIES) {
         this.interruptionDurationsMs.shift();
       }
@@ -311,23 +462,23 @@ export class RemoteDiagnosticsCollector {
     }
 
     const entry: RemoteDiagnosticEntry = {
-      id: this.seq,
+      id: entryId,
       providerId: input.providerId,
       providerVersion: input.providerVersion,
       modelName: input.modelName ?? this.activeModelName,
       voiceId: input.voiceId,
       language: input.language,
       textPrepMs: nonNeg(input.textPrepMs),
-      providerInitMs: nonNeg(input.providerInitMs),
-      connectionMs: nonNeg(input.connectionMs),
-      schemaInspectionMs: nonNeg(input.schemaInspectionMs),
+      providerInitMs: isDuplicatePhysical ? 0 : nonNeg(input.providerInitMs),
+      connectionMs: isDuplicatePhysical ? 0 : nonNeg(input.connectionMs),
+      schemaInspectionMs: isDuplicatePhysical ? 0 : nonNeg(input.schemaInspectionMs),
       // Never invent values not exposed separately by Gradio
-      queueWaitMs: nonNeg(input.queueWaitMs),
-      serverSynthesisMs: nonNeg(input.serverSynthesisMs),
+      queueWaitMs: isDuplicatePhysical ? null : nonNeg(input.queueWaitMs),
+      serverSynthesisMs: isDuplicatePhysical ? null : nonNeg(input.serverSynthesisMs),
       totalRequestMs,
       timeToFirstAudioMs: nonNeg(input.timeToFirstAudioMs),
       synthesisMs,
-      downloadMs: nonNeg(input.downloadMs),
+      downloadMs: isDuplicatePhysical ? 0 : nonNeg(input.downloadMs),
       decodeMs: nonNeg(input.decodeMs),
       audioDurationMs,
       audioBytes,
@@ -347,7 +498,7 @@ export class RemoteDiagnosticsCollector {
       connectionReused:
         typeof input.connectionReused === 'boolean' ? input.connectionReused : null,
       schemaReused: typeof input.schemaReused === 'boolean' ? input.schemaReused : null,
-      reconnectCount: Math.max(0, Math.trunc(input.reconnectCount ?? 0)),
+      reconnectCount: isDuplicatePhysical ? 0 : Math.max(0, Math.trunc(input.reconnectCount ?? 0)),
       cacheHit: Boolean(input.cacheHit),
       prefetched: Boolean(input.prefetched),
       prefetchedUsed: Boolean(input.prefetchedUsed),
@@ -356,12 +507,19 @@ export class RemoteDiagnosticsCollector {
       stale: Boolean(input.stale),
       retryCount: Math.max(0, Math.trunc(input.retryCount ?? 0)),
       cancelled: Boolean(input.cancelled),
+      physicalRequestId,
+      logicalFragmentId: input.logicalFragmentId ?? null,
+      promotedPrefetch: Boolean(input.promotedPrefetch),
+      isInitialSessionStart: Boolean(input.isInitialSessionStart),
       errorCode: input.errorCode ?? null,
       recordedAt: new Date().toISOString(),
     };
 
     if (this.entries.length >= MAX_REMOTE_DIAGNOSTIC_ENTRIES) {
-      this.entries.shift();
+      const removed = this.entries.shift();
+      if (removed) {
+        this.duplicatePhysicalEntryIds.delete(removed.id);
+      }
     }
     this.entries.push(entry);
     this.activeVoiceId = input.voiceId;
@@ -370,6 +528,10 @@ export class RemoteDiagnosticsCollector {
 
   public getEntries(): RemoteDiagnosticEntry[] {
     return this.entries.map((e) => ({ ...e }));
+  }
+
+  private getUniquePhysicalEntries(): RemoteDiagnosticEntry[] {
+    return this.entries.filter((e) => !this.duplicatePhysicalEntryIds.has(e.id));
   }
 
   public getRecentErrorCount(windowSize: number = 10): number {
@@ -387,10 +549,9 @@ export class RemoteDiagnosticsCollector {
   public getRollingWindowSummary(
     windowSize: number = RTF_ROLLING_WINDOW_SIZE
   ): RemotePerformanceSummary {
-    const valid = this.entries.filter(isValidGenerationEntry).slice(-windowSize);
-    const rtfValues = valid
-      .map((e) => e.rtf)
-      .filter((v): v is number => v !== null);
+    const uniqueEntries = this.getUniquePhysicalEntries();
+    const valid = uniqueEntries.filter(isValidGenerationEntry).slice(-windowSize);
+    const rtfValues = valid.map((e) => e.rtf).filter((v): v is number => v !== null);
     const effRtfValues = valid
       .map((e) => e.effectiveRtf)
       .filter((v): v is number => v !== null);
@@ -398,12 +559,8 @@ export class RemoteDiagnosticsCollector {
       .filter((e) => !e.cancelled && !e.stale && !e.cacheHit && e.timeToFirstAudioMs !== null)
       .slice(-windowSize)
       .map((e) => e.timeToFirstAudioMs as number);
-    const charValues = valid
-      .map((e) => e.fragmentChars)
-      .filter((v): v is number => v !== null);
-    const durValues = valid
-      .map((e) => e.audioDurationMs)
-      .filter((v): v is number => v !== null);
+    const charValues = valid.map((e) => e.fragmentChars).filter((v): v is number => v !== null);
+    const durValues = valid.map((e) => e.audioDurationMs).filter((v): v is number => v !== null);
     const silenceValues = this.entries
       .filter((e) => !e.cancelled && !e.stale && e.interFragmentSilenceMs !== null)
       .slice(-windowSize)
@@ -418,7 +575,7 @@ export class RemoteDiagnosticsCollector {
       .map((e) => e.involuntarySilenceMs as number);
 
     const cacheHits = this.entries.filter((e) => e.cacheHit).length;
-    const cacheMisses = this.entries.filter(
+    const cacheMisses = uniqueEntries.filter(
       (e) => !e.cacheHit && !e.prefetched && !e.cancelled && !e.stale
     ).length;
     const cacheTotal = cacheHits + cacheMisses;
@@ -453,21 +610,39 @@ export class RemoteDiagnosticsCollector {
   public getBufferSummary(): RemoteBufferSummary {
     const rolling = this.getRollingWindowSummary(RTF_ROLLING_WINDOW_SIZE);
     const cacheHits = this.entries.filter((e) => e.cacheHit).length;
+    const totalPlayable = round2(this.currentFragmentRemainingSec + this.futureReadyAudioSec);
 
     return {
+      autoPreparationEnabled: this.autoPreparationEnabled,
+      startupStrategy: this.startupStrategy,
+      startupBufferTargetSec: this.startupBufferTargetSec,
+      startupBufferReachedSec: this.startupBufferReachedSec,
+      startupAdditionalWaitMs: this.startupAdditionalWaitMs,
+      firstAudioReadyMs: this.firstAudioReadyMs,
+      firstAudiblePlaybackMs: this.firstAudiblePlaybackMs,
+      currentFragmentRemainingSec: this.currentFragmentRemainingSec,
+      futureReadyAudioSec: this.futureReadyAudioSec,
+      totalPlayableBufferSec: totalPlayable > 0 ? totalPlayable : this.currentAvailableBufferSec,
       currentAvailableBufferSec: this.currentAvailableBufferSec,
       minObservedBufferSec: this.minObservedBufferSec,
       maxObservedBufferSec: this.maxObservedBufferSec,
+      physicalSynthesisRequests: this.physicalSynthesisRequests,
+      logicalPlaybackFragments: this.logicalPlaybackFragments,
+      promotedPrefetchCount: this.promotedPrefetchCount,
       bufferUnderrunCount: this.bufferUnderrunCount,
       seamlessTransitionsCount: this.seamlessTransitionsCount,
       cumulativeInvoluntaryWaitMs: this.cumulativeInvoluntaryWaitMs,
       medianInterruptionMs: median(this.interruptionDurationsMs),
       p95InterruptionMs: percentile(this.interruptionDurationsMs, 95),
       prefetchedFragmentsUsed: this.prefetchedFragmentsUsed,
+      prefetchRefillCount: this.prefetchRefillCount,
       prefetchedFragmentsAbandoned: this.prefetchedFragmentsAbandoned,
+      prefetchAbandonedCount: this.prefetchedFragmentsAbandoned,
       requestsAvoidedByCache: cacheHits,
-      totalAudioBytesDownloaded: this.totalAudioBytesDownloaded,
+      totalUniqueAudioBytesDownloaded: this.totalUniqueAudioBytesDownloaded,
+      totalAudioBytesDownloaded: this.totalUniqueAudioBytesDownloaded,
       effectiveRtf: rolling.medianEffectiveRtf ?? rolling.avgEffectiveRtf,
+      cacheHitRatePercent: rolling.cacheHitRatePercent,
       activeAdaptiveMode: this.activeAdaptiveMode,
     };
   }
@@ -484,14 +659,15 @@ export class RemoteDiagnosticsCollector {
     const stats: RemoteProviderVoiceStats[] = [];
     for (const items of groups.values()) {
       const first = items[0];
-      const validGen = items.filter(isValidGenerationEntry).slice(-RTF_ROLLING_WINDOW_SIZE);
+      const uniqueItems = items.filter((e) => !this.duplicatePhysicalEntryIds.has(e.id));
+      const validGen = uniqueItems.filter(isValidGenerationEntry).slice(-RTF_ROLLING_WINDOW_SIZE);
       const nums = (
         arr: RemoteDiagnosticEntry[],
         picker: (e: RemoteDiagnosticEntry) => number | null
       ) => arr.map(picker).filter((v): v is number => v !== null);
 
       const cacheHits = items.filter((e) => e.cacheHit).length;
-      const cacheMisses = items.filter(
+      const cacheMisses = uniqueItems.filter(
         (e) => !e.cacheHit && !e.prefetched && !e.cancelled && !e.stale
       ).length;
       const cacheTotal = cacheHits + cacheMisses;
@@ -506,21 +682,23 @@ export class RemoteDiagnosticsCollector {
         providerId: first.providerId,
         providerVersion: first.providerVersion,
         voiceId: first.voiceId,
-        totalRequests: items.length,
+        totalRequests: uniqueItems.length,
         cacheHits,
         cacheMisses,
         cacheHitRatePercent: cacheTotal > 0 ? round2((cacheHits / cacheTotal) * 100) : null,
-        prefetchSuccesses: items.filter(
+        prefetchSuccesses: uniqueItems.filter(
           (e) => e.prefetched && !e.errorCode && !e.cancelled && !e.stale
         ).length,
-        errorsCount: items.filter((e) => e.errorCode !== null && !e.cancelled && !e.stale).length,
+        errorsCount: uniqueItems.filter(
+          (e) => e.errorCode !== null && !e.cancelled && !e.stale
+        ).length,
         retriesCount: items.reduce((s, e) => s + e.retryCount, 0),
-        reconnectsCount: items.reduce((s, e) => s + e.reconnectCount, 0),
+        reconnectsCount: uniqueItems.reduce((s, e) => s + e.reconnectCount, 0),
         voluntaryCancellations: items.filter((e) => e.cancelled).length,
         avgTextPrepMs: avg(nums(items, (e) => e.textPrepMs)),
-        avgProviderInitMs: avg(nums(items, (e) => e.providerInitMs)),
+        avgProviderInitMs: avg(nums(uniqueItems, (e) => e.providerInitMs)),
         avgConnectionMs: avg(nums(validGen, (e) => e.connectionMs)),
-        avgSchemaInspectionMs: avg(nums(items, (e) => e.schemaInspectionMs)),
+        avgSchemaInspectionMs: avg(nums(uniqueItems, (e) => e.schemaInspectionMs)),
         avgTotalRequestMs: avg(nums(validGen, (e) => e.totalRequestMs)),
         avgTimeToFirstAudioMs: avg(ttfaNonCached),
         medianTimeToFirstAudioMs: median(ttfaNonCached),
@@ -544,24 +722,26 @@ export class RemoteDiagnosticsCollector {
   }
 
   public exportReport(): RemoteDiagnosticReport {
+    const uniqueEntries = this.getUniquePhysicalEntries();
     const cacheHits = this.entries.filter((e) => e.cacheHit).length;
-    const cacheMisses = this.entries.filter(
+    const cacheMisses = uniqueEntries.filter(
       (e) => !e.cacheHit && !e.prefetched && !e.cancelled && !e.stale
     ).length;
     const cacheTotal = cacheHits + cacheMisses;
 
     const totals = {
-      totalRequests: this.entries.length,
+      totalRequests: uniqueEntries.length,
       cacheHits,
       cacheMisses,
       cacheHitRatePercent: cacheTotal > 0 ? round2((cacheHits / cacheTotal) * 100) : null,
-      prefetchSuccesses: this.entries.filter(
+      prefetchSuccesses: uniqueEntries.filter(
         (e) => e.prefetched && !e.errorCode && !e.cancelled && !e.stale
       ).length,
-      errorsCount: this.entries.filter((e) => e.errorCode !== null && !e.cancelled && !e.stale)
-        .length,
+      errorsCount: uniqueEntries.filter(
+        (e) => e.errorCode !== null && !e.cancelled && !e.stale
+      ).length,
       retriesCount: this.entries.reduce((s, e) => s + e.retryCount, 0),
-      reconnectsCount: this.entries.reduce((s, e) => s + e.reconnectCount, 0),
+      reconnectsCount: uniqueEntries.reduce((s, e) => s + e.reconnectCount, 0),
       voluntaryCancellations: this.entries.filter((e) => e.cancelled).length,
       staleResultsIgnored: this.entries.filter((e) => e.stale).length,
     };
@@ -586,7 +766,11 @@ export class RemoteDiagnosticsCollector {
   }
 
   public downloadReportJson(): boolean {
-    if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
+    if (
+      typeof document === 'undefined' ||
+      typeof Blob === 'undefined' ||
+      typeof URL === 'undefined'
+    ) {
       return false;
     }
     try {
@@ -614,17 +798,32 @@ export class RemoteDiagnosticsCollector {
 
   public clear(): void {
     this.entries = [];
+    this.duplicatePhysicalEntryIds.clear();
+    this.seenPhysicalRequestIds.clear();
+    this.seenAudioBytesRequestIds.clear();
     this.lastPlaybackEndAtMs = null;
     this.lastPlannedPauseMs = null;
+    this.startupStrategy = 'fluid';
+    this.startupBufferTargetSec = 0;
+    this.startupBufferReachedSec = null;
+    this.startupAdditionalWaitMs = null;
+    this.firstAudioReadyMs = null;
+    this.firstAudiblePlaybackMs = null;
     this.activeAdaptiveMode = 'fluid';
+    this.currentFragmentRemainingSec = 0;
+    this.futureReadyAudioSec = 0;
     this.currentAvailableBufferSec = 0;
     this.minObservedBufferSec = null;
     this.maxObservedBufferSec = null;
+    this.physicalSynthesisRequests = 0;
+    this.logicalPlaybackFragments = 0;
+    this.promotedPrefetchCount = 0;
+    this.prefetchRefillCount = 0;
     this.bufferUnderrunCount = 0;
     this.seamlessTransitionsCount = 0;
     this.prefetchedFragmentsUsed = 0;
     this.prefetchedFragmentsAbandoned = 0;
-    this.totalAudioBytesDownloaded = 0;
+    this.totalUniqueAudioBytesDownloaded = 0;
     this.cumulativeInvoluntaryWaitMs = 0;
     this.interruptionDurationsMs = [];
   }

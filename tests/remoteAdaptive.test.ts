@@ -253,7 +253,7 @@ test('1. Modes adaptatifs selon le RTF (0.3, 0.7, 0.95, 1.2, 2.0) avec hystéré
   });
   assert.equal(r03.mode, 'fluid');
   assert.ok(r03.targetBufferSec <= 14);
-  assert.equal(r03.prebufferRecommended, false);
+  assert.equal(r03.startupStrategy, 'fluid');
 
   // RTF 0.7 → fluid, normal reserve up to targetBufferSec (20s)
   const r07 = ctrl.evaluate({
@@ -265,9 +265,9 @@ test('1. Modes adaptatifs selon le RTF (0.3, 0.7, 0.95, 1.2, 2.0) avec hystéré
   });
   assert.equal(r07.mode, 'fluid');
   assert.equal(r07.targetBufferSec, 20);
-  assert.equal(r07.prebufferRecommended, false);
+  assert.equal(r07.startupStrategy, 'fluid');
 
-  // RTF 0.95 → cautious, enlarged reserve & longer natural fragment preference
+  // RTF 0.95 → cautious / balanced, enlarged reserve & longer natural fragment preference
   const r095 = ctrl.evaluate({
     validSampleCount: 8,
     medianEffectiveRtf: 0.95,
@@ -278,9 +278,9 @@ test('1. Modes adaptatifs selon le RTF (0.3, 0.7, 0.95, 1.2, 2.0) avec hystéré
   assert.equal(r095.mode, 'cautious');
   assert.ok(r095.targetBufferSec >= 22 && r095.targetBufferSec <= 30);
   assert.equal(r095.preferredFragmentScale, 'longer');
-  assert.equal(r095.prebufferRecommended, false);
+  assert.equal(r095.startupStrategy, 'balanced');
 
-  // RTF 1.2 → prepare, discreet notice + optional bounded pre-buffering
+  // RTF 1.2 → prepare / auto-prepare, autonomous bounded startup wait (never 30s)
   const r12 = ctrl.evaluate({
     validSampleCount: 11,
     medianEffectiveRtf: 1.2,
@@ -290,10 +290,12 @@ test('1. Modes adaptatifs selon le RTF (0.3, 0.7, 0.95, 1.2, 2.0) avec hystéré
   });
   assert.equal(r12.mode, 'prepare');
   assert.equal(r12.targetBufferSec, 30);
-  assert.equal(r12.prebufferRecommended, true);
-  assert.ok(r12.slowConnectionNotice && r12.slowConnectionNotice.length > 0);
+  assert.equal(r12.startupStrategy, 'auto-prepare');
+  assert.ok(r12.startupTargetFragments >= 2);
+  assert.ok(r12.startupTargetSec >= 10 && r12.startupTargetSec <= 15);
+  assert.ok(r12.startupAdditionalWaitMaxMs <= 5000);
 
-  // RTF 2.0 → remains prepare, capped at maxBufferSec (30s)
+  // RTF 2.0 → remains prepare / auto-prepare, capped at maxBufferSec (30s)
   const r20 = ctrl.evaluate({
     validSampleCount: 14,
     medianEffectiveRtf: 2.0,
@@ -303,9 +305,9 @@ test('1. Modes adaptatifs selon le RTF (0.3, 0.7, 0.95, 1.2, 2.0) avec hystéré
   });
   assert.equal(r20.mode, 'prepare');
   assert.equal(r20.targetBufferSec, 30);
-  assert.equal(r20.prebufferRecommended, true);
+  assert.equal(r20.startupStrategy, 'auto-prepare');
 
-  // Unstable network (high stdDev / errors) pushes fresh controller into cautious mode
+  // Unstable network (high stdDev / errors) pushes fresh controller into cautious / balanced mode
   const ctrlUnstable = new RemoteAdaptiveController();
   const unstable = ctrlUnstable.evaluate({
     validSampleCount: 5,
@@ -315,8 +317,8 @@ test('1. Modes adaptatifs selon le RTF (0.3, 0.7, 0.95, 1.2, 2.0) avec hystéré
     observationCount: 6,
   });
   assert.equal(unstable.mode, 'cautious');
+  assert.equal(unstable.startupStrategy, 'balanced');
   assert.equal(unstable.unstableNetwork, true);
-  assert.ok(unstable.slowConnectionNotice !== null);
 });
 
 test('2. Les durées estimées en cours de génération ne sont JAMAIS comptées dans availableBufferSec', async () => {
@@ -478,42 +480,43 @@ test('5. Perte réseau, HTTP 429 et HTTP 503 : poursuit sur la réserve puis sto
     cache: new RemoteAudioCache(),
     player,
     diagnostics: diag,
-    prefetchCount: 2,
+    prefetchCount: 1,
     checkConsent: () => true,
   });
 
-  // Fetch chunk 0 & prefetch chunk 1 while online, then go offline before chunk 2!
-  failMode = 'none';
-  engine.play(
-    {
-      text: 'P0',
-      chunks: ['P0', 'P1', 'P2', 'P3'],
-      voiceId: 'holpdf-fr-lucie',
-      language: 'fr-FR',
-      speed: 1.0,
-      volume: 0.9,
-      sessionId: 1,
-      fragmentId: 'f1',
-      documentId: 'doc-net',
-    },
-    {
-      onError: (err, info) => errors.push({ code: err.code, chunkIndex: info.chunkIndex }),
-    }
-  );
-  await wait(25);
-  // Chunk 0 playing, Chunk 1 already prefetched. Now cut network.
-  failMode = 'offline';
-  player.triggerEnd(); // Advance seamlessly to cached Chunk 1!
-  await wait(25);
-  assert.equal(player.playedResults.length, 2, 'Chunk 1 doit continuer depuis la réserve');
-  assert.equal(errors.length, 0, 'Aucune erreur tant que la réserve est disponible');
+  try {
+    // Fetch chunk 0 & prefetch chunk 1 while online, then go offline before chunk 2!
+    failMode = 'none';
+    engine.play(
+      {
+        text: 'P0',
+        chunks: ['P0', 'P1', 'P2', 'P3'],
+        voiceId: 'holpdf-fr-lucie',
+        language: 'fr-FR',
+        speed: 1.0,
+        volume: 0.9,
+        sessionId: 1,
+        fragmentId: 'f1',
+        documentId: 'doc-net',
+      },
+      {
+        onError: (err, info) => errors.push({ code: err.code, chunkIndex: info.chunkIndex }),
+      }
+    );
+    await wait(25);
+    // Chunk 0 playing, Chunk 1 already prefetched. Now cut network.
+    failMode = 'offline';
+    player.triggerEnd(); // Advance seamlessly to cached Chunk 1!
+    await wait(25);
+    assert.equal(player.playedResults.length, 2, 'Chunk 1 doit continuer depuis la réserve');
+    assert.equal(errors.length, 0, 'Aucune erreur tant que la réserve est disponible');
 
-  // Exhaust reserve → hits offline error strictly at chunk 2 (no skipped fragment!)
-  player.triggerEnd();
-  await wait(25);
-  assert.equal(errors.length, 1);
-  assert.equal(errors[0].code, 'network-offline');
-  assert.equal(errors[0].chunkIndex, 2);
+    // Exhaust reserve → hits offline error strictly at chunk 2 (no skipped fragment!)
+    player.triggerEnd();
+    await wait(25);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].code, 'network-offline');
+    assert.equal(errors[0].chunkIndex, 2);
 
   // Verify HTTP 429 & 503 surface exact error codes without skipping
   failMode = '429';
@@ -551,9 +554,11 @@ test('5. Perte réseau, HTTP 429 et HTTP 503 : poursuit sur la réserve puis sto
       onError: (err, info) => errors.push({ code: err.code, chunkIndex: info.chunkIndex }),
     }
   );
-  await wait(25);
-  assert.equal(errors[2].code, 'provider-unavailable');
-  engine.dispose();
+    await wait(25);
+    assert.equal(errors[2].code, 'provider-unavailable');
+  } finally {
+    engine.dispose();
+  }
 });
 
 test('6. Pause/reprise répétées, navigation rapide, changement de document, changement de voix et révocation de consentement', async () => {
@@ -760,10 +765,10 @@ test('7. Lecture simulée de 30 minutes (180 fragments × 10s) : zéro répétit
   assert.equal(getMaxConcurrent(), 1);
   assert.equal(player.maxOverlap, 1);
 
-  // Verify JSON report v1.3.2 contains all required Phase 4.4.2 bufferSummary fields
+  // Verify JSON report v1.3.3 contains all required bufferSummary fields
   assert.equal(REMOTE_DIAGNOSTIC_FILENAME, `HolPdf_Audio_Diagnostic_v${APP_VERSION}.json`);
   const report = diag.exportReport();
-  assert.equal(report.holpdfVersion, '1.3.2');
+  assert.equal(report.holpdfVersion, APP_VERSION);
   assert.ok(report.bufferSummary);
   assert.equal(typeof report.bufferSummary.currentAvailableBufferSec, 'number');
   assert.ok(report.bufferSummary.minObservedBufferSec !== null);

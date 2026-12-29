@@ -26,6 +26,11 @@ import {
   isRemoteTTSError,
   mapRemoteErrorToTTSErrorCode,
 } from './RemoteErrorHandler';
+import {
+  remotePerformanceStore,
+  type RemotePerfBucketKey,
+  type RemotePerformanceStore,
+} from './RemotePerformanceStore';
 import { RemotePrefetchQueue } from './RemotePrefetchQueue';
 import { getRemoteTTSConfig } from './RemoteProviderConfig';
 import { remoteProviderRegistry, type RemoteProviderRegistry } from './RemoteProviderRegistry';
@@ -35,6 +40,7 @@ import type {
   RemoteBufferSnapshot,
   RemotePlaybackStage,
   RemoteProviderDescriptor,
+  RemoteStartupStrategy,
   RemoteSynthesisResult,
 } from './RemoteTypes';
 import type { RemoteTTSProvider } from './providers/RemoteTTSProvider';
@@ -45,11 +51,16 @@ export interface RemoteEngineStatusSnapshot {
   providerId: string | null;
   providerName: string | null;
   adaptiveMode: RemoteAdaptiveMode;
+  startupStrategy: RemoteStartupStrategy;
+  startupBufferTargetSec: number;
+  currentFragmentRemainingSec: number;
+  futureReadyAudioSec: number;
+  totalPlayableBufferSec: number;
   bufferAvailableSec: number;
   targetBufferSec: number;
   isBufferingAhead: boolean;
-  prebufferRecommended: boolean;
-  slowConnectionNotice: string | null;
+  isInitialPreparing: boolean;
+  isWaitingForAudio: boolean;
 }
 
 export interface RemoteEngineOptions {
@@ -57,8 +68,11 @@ export interface RemoteEngineOptions {
   cache?: RemoteAudioCache;
   player?: RemoteAudioPlayerLike;
   diagnostics?: RemoteDiagnosticsCollector;
+  performanceStore?: RemotePerformanceStore;
   prefetchCount?: number;
   bufferConfig?: Partial<RemoteBufferConfig>;
+  /** Override environment bucket key for isolated performance history tests */
+  environmentBucket?: string;
   checkConsent?: (params: {
     userId?: string | null;
     documentId: string;
@@ -68,14 +82,19 @@ export interface RemoteEngineOptions {
 
 const STAGE_MESSAGES: Record<RemotePlaybackStage, string> = {
   idle: '',
-  connecting: 'Connexion au service vocal…',
-  preparing: 'Préparation de la voix…',
-  prefetching: 'Préparation audio en avance…',
+  connecting: 'Préparation de votre lecture…',
+  preparing: 'Préparation de votre lecture…',
+  prefetching: 'Lecture en cours.',
   playing: 'Lecture en cours.',
   paused: 'Lecture en pause.',
   error: 'Service vocal temporairement indisponible.',
   stopped: '',
 };
+
+const MSG_INITIAL_PREPARING = 'Préparation de votre lecture…';
+const MSG_WAITING_NEXT = 'Préparation de la suite…';
+const MSG_PLAYING = 'Lecture en cours.';
+const MSG_PAUSED = 'Lecture en pause.';
 
 function nowMs(): number {
   if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
@@ -92,19 +111,19 @@ function estimateTextDurationSec(text: string, speed: number): number {
 }
 
 /**
- * RemoteEngine implements HolPdf's existing TTSEngine contract using any
- * registered RemoteTTSProvider via RemoteProviderRegistry.
+ * RemoteEngine implements HolPdf's TTSEngine contract with fully autonomous
+ * audio preparation and adaptive lookahead buffering (Phase 4.4.3 / v1.3.3).
  *
- * Phase 4.4.2 guarantees:
+ * Guarantees:
+ * - Users only press Play; zero manual prebuffer decisions or orange warnings.
  * - Zero dependency on Hugging Face, Gradio, or Kokoro specifics.
  * - Zero silent fallback to Web Speech or local model downloads.
  * - Zero network transmission (including prefetch) before explicit consent.
- * - Adaptive buffer controller driven strictly by REAL audio seconds (never in-flight estimates).
+ * - Separates currentFragmentRemainingSec, futureReadyAudioSec, and totalPlayableBufferSec
+ *   so a long active fragment never blocks prefetching the next fragment.
  * - Strictly 1 simultaneous remote synthesis request per player.
- * - Bounded reserve (default: 8s min / 20s target / 30s max, max 4 fragments, configurable memory cap).
- * - Pre-decoding of the next fragment before current fragment finishes without overlapping voices.
- * - Graceful continuation from already-buffered audio on network loss / 429 / 503.
- * - Late-response rejection via monotonically increasing generation IDs.
+ * - Deduplicates physical synthesis metrics via physicalRequestId.
+ * - Isolated per-provider/version/model/voice/environment local timing history.
  */
 export class RemoteEngine implements TTSEngine {
   public readonly type: TTSEngineType = 'remote';
@@ -113,8 +132,10 @@ export class RemoteEngine implements TTSEngine {
   private readonly cache: RemoteAudioCache;
   private readonly player: RemoteAudioPlayerLike;
   private readonly diagnostics: RemoteDiagnosticsCollector;
+  private readonly performanceStore: RemotePerformanceStore;
   private readonly prefetchQueue: RemotePrefetchQueue;
   private readonly adaptiveController: RemoteAdaptiveController;
+  private readonly environmentBucket?: string;
   private readonly customConsentCheck?: RemoteEngineOptions['checkConsent'];
 
   private statusListeners = new Set<(snapshot: RemoteEngineStatusSnapshot) => void>();
@@ -124,11 +145,16 @@ export class RemoteEngine implements TTSEngine {
     providerId: null,
     providerName: null,
     adaptiveMode: 'fluid',
+    startupStrategy: 'fluid',
+    startupBufferTargetSec: 0,
+    currentFragmentRemainingSec: 0,
+    futureReadyAudioSec: 0,
+    totalPlayableBufferSec: 0,
     bufferAvailableSec: 0,
     targetBufferSec: 20,
     isBufferingAhead: false,
-    prebufferRecommended: false,
-    slowConnectionNotice: null,
+    isInitialPreparing: false,
+    isWaitingForAudio: false,
   };
 
   private activeUserId: string | null = null;
@@ -150,15 +176,29 @@ export class RemoteEngine implements TTSEngine {
   private pausedByReserve = false;
   private lastFragmentEndedAtMs: number | null = null;
   private prefetchedKeysInReserve = new Set<string>();
+  private promotedPhysicalIds = new Set<string>();
+  private lastFragmentBytes = 0;
   private lastPrefetchError: ReturnType<typeof createRemoteError> | null = null;
   private unlockRegistrySession: (() => void) | null = null;
   private unsubRegistryStatus: (() => void) | null = null;
+  private unsubQueueAvailable: (() => void) | null = null;
+
+  // Autonomous startup state (Phase 4.4.3)
+  private isInitialPreparing = false;
+  private isWaitingForAudio = false;
+  private isNewSessionStart = true;
+  private sessionStartAtMs = 0;
+  private startupWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  private startupWaitResolve: (() => void) | null = null;
+  private reserveMonitorTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: RemoteEngineOptions = {}) {
     this.registry = options.registry ?? remoteProviderRegistry;
     this.cache = options.cache ?? remoteAudioCache;
     this.player = options.player ?? new RemoteAudioPlayer();
     this.diagnostics = options.diagnostics ?? remoteDiagnostics;
+    this.performanceStore = options.performanceStore ?? remotePerformanceStore;
+    this.environmentBucket = options.environmentBucket;
     this.customConsentCheck = options.checkConsent;
 
     const cfg = getRemoteTTSConfig();
@@ -175,6 +215,9 @@ export class RemoteEngine implements TTSEngine {
       maxMemoryBytes: options.bufferConfig?.maxMemoryBytes ?? cfg.cacheMaxBytes,
     });
 
+    this.performanceStore.setRetentionMs(normalizedBuffer.statsRetentionMs);
+    this.diagnostics.setAutoPreparationEnabled(normalizedBuffer.autoPreparationEnabled);
+
     this.adaptiveController = new RemoteAdaptiveController(normalizedBuffer);
     this.prefetchQueue = new RemotePrefetchQueue({
       maxPrefetchCount: normalizedBuffer.maxPrefetchFragments,
@@ -190,7 +233,33 @@ export class RemoteEngine implements TTSEngine {
 
     this.unsubRegistryStatus = this.registry.onStatus((message) => {
       if (this.statusSnapshot.stage === 'connecting' || this.statusSnapshot.stage === 'preparing') {
-        this.emitStatus(this.statusSnapshot.stage, message);
+        this.emitStatus(this.statusSnapshot.stage, message || MSG_INITIAL_PREPARING);
+      }
+    });
+
+    // Guarantee autonomous refill resumes whenever the queue becomes idle
+    this.unsubQueueAvailable = this.prefetchQueue.onAvailable(() => {
+      if (
+        this.isDisposed ||
+        this.isPausedState ||
+        !this.activeResult ||
+        !this.currentParams ||
+        !this.activeDocumentId
+      ) {
+        return;
+      }
+      try {
+        const provider = this.registry.resolveActiveProvider();
+        this.pumpAdaptiveBuffer(
+          this.playGeneration,
+          provider,
+          this.currentParams,
+          this.activeUserId,
+          this.activeDocumentId,
+          this.currentChunkIndex
+        );
+      } catch {
+        // Ignore if provider not active
       }
     });
   }
@@ -202,6 +271,8 @@ export class RemoteEngine implements TTSEngine {
   public setBufferConfig(overrides?: Partial<RemoteBufferConfig>): void {
     this.adaptiveController.setConfig(overrides);
     const updated = this.adaptiveController.getConfig();
+    this.performanceStore.setRetentionMs(updated.statsRetentionMs);
+    this.diagnostics.setAutoPreparationEnabled(updated.autoPreparationEnabled);
     this.prefetchQueue.setBufferConfig(updated);
     this.cache.setLimits({ maxBytes: updated.maxMemoryBytes });
     this.refreshStatusBufferMetrics();
@@ -211,11 +282,14 @@ export class RemoteEngine implements TTSEngine {
     const nextUser = context.userId ?? null;
     const nextDoc = context.documentId ?? null;
     if (this.activeUserId !== nextUser || this.activeDocumentId !== nextDoc) {
+      this.clearStartupWait();
+      this.clearReserveMonitor();
       this.abandonUnusedPrefetches();
       this.player.clearPreparedNext?.();
       this.extraPrefetchTexts = [];
       this.pausedByReserve = false;
       this.lastPrefetchError = null;
+      this.isNewSessionStart = true;
       this.prefetchQueue.setContext({ documentId: nextDoc, userId: nextUser });
       this.activeUserId = nextUser;
       this.activeDocumentId = nextDoc;
@@ -278,6 +352,144 @@ export class RemoteEngine implements TTSEngine {
     return this.registry.getActiveDescriptor();
   }
 
+  private clearStartupWait(): void {
+    if (this.startupWaitTimer !== null) {
+      clearTimeout(this.startupWaitTimer);
+      this.startupWaitTimer = null;
+    }
+    if (this.startupWaitResolve) {
+      const resolve = this.startupWaitResolve;
+      this.startupWaitResolve = null;
+      resolve();
+    }
+  }
+
+  private clearReserveMonitor(): void {
+    if (this.reserveMonitorTimer !== null) {
+      clearTimeout(this.reserveMonitorTimer);
+      this.reserveMonitorTimer = null;
+    }
+  }
+
+  /**
+   * Event-driven reserve monitor timer based on the remaining duration of the active fragment.
+   * No high-frequency polling loop; cancels cleanly on pause, stop, end, or dispose.
+   */
+  private scheduleReserveMonitor(myGen: number): void {
+    this.clearReserveMonitor();
+    if (this.isDisposed || this.isPausedState || myGen !== this.playGeneration || !this.activeResult) {
+      return;
+    }
+    const snap = this.computeBufferSnapshot();
+    if (snap.currentFragmentRemainingSec <= 0.25 || !snap.hasMoreToPrefetch) {
+      return;
+    }
+    const nextCheckMs = Math.max(
+      1200,
+      Math.min(6000, Math.round(snap.currentFragmentRemainingSec * 500))
+    );
+    const timer = setTimeout(() => {
+      this.reserveMonitorTimer = null;
+      if (this.isDisposed || this.isPausedState || myGen !== this.playGeneration || !this.activeResult) {
+        return;
+      }
+      if (this.currentParams && this.activeDocumentId) {
+        try {
+          const provider = this.registry.resolveActiveProvider();
+          this.pumpAdaptiveBuffer(
+            myGen,
+            provider,
+            this.currentParams,
+            this.activeUserId,
+            this.activeDocumentId,
+            this.currentChunkIndex
+          );
+        } catch {
+          // Ignore if provider not active
+        }
+      }
+      this.scheduleReserveMonitor(myGen);
+    }, nextCheckMs);
+    if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+      (timer as unknown as { unref: () => void }).unref();
+    }
+    this.reserveMonitorTimer = timer;
+  }
+
+  private getPerfBucket(provider: RemoteTTSProvider, voiceId: string): RemotePerfBucketKey {
+    return {
+      providerId: provider.id,
+      providerVersion: provider.version,
+      modelName: provider.getCapabilities().modelName ?? null,
+      voiceId,
+      environment: this.environmentBucket,
+    };
+  }
+
+  private recordPerfSample(
+    provider: RemoteTTSProvider,
+    result: RemoteSynthesisResult,
+    speed: number
+  ): void {
+    const durSec = result.durationSec;
+    const totalMs = result.totalRequestMs ?? result.generationMs;
+    if (
+      typeof durSec !== 'number' ||
+      !Number.isFinite(durSec) ||
+      durSec <= 0 ||
+      typeof totalMs !== 'number' ||
+      !Number.isFinite(totalMs) ||
+      totalMs < 0
+    ) {
+      return;
+    }
+    const audioDurationMs = durSec * 1000;
+    const rtf = totalMs / audioDurationMs;
+    const safeSpeed = speed > 0 ? speed : 1.0;
+    const effectiveRtf = rtf * safeSpeed;
+    this.performanceStore.record(this.getPerfBucket(provider, result.voiceId), {
+      rtf,
+      effectiveRtf,
+      totalRequestMs: totalMs,
+      audioDurationMs,
+    });
+  }
+
+  private evaluateAdaptiveState(provider?: RemoteTTSProvider | null, voiceId?: string | null) {
+    const rolling = this.diagnostics.getRollingWindowSummary();
+    const recentErrorCount = this.diagnostics.getRecentErrorCount(8);
+
+    let validSampleCount = rolling.validSampleCount;
+    let medianEffectiveRtf = rolling.medianEffectiveRtf;
+    let rtfStdDev = rolling.rtfStdDev;
+
+    // When live samples are still sparse, consult isolated local history for THIS exact provider/model/voice/env
+    const activeProvider = provider ?? this.registry.getActiveProvider();
+    const activeVoice = voiceId ?? this.currentParams?.voiceId ?? this.activeVoiceId;
+    if (activeProvider && activeVoice && validSampleCount < this.adaptiveController.getConfig().minReliableSamples) {
+      const hist = this.performanceStore.getSummary(
+        this.getPerfBucket(activeProvider, activeVoice),
+        {
+          liveMedianEffectiveRtf: rolling.medianEffectiveRtf,
+          liveSampleCount: rolling.validSampleCount,
+        }
+      );
+      if (hist.sampleCount > validSampleCount && hist.medianEffectiveRtf !== null) {
+        validSampleCount = hist.sampleCount;
+        medianEffectiveRtf = hist.medianEffectiveRtf;
+        rtfStdDev = hist.rtfStdDev;
+      }
+    }
+
+    return this.adaptiveController.evaluate({
+      validSampleCount,
+      medianEffectiveRtf,
+      rtfStdDev,
+      recentErrorCount,
+      observationCount: validSampleCount + recentErrorCount,
+    });
+  }
+
   private emitStatus(stage: RemotePlaybackStage, customMessage?: string): void {
     const active = this.registry.getActiveProvider();
     const buf = this.computeBufferSnapshot();
@@ -287,11 +499,16 @@ export class RemoteEngine implements TTSEngine {
       providerId: active?.id ?? this.statusSnapshot.providerId,
       providerName: active?.name ?? this.statusSnapshot.providerName,
       adaptiveMode: buf.adaptiveMode,
+      startupStrategy: buf.startupStrategy,
+      startupBufferTargetSec: buf.startupBufferTargetSec,
+      currentFragmentRemainingSec: buf.currentFragmentRemainingSec,
+      futureReadyAudioSec: buf.futureReadyAudioSec,
+      totalPlayableBufferSec: buf.totalPlayableBufferSec,
       bufferAvailableSec: buf.availableBufferSec,
       targetBufferSec: buf.targetBufferSec,
       isBufferingAhead: buf.isBufferingAhead,
-      prebufferRecommended: buf.prebufferRecommended,
-      slowConnectionNotice: buf.slowConnectionNotice,
+      isInitialPreparing: this.isInitialPreparing,
+      isWaitingForAudio: this.isWaitingForAudio,
     };
     this.statusListeners.forEach((cb) => {
       try {
@@ -396,33 +613,33 @@ export class RemoteEngine implements TTSEngine {
   }
 
   /**
-   * Computes strictly REAL ready audio seconds available ahead (never in-flight estimates).
+   * Computes strictly REAL ready audio seconds, cleanly separating:
+   * - currentFragmentRemainingSec (active playing fragment)
+   * - futureReadyAudioSec (consecutive READY upcoming fragments, never in-flight)
+   * - totalPlayableBufferSec (currentFragmentRemainingSec + futureReadyAudioSec)
    */
   public computeBufferSnapshot(): RemoteBufferSnapshot {
-    const rolling = this.diagnostics.getRollingWindowSummary();
-    const recentErrorCount = this.diagnostics.getRecentErrorCount(8);
-    const evaluation = this.adaptiveController.evaluate({
-      validSampleCount: rolling.validSampleCount,
-      medianEffectiveRtf: rolling.medianEffectiveRtf,
-      rtfStdDev: rolling.rtfStdDev,
-      recentErrorCount,
-      observationCount: rolling.validSampleCount + recentErrorCount,
-    });
+    const evaluation = this.evaluateAdaptiveState();
     const cfg = this.adaptiveController.getConfig();
     const safeSpeed = this.currentSpeed > 0 ? this.currentSpeed : 1.0;
 
     let rawAvailableAudioSec = 0;
-    let availableBufferSec = 0;
+    let currentFragmentRemainingSec = 0;
+    let futureReadyAudioSec = 0;
     let bufferedFragmentCount = 0;
     let hasMoreToPrefetch = false;
 
-    if (this.activeResult && typeof this.activeResult.durationSec === 'number' && this.activeResult.durationSec > 0) {
+    if (
+      this.activeResult &&
+      typeof this.activeResult.durationSec === 'number' &&
+      this.activeResult.durationSec > 0
+    ) {
       const remainingAdjusted =
         typeof this.player.getRemainingDurationSec === 'function'
           ? this.player.getRemainingDurationSec()
           : this.activeResult.durationSec / safeSpeed;
-      availableBufferSec += Math.max(0, remainingAdjusted);
-      rawAvailableAudioSec += Math.max(0, remainingAdjusted * safeSpeed);
+      currentFragmentRemainingSec = Math.max(0, remainingAdjusted);
+      rawAvailableAudioSec += currentFragmentRemainingSec * safeSpeed;
     }
 
     const provider = this.registry.getActiveProvider();
@@ -447,19 +664,29 @@ export class RemoteEngine implements TTSEngine {
         const dur = cached.result.durationSec;
         if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
           rawAvailableAudioSec += dur;
-          availableBufferSec += dur / safeSpeed;
+          futureReadyAudioSec += dur / safeSpeed;
         }
         bufferedFragmentCount += 1;
       }
     }
 
+    const cleanCurrent = Math.round(currentFragmentRemainingSec * 100) / 100;
+    const cleanFuture = Math.round(futureReadyAudioSec * 100) / 100;
+    const totalPlayableBufferSec = Math.round((cleanCurrent + cleanFuture) * 100) / 100;
     const cacheStats = this.cache.getStats();
+    const rolling = this.diagnostics.getRollingWindowSummary();
 
     return {
-      availableBufferSec: Math.round(availableBufferSec * 100) / 100,
+      autoPreparationEnabled: cfg.autoPreparationEnabled,
+      startupStrategy: evaluation.startupStrategy,
+      startupBufferTargetSec: evaluation.startupTargetSec,
+      currentFragmentRemainingSec: cleanCurrent,
+      futureReadyAudioSec: cleanFuture,
+      totalPlayableBufferSec,
+      availableBufferSec: totalPlayableBufferSec,
       rawAvailableAudioSec: Math.round(rawAvailableAudioSec * 100) / 100,
       bufferedFragmentCount,
-      // Kept STRICTLY separate — NEVER added into availableBufferSec
+      // Kept STRICTLY separate — NEVER added into futureReadyAudioSec or totalPlayableBufferSec
       inFlightEstimatedSec: this.prefetchQueue.getInFlightEstimatedSec(),
       targetBufferSec: evaluation.targetBufferSec,
       minBufferSec: cfg.minBufferSec,
@@ -472,9 +699,9 @@ export class RemoteEngine implements TTSEngine {
       rtfStdDev: rolling.rtfStdDev,
       unstableNetwork: evaluation.unstableNetwork,
       isBufferingAhead: this.prefetchQueue.hasActivePrefetch(),
+      isInitialPreparing: this.isInitialPreparing,
+      isWaitingForAudio: this.isWaitingForAudio,
       pausedByReserve: this.pausedByReserve,
-      prebufferRecommended: evaluation.prebufferRecommended,
-      slowConnectionNotice: evaluation.slowConnectionNotice,
       hasMoreToPrefetch,
     };
   }
@@ -514,43 +741,14 @@ export class RemoteEngine implements TTSEngine {
     this.player.prepareFromUserGesture?.();
   }
 
-  /**
-   * Optional bounded pre-buffering (recommended when adaptive mode is 'prepare').
-   * Strictly respects consent, maxBufferSec, maxPrefetchFragments (4), and maxMemoryBytes.
-   */
-  public startPrebuffering(): void {
-    if (this.isDisposed || !this.currentParams || !this.activeDocumentId) return;
-    try {
-      const provider = this.registry.resolveActiveProvider();
-      if (
-        !this.isConsentValid(
-          provider,
-          this.activeUserId,
-          this.activeDocumentId,
-          this.currentParams.remoteConsentGranted
-        )
-      ) {
-        return;
-      }
-      this.pausedByReserve = false;
-      this.pumpAdaptiveBuffer(
-        this.playGeneration,
-        provider,
-        this.currentParams,
-        this.activeUserId,
-        this.activeDocumentId,
-        this.currentChunkIndex
-      );
-    } catch {
-      // Ignore if provider unavailable
-    }
-  }
-
   public play(params: TTSPlayParams, events?: TTSEngineEvents): void {
     if (this.isDisposed) return;
 
     this.playGeneration += 1;
     const myGen = this.playGeneration;
+
+    this.clearStartupWait();
+    this.clearReserveMonitor();
 
     // Stop previous audio playback cleanly (prevents double play / voice overlap on rapid click)
     this.player.stop();
@@ -568,6 +766,11 @@ export class RemoteEngine implements TTSEngine {
     this.pausedByReserve = false;
     this.lastPrefetchError = null;
     this.lastFragmentEndedAtMs = null;
+    this.isInitialPreparing = true;
+    this.isWaitingForAudio = false;
+    this.isNewSessionStart = true;
+    this.sessionStartAtMs = nowMs();
+
     this.currentParams = params;
     this.currentEvents = events;
     this.activeVoiceId = params.voiceId;
@@ -594,6 +797,7 @@ export class RemoteEngine implements TTSEngine {
     );
 
     if (chunks.length === 0) {
+      this.isInitialPreparing = false;
       events?.onEnd?.({
         sessionId: params.sessionId,
         fragmentId: params.fragmentId,
@@ -611,6 +815,7 @@ export class RemoteEngine implements TTSEngine {
       );
       this.diagnostics.setActiveVoice(params.voiceId);
     } catch (err) {
+      this.isInitialPreparing = false;
       this.prefetchQueue.cancelAll('superseded');
       const classified = classifyRemoteError(err, { fallbackCode: 'provider-unavailable' });
       this.emitStatus('error', classified.message);
@@ -620,6 +825,7 @@ export class RemoteEngine implements TTSEngine {
 
     // Strict consent gate BEFORE any connection, synthesis, or prefetch
     if (!this.isConsentValid(provider, userId, documentId, params.remoteConsentGranted)) {
+      this.isInitialPreparing = false;
       this.abandonUnusedPrefetches();
       this.prefetchQueue.cancelAll('superseded');
       const consentError = createRemoteError('consent-required', {
@@ -646,10 +852,136 @@ export class RemoteEngine implements TTSEngine {
           })
         )
       : null;
-    this.prefetchQueue.cancelExcept(targetCacheKey, 'superseded');
+    const adopted = this.prefetchQueue.cancelExcept(targetCacheKey, 'superseded');
+    if (adopted && targetCacheKey) {
+      const physId = this.prefetchQueue.getInFlightPhysicalRequestId(targetCacheKey);
+      if (physId && !this.promotedPhysicalIds.has(physId)) {
+        this.promotedPhysicalIds.add(physId);
+        this.diagnostics.recordPromotedPrefetch(1);
+      }
+    }
 
     this.unlockRegistrySession = this.registry.lockSession();
     void this.playChunkAt(myGen, provider, params, userId, documentId, this.currentChunkIndex);
+  }
+
+  /**
+   * Autonomous startup buffer cushion (Phase 4.4.3).
+   * Runs strictly when starting a new session / navigation / voice change (never on every paragraph).
+   * - 'fluid': starts immediately on fragment 1.
+   * - 'balanced': starts prefetch 2 immediately, optionally waits up to ~2.5s extra.
+   * - 'auto-prepare': starts prefetch 2 immediately, waits until 2 ready fragments OR 10–15s
+   *   OR startupAdditionalWaitMaxMs (default 5s) expires.
+   * Single-fragment documents NEVER wait.
+   */
+  private async maybeRunAutonomousStartupWait(
+    myGen: number,
+    provider: RemoteTTSProvider,
+    params: TTSPlayParams,
+    userId: string | null,
+    documentId: string,
+    chunkIndex: number,
+    firstResult: RemoteSynthesisResult
+  ): Promise<void> {
+    const cfg = this.adaptiveController.getConfig();
+    const evaluation = this.evaluateAdaptiveState(provider, params.voiceId);
+    const firstReadyMs = Math.max(0, nowMs() - this.sessionStartAtMs);
+    const firstDurSec = (firstResult.durationSec ?? 0) / (this.currentSpeed > 0 ? this.currentSpeed : 1.0);
+    const candidates = this.getUpcomingCandidateTexts(chunkIndex);
+
+    this.diagnostics.recordStartupMetrics({
+      strategy: evaluation.startupStrategy,
+      targetSec: evaluation.startupTargetSec,
+      firstAudioReadyMs: firstReadyMs,
+    });
+
+    if (
+      !cfg.autoPreparationEnabled ||
+      candidates.length === 0 ||
+      this.prefetchQueue.getMaxPrefetchCount() <= 0 ||
+      evaluation.startupStrategy === 'fluid' ||
+      evaluation.startupAdditionalWaitMaxMs <= 0
+    ) {
+      this.diagnostics.recordStartupMetrics({
+        reachedSec: firstDurSec,
+        additionalWaitMs: 0,
+      });
+      return;
+    }
+
+    // Check if upcoming audio is already ready in cache
+    const preSnap = this.computeBufferSnapshot();
+    const totalAlreadyReadySec = firstDurSec + preSnap.futureReadyAudioSec;
+    const readyFragmentsTotal = 1 + preSnap.bufferedFragmentCount;
+    if (
+      readyFragmentsTotal >= evaluation.startupTargetFragments ||
+      totalAlreadyReadySec >= evaluation.startupTargetSec
+    ) {
+      this.diagnostics.recordStartupMetrics({
+        reachedSec: totalAlreadyReadySec,
+        additionalWaitMs: 0,
+      });
+      return;
+    }
+
+    // Start preparing fragment 2 immediately, then wait up to startupAdditionalWaitMaxMs
+    const waitStartMs = nowMs();
+    this.isInitialPreparing = true;
+    this.emitStatus('preparing', MSG_INITIAL_PREPARING);
+
+    // Temporarily allow pumpAdaptiveBuffer to run using this firstResult as the baseline
+    this.activeResult = firstResult;
+    this.currentChunkIndex = chunkIndex;
+    this.pumpAdaptiveBuffer(myGen, provider, params, userId, documentId, chunkIndex);
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (this.startupWaitTimer !== null) {
+          clearTimeout(this.startupWaitTimer);
+          this.startupWaitTimer = null;
+        }
+        if (this.startupWaitResolve === done) {
+          this.startupWaitResolve = null;
+        }
+        unsub();
+        resolve();
+      };
+
+      const checkReady = () => {
+        if (this.isDisposed || this.isPausedState || myGen !== this.playGeneration) {
+          done();
+          return;
+        }
+        const snapNow = this.computeBufferSnapshot();
+        const readyFrags = 1 + snapNow.bufferedFragmentCount;
+        const readySec = firstDurSec + snapNow.futureReadyAudioSec;
+        if (
+          readyFrags >= evaluation.startupTargetFragments ||
+          readySec >= evaluation.startupTargetSec ||
+          (!this.prefetchQueue.hasAnyActiveTask() && !snapNow.hasMoreToPrefetch)
+        ) {
+          done();
+        }
+      };
+
+      const unsub = this.prefetchQueue.onAvailable(checkReady);
+      this.startupWaitResolve = done;
+      this.startupWaitTimer = setTimeout(done, evaluation.startupAdditionalWaitMaxMs);
+      // Immediate check in case prefetch resolved synchronously
+      checkReady();
+    });
+
+    if (this.isDisposed || myGen !== this.playGeneration) return;
+
+    const postSnap = this.computeBufferSnapshot();
+    const additionalWaitMs = Math.max(0, nowMs() - waitStartMs);
+    this.diagnostics.recordStartupMetrics({
+      reachedSec: firstDurSec + postSnap.futureReadyAudioSec,
+      additionalWaitMs,
+    });
   }
 
   private async playChunkAt(
@@ -664,6 +996,9 @@ export class RemoteEngine implements TTSEngine {
 
     const chunkText = this.currentChunks[chunkIndex];
     if (!chunkText) {
+      this.clearReserveMonitor();
+      this.isInitialPreparing = false;
+      this.isWaitingForAudio = false;
       this.releaseSessionLock();
       this.emitStatus('idle');
       this.currentEvents?.onEnd?.({
@@ -674,6 +1009,10 @@ export class RemoteEngine implements TTSEngine {
     }
 
     const requestStartMs = nowMs();
+    const isInitialStart = this.isNewSessionStart;
+    this.isNewSessionStart = false;
+    const logicalFragmentId = `${params.sessionId}-${params.fragmentId}-c${chunkIndex}`;
+
     const keyParts = this.makeCacheKeyParts({
       provider,
       userId,
@@ -688,6 +1027,7 @@ export class RemoteEngine implements TTSEngine {
     let result: RemoteSynthesisResult | null = null;
     let cacheHit = false;
     let wasPrefetchedUsed = false;
+    let wasPromotedPrefetch = false;
     let hadUnderrun = false;
     let wasSeamless = false;
 
@@ -704,14 +1044,27 @@ export class RemoteEngine implements TTSEngine {
         wasSeamless = true;
         this.diagnostics.recordSeamlessTransition();
       }
+      if (isInitialStart) {
+        this.diagnostics.recordStartupMetrics({
+          firstAudioReadyMs: Math.max(0, nowMs() - this.sessionStartAtMs),
+        });
+      }
     } else {
       if (this.lastFragmentEndedAtMs !== null) {
         hadUnderrun = true;
+        this.isWaitingForAudio = true;
         this.diagnostics.recordBufferUnderrun();
+        this.emitStatus('preparing', MSG_WAITING_NEXT);
+      } else {
+        this.isInitialPreparing = isInitialStart;
+        this.emitStatus('preparing', isInitialStart ? MSG_INITIAL_PREPARING : MSG_WAITING_NEXT);
       }
-      // If a previous prefetch hit a network/429/503 error and reserve is now empty,
-      // surface a clean recoverable error at the exact interrupted fragment after verifying retry/current failure.
-      this.emitStatus('preparing', 'Préparation de la voix…');
+
+      const existingInFlightPhysId = this.prefetchQueue.getInFlightPhysicalRequestId(cacheKey);
+      if (existingInFlightPhysId) {
+        wasPromotedPrefetch = true;
+      }
+
       try {
         result = await this.prefetchQueue.enqueue({
           cacheKey,
@@ -720,21 +1073,32 @@ export class RemoteEngine implements TTSEngine {
           providerId: provider.id,
           priority: 'current',
           estimatedDurationSec: estimateTextDurationSec(chunkText, this.currentSpeed),
-          run: async (signal) => {
+          onPromoted: (_k, physId) => {
+            wasPromotedPrefetch = true;
+            if (!this.promotedPhysicalIds.has(physId)) {
+              this.promotedPhysicalIds.add(physId);
+              this.diagnostics.recordPromotedPrefetch(1);
+            }
+          },
+          run: async (signal, physId) => {
             // Re-verify consent right before dispatch
             if (!this.isConsentValid(provider, userId, documentId, params.remoteConsentGranted)) {
               throw createRemoteError('consent-required', { providerId: provider.id });
             }
-            return provider.synthesize(
+            const synthRes = await provider.synthesize(
               {
                 text: chunkText,
                 voiceId: params.voiceId,
                 language: params.language || 'fr-FR',
                 speed: provider.getCapabilities().supportsSpeedControl ? this.currentSpeed : 1.0,
-                requestId: `${params.sessionId}-${params.fragmentId}-c${chunkIndex}`,
+                requestId: logicalFragmentId,
               },
               signal
             );
+            return {
+              ...synthRes,
+              physicalRequestId: synthRes.physicalRequestId ?? physId,
+            };
           },
           onPrefetchAbandoned: () => {
             this.diagnostics.recordPrefetchedAbandoned(1);
@@ -750,6 +1114,8 @@ export class RemoteEngine implements TTSEngine {
               language: params.language || 'fr-FR',
               fragmentChars: chunkText.length,
               playbackSpeed: this.currentSpeed,
+              physicalRequestId: result.physicalRequestId ?? null,
+              logicalFragmentId,
               stale: true,
             });
           }
@@ -757,8 +1123,16 @@ export class RemoteEngine implements TTSEngine {
         }
         if (result) {
           this.lastPrefetchError = null;
-          this.diagnostics.recordAudioBytesDownloaded(result.audioData.byteLength);
+          this.lastFragmentBytes = Math.max(this.lastFragmentBytes, result.audioData.byteLength);
+          this.diagnostics.recordAudioBytesDownloaded(
+            result.audioData.byteLength,
+            result.physicalRequestId ?? null
+          );
+          this.recordPerfSample(provider, result, this.currentSpeed);
           this.cache.set(keyParts, result);
+          if (wasPromotedPrefetch || (result.physicalRequestId && this.promotedPhysicalIds.has(result.physicalRequestId))) {
+            wasPromotedPrefetch = true;
+          }
         }
       } catch (err) {
         const errName = (err as { name?: string })?.name;
@@ -772,6 +1146,7 @@ export class RemoteEngine implements TTSEngine {
               language: params.language || 'fr-FR',
               fragmentChars: chunkText.length,
               playbackSpeed: this.currentSpeed,
+              logicalFragmentId,
               cancelled: true,
               stale: myGen !== this.playGeneration,
             });
@@ -779,6 +1154,8 @@ export class RemoteEngine implements TTSEngine {
           return;
         }
         if (this.isDisposed || myGen !== this.playGeneration) return;
+        this.isInitialPreparing = false;
+        this.isWaitingForAudio = false;
         const classified = isRemoteTTSError(err)
           ? err
           : classifyRemoteError(err, { providerId: provider.id });
@@ -790,6 +1167,7 @@ export class RemoteEngine implements TTSEngine {
           language: params.language || 'fr-FR',
           fragmentChars: chunkText.length,
           playbackSpeed: this.currentSpeed,
+          logicalFragmentId,
           errorCode: classified.code,
           bufferUnderrun: hadUnderrun,
           synthesisMs: Math.max(0, nowMs() - requestStartMs),
@@ -803,6 +1181,20 @@ export class RemoteEngine implements TTSEngine {
     }
 
     if (this.isDisposed || myGen !== this.playGeneration || !result) return;
+
+    // Autonomous startup wait on new session start (never blocks paragraph-to-paragraph transitions)
+    if (isInitialStart) {
+      await this.maybeRunAutonomousStartupWait(
+        myGen,
+        provider,
+        params,
+        userId,
+        documentId,
+        chunkIndex,
+        result
+      );
+      if (this.isDisposed || myGen !== this.playGeneration || this.isPausedState) return;
+    }
 
     this.activeResult = result;
     this.currentChunkIndex = chunkIndex;
@@ -818,13 +1210,27 @@ export class RemoteEngine implements TTSEngine {
         {
           onStart: ({ decodeMs, durationSec }) => {
             if (this.isDisposed || myGen !== this.playGeneration) return;
+            this.isInitialPreparing = false;
+            this.isWaitingForAudio = false;
+
             if (!startRecorded) {
               startRecorded = true;
+              this.diagnostics.recordLogicalPlaybackFragment();
+              if (isInitialStart) {
+                this.diagnostics.recordFirstAudiblePlaybackMs(
+                  Math.max(0, nowMs() - this.sessionStartAtMs)
+                );
+              }
               const plannedPauseMs =
                 chunkIndex === 0
                   ? params.plannedPauseBeforeMs ?? this.diagnostics.consumePlannedPauseMs()
                   : null;
               const snap = this.computeBufferSnapshot();
+              this.diagnostics.recordBufferBreakdown(
+                snap.currentFragmentRemainingSec,
+                snap.futureReadyAudioSec,
+                snap.adaptiveMode
+              );
               this.diagnostics.record({
                 providerId: provider.id,
                 providerVersion: provider.version,
@@ -844,7 +1250,7 @@ export class RemoteEngine implements TTSEngine {
                 decodeMs,
                 audioDurationMs: durationSec !== null ? durationSec * 1000 : null,
                 audioBytes: cacheHit ? 0 : result!.audioData.byteLength,
-                bufferAvailableSec: snap.availableBufferSec,
+                bufferAvailableSec: snap.totalPlayableBufferSec,
                 adaptiveMode: snap.adaptiveMode,
                 interFragmentSilenceMs: silenceMs,
                 plannedPauseMs,
@@ -856,12 +1262,16 @@ export class RemoteEngine implements TTSEngine {
                 cacheHit,
                 prefetched: false,
                 prefetchedUsed: wasPrefetchedUsed,
+                promotedPrefetch: wasPromotedPrefetch,
+                isInitialSessionStart: isInitialStart,
+                physicalRequestId: cacheHit ? null : result!.physicalRequestId ?? null,
+                logicalFragmentId,
                 bufferUnderrun: hadUnderrun,
                 seamlessTransition: wasSeamless,
               });
             }
 
-            this.emitStatus('playing', 'Lecture en cours.');
+            this.emitStatus('playing', MSG_PLAYING);
 
             if (!this.hasStartedCurrentFragment) {
               this.hasStartedCurrentFragment = true;
@@ -883,15 +1293,19 @@ export class RemoteEngine implements TTSEngine {
 
             // Trigger adaptive reserve fill & opportunistic next-fragment pre-decoding
             this.pumpAdaptiveBuffer(myGen, provider, params, userId, documentId, chunkIndex);
+            this.scheduleReserveMonitor(myGen);
           },
           onEnd: () => {
             if (this.isDisposed || myGen !== this.playGeneration) return;
+            this.clearReserveMonitor();
             this.lastFragmentEndedAtMs = nowMs();
             this.diagnostics.recordPlaybackEnded(this.lastFragmentEndedAtMs);
             this.activeResult = null;
             if (chunkIndex + 1 < this.currentChunks.length) {
               void this.playChunkAt(myGen, provider, params, userId, documentId, chunkIndex + 1);
             } else {
+              this.isInitialPreparing = false;
+              this.isWaitingForAudio = false;
               this.releaseSessionLock();
               this.emitStatus('idle');
               this.currentEvents?.onEnd?.({
@@ -902,6 +1316,9 @@ export class RemoteEngine implements TTSEngine {
           },
           onError: (playErr) => {
             if (this.isDisposed || myGen !== this.playGeneration) return;
+            this.clearReserveMonitor();
+            this.isInitialPreparing = false;
+            this.isWaitingForAudio = false;
             const classified = isRemoteTTSError(playErr)
               ? playErr
               : classifyRemoteError(playErr, {
@@ -913,6 +1330,7 @@ export class RemoteEngine implements TTSEngine {
               providerVersion: provider.version,
               voiceId: params.voiceId,
               language: params.language || 'fr-FR',
+              logicalFragmentId,
               errorCode: classified.code,
             });
             this.releaseSessionLock();
@@ -923,6 +1341,9 @@ export class RemoteEngine implements TTSEngine {
       );
     } catch (err) {
       if (this.isDisposed || myGen !== this.playGeneration) return;
+      this.clearReserveMonitor();
+      this.isInitialPreparing = false;
+      this.isWaitingForAudio = false;
       const classified = isRemoteTTSError(err)
         ? err
         : classifyRemoteError(err, {
@@ -934,6 +1355,7 @@ export class RemoteEngine implements TTSEngine {
         providerVersion: provider.version,
         voiceId: params.voiceId,
         language: params.language || 'fr-FR',
+        logicalFragmentId,
         errorCode: classified.code,
       });
       this.releaseSessionLock();
@@ -945,9 +1367,9 @@ export class RemoteEngine implements TTSEngine {
   /**
    * Adaptive buffer refill loop:
    * - Pre-decodes the immediately next cached fragment before current finishes.
-   * - Fetches strictly ONE uncached upcoming fragment at a time while real available audio < target.
-   * - Automatically pauses fetching once reserve target, maxBufferSec, fragment cap, or memory cap is reached.
-   * - Resumes progressively as the reserve drains.
+   * - Fetches strictly ONE uncached upcoming fragment at a time while futureReadyAudioSec < target.
+   * - Never lets a long active fragment block fetching the next fragment when futureReadyAudioSec === 0.
+   * - Relies on RemotePrefetchQueue releasing its slot BEFORE calling onPrefetchSuccess.
    */
   private pumpAdaptiveBuffer(
     myGen: number,
@@ -984,8 +1406,11 @@ export class RemoteEngine implements TTSEngine {
     }
 
     // Find first uncached candidate in order (current paragraph -> next paragraph -> next page)
-    let nextTarget: { text: string; keyParts: ReturnType<RemoteEngine['makeCacheKeyParts']>; cacheKey: string } | null =
-      null;
+    let nextTarget: {
+      text: string;
+      keyParts: ReturnType<RemoteEngine['makeCacheKeyParts']>;
+      cacheKey: string;
+    } | null = null;
     for (const txt of candidates) {
       const keyParts = this.makeCacheKeyParts({
         provider,
@@ -1004,21 +1429,25 @@ export class RemoteEngine implements TTSEngine {
     }
 
     const snap = this.computeBufferSnapshot();
-    const rolling = this.diagnostics.getRollingWindowSummary();
-    const evalRes = this.adaptiveController.evaluate({
-      validSampleCount: rolling.validSampleCount,
-      medianEffectiveRtf: rolling.medianEffectiveRtf,
-      rtfStdDev: rolling.rtfStdDev,
-      recentErrorCount: this.diagnostics.getRecentErrorCount(8),
-      observationCount: rolling.validSampleCount + this.diagnostics.getRecentErrorCount(8),
-    });
+    const evalRes = this.evaluateAdaptiveState(provider, params.voiceId);
 
-    this.diagnostics.recordBufferState(snap.availableBufferSec, snap.adaptiveMode);
+    this.diagnostics.recordBufferBreakdown(
+      snap.currentFragmentRemainingSec,
+      snap.futureReadyAudioSec,
+      snap.adaptiveMode
+    );
+
+    const effectiveMemoryUsed =
+      snap.bufferedFragmentCount >= 1 && this.lastFragmentBytes > 0
+        ? snap.memoryUsedBytes + this.lastFragmentBytes
+        : snap.memoryUsedBytes;
 
     const decision = this.adaptiveController.shouldPrefetchMore({
-      availableBufferSec: snap.availableBufferSec,
+      currentFragmentRemainingSec: snap.currentFragmentRemainingSec,
+      futureReadyAudioSec: snap.futureReadyAudioSec,
+      availableBufferSec: snap.totalPlayableBufferSec,
       bufferedFragmentCount: snap.bufferedFragmentCount,
-      memoryUsedBytes: snap.memoryUsedBytes,
+      memoryUsedBytes: effectiveMemoryUsed,
       hasMoreCandidates: Boolean(nextTarget),
       currentlyPausedByReserve: this.pausedByReserve,
       targetBufferSec: evalRes.targetBufferSec,
@@ -1029,17 +1458,19 @@ export class RemoteEngine implements TTSEngine {
 
     if (!decision.shouldFetch || !nextTarget) {
       if (this.player.isPlaying()) {
-        this.emitStatus('playing', 'Lecture en cours.');
+        this.emitStatus('playing', MSG_PLAYING);
       }
       return;
     }
 
-    if (this.prefetchQueue.hasActivePrefetch()) {
+    if (this.prefetchQueue.hasAnyActiveTask()) {
       return;
     }
 
     const target = nextTarget;
-    this.emitStatus('prefetching', 'Préparation audio en avance…');
+    if (this.player.isPlaying()) {
+      this.emitStatus('prefetching', MSG_PLAYING);
+    }
 
     void this.prefetchQueue
       .enqueue({
@@ -1049,11 +1480,17 @@ export class RemoteEngine implements TTSEngine {
         providerId: provider.id,
         priority: 'prefetch',
         estimatedDurationSec: estimateTextDurationSec(target.text, this.currentSpeed),
-        run: async (signal) => {
+        onPromoted: (_k, physId) => {
+          if (!this.promotedPhysicalIds.has(physId)) {
+            this.promotedPhysicalIds.add(physId);
+            this.diagnostics.recordPromotedPrefetch(1);
+          }
+        },
+        run: async (signal, physId) => {
           if (!this.isConsentValid(provider, userId, documentId, params.remoteConsentGranted)) {
             throw createRemoteError('consent-required', { providerId: provider.id });
           }
-          return provider.synthesize(
+          const synthRes = await provider.synthesize(
             {
               text: target.text,
               voiceId: params.voiceId,
@@ -1063,18 +1500,32 @@ export class RemoteEngine implements TTSEngine {
             },
             signal
           );
+          return {
+            ...synthRes,
+            physicalRequestId: synthRes.physicalRequestId ?? physId,
+          };
         },
         onPrefetchAbandoned: () => {
           this.diagnostics.recordPrefetchedAbandoned(1);
         },
-        onPrefetchSuccess: (res) => {
+        onPrefetchSuccess: (res, physId) => {
           if (this.isDisposed || myGen !== this.playGeneration) return;
           this.lastPrefetchError = null;
-          this.diagnostics.recordAudioBytesDownloaded(res.audioData.byteLength);
+          this.lastFragmentBytes = Math.max(this.lastFragmentBytes, res.audioData.byteLength);
+          this.diagnostics.recordAudioBytesDownloaded(res.audioData.byteLength, physId);
+          this.recordPerfSample(provider, res, this.currentSpeed);
+          const evictionsBefore = this.cache.getStats().evictions;
           this.cache.set(target.keyParts, res);
+          const evictedOnInsert = this.cache.getStats().evictions > evictionsBefore;
           this.prefetchedKeysInReserve.add(target.cacheKey);
+          this.diagnostics.recordPrefetchRefill(1);
 
           const afterSnap = this.computeBufferSnapshot();
+          this.diagnostics.recordBufferBreakdown(
+            afterSnap.currentFragmentRemainingSec,
+            afterSnap.futureReadyAudioSec,
+            afterSnap.adaptiveMode
+          );
           this.diagnostics.record({
             providerId: provider.id,
             providerVersion: provider.version,
@@ -1091,13 +1542,14 @@ export class RemoteEngine implements TTSEngine {
             downloadMs: res.downloadMs ?? 0,
             audioDurationMs: res.durationSec !== null ? res.durationSec * 1000 : null,
             audioBytes: res.audioData.byteLength,
-            bufferAvailableSec: afterSnap.availableBufferSec,
+            bufferAvailableSec: afterSnap.totalPlayableBufferSec,
             adaptiveMode: afterSnap.adaptiveMode,
             fragmentChars: res.fragmentChars ?? target.text.length,
             playbackSpeed: this.currentSpeed,
             connectionReused: res.connectionReused ?? null,
             schemaReused: res.schemaReused ?? null,
             reconnectCount: res.reconnectCount ?? 0,
+            physicalRequestId: physId,
             prefetched: true,
           });
 
@@ -1110,12 +1562,25 @@ export class RemoteEngine implements TTSEngine {
           }
 
           if (this.player.isPlaying()) {
-            this.emitStatus('playing', 'Lecture en cours.');
+            this.emitStatus('playing', MSG_PLAYING);
           }
 
-          // Continue adaptive refill until target reserve, fragment cap, or memory cap is reached
+          // Stop chaining if inserting this fragment forced an LRU eviction (memory ceiling reached)
+          if (evictedOnInsert) {
+            this.pausedByReserve = true;
+            return;
+          }
+
+          // Continue autonomous refill chain (slot is ALREADY released before this callback runs!)
           if (!this.isPausedState && myGen === this.playGeneration) {
-            this.pumpAdaptiveBuffer(myGen, provider, params, userId, documentId, this.currentChunkIndex);
+            this.pumpAdaptiveBuffer(
+              myGen,
+              provider,
+              params,
+              userId,
+              documentId,
+              this.currentChunkIndex
+            );
           }
         },
       })
@@ -1139,7 +1604,7 @@ export class RemoteEngine implements TTSEngine {
         });
         // Never interrupt already-playing buffered audio on a prefetch failure!
         if (this.player.isPlaying() && myGen === this.playGeneration) {
-          this.emitStatus('playing', 'Lecture en cours.');
+          this.emitStatus('playing', MSG_PLAYING);
         }
       });
   }
@@ -1167,17 +1632,21 @@ export class RemoteEngine implements TTSEngine {
   public pause(): void {
     if (this.isDisposed || this.isPausedState) return;
     this.isPausedState = true;
+    this.clearStartupWait();
+    this.clearReserveMonitor();
     this.prefetchQueue.setPaused(true);
 
     if (this.player.isPlaying()) {
       this.player.pause();
     } else if (!this.hasStartedCurrentFragment) {
-      // Paused while still generating: cancel active generation cleanly without losing position
+      // Paused while still generating / preparing: cancel cleanly without losing position
+      this.isInitialPreparing = false;
+      this.isWaitingForAudio = false;
       this.playGeneration += 1;
       this.prefetchQueue.cancelAll('user-pause');
       this.releaseSessionLock();
     }
-    this.emitStatus('paused', 'Lecture en pause.');
+    this.emitStatus('paused', MSG_PAUSED);
   }
 
   public resume(): void {
@@ -1188,7 +1657,7 @@ export class RemoteEngine implements TTSEngine {
     if (this.player.isPaused() && this.activeResult) {
       void this.player.resume().then((ok) => {
         if (ok) {
-          this.emitStatus('playing', 'Lecture en cours.');
+          this.emitStatus('playing', MSG_PLAYING);
           if (this.currentParams && this.activeDocumentId) {
             try {
               const provider = this.registry.resolveActiveProvider();
@@ -1200,6 +1669,7 @@ export class RemoteEngine implements TTSEngine {
                 this.activeDocumentId,
                 this.currentChunkIndex
               );
+              this.scheduleReserveMonitor(this.playGeneration);
             } catch {
               // Ignore if provider unavailable
             }
@@ -1225,13 +1695,22 @@ export class RemoteEngine implements TTSEngine {
 
   public stop(reason: CancellationReason = 'user-stop'): void {
     this.playGeneration += 1;
+    this.clearStartupWait();
+    this.clearReserveMonitor();
     this.isPausedState = false;
+    this.isInitialPreparing = false;
+    this.isWaitingForAudio = false;
     this.hasStartedCurrentFragment = false;
     this.activeResult = null;
     this.pausedByReserve = false;
     this.lastPrefetchError = null;
     this.lastFragmentEndedAtMs = null;
-    if (reason === 'navigation' || reason === 'document-change' || reason === 'voice-change' || reason === 'user-stop') {
+    if (
+      reason === 'navigation' ||
+      reason === 'document-change' ||
+      reason === 'voice-change' ||
+      reason === 'user-stop'
+    ) {
       this.abandonUnusedPrefetches();
     }
     this.player.stop();
@@ -1263,6 +1742,8 @@ export class RemoteEngine implements TTSEngine {
     this.isDisposed = true;
     this.unsubRegistryStatus?.();
     this.unsubRegistryStatus = null;
+    this.unsubQueueAvailable?.();
+    this.unsubQueueAvailable = null;
     this.statusListeners.clear();
     this.currentParams = null;
     this.currentEvents = undefined;

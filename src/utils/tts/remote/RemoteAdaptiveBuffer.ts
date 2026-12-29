@@ -1,10 +1,15 @@
-import type { RemoteAdaptiveMode, RemoteBufferConfig } from './RemoteTypes';
+import type {
+  RemoteAdaptiveMode,
+  RemoteBufferConfig,
+  RemoteStartupStrategy,
+} from './RemoteTypes';
 
 /**
- * Default experimental adaptive buffer limits for Phase 4.4.2.
+ * Default experimental adaptive buffer limits for Phase 4.4.3.
  * All durations are expressed in playback-adjusted seconds (real audio duration / playbackSpeed).
  */
 export const DEFAULT_REMOTE_BUFFER_CONFIG: RemoteBufferConfig = {
+  autoPreparationEnabled: true,
   minBufferSec: 8,
   targetBufferSec: 20,
   maxBufferSec: 30,
@@ -13,6 +18,10 @@ export const DEFAULT_REMOTE_BUFFER_CONFIG: RemoteBufferConfig = {
   minReliableSamples: 3,
   hysteresisMargin: 0.08,
   modeCooldownSamples: 2,
+  startupAdditionalWaitMaxMs: 5000,
+  autoPrepareTargetFragments: 2,
+  autoPrepareTargetSec: 12,
+  statsRetentionMs: 7 * 24 * 60 * 60 * 1000,
 };
 
 export interface AdaptiveEvaluationInput {
@@ -27,16 +36,23 @@ export interface AdaptiveEvaluationInput {
 
 export interface AdaptiveEvaluationResult {
   mode: RemoteAdaptiveMode;
+  startupStrategy: RemoteStartupStrategy;
+  startupTargetFragments: number;
+  startupTargetSec: number;
+  startupAdditionalWaitMaxMs: number;
   targetBufferSec: number;
   resumeBufferThresholdSec: number;
   preferredFragmentScale: 'normal' | 'longer';
   unstableNetwork: boolean;
-  prebufferRecommended: boolean;
-  slowConnectionNotice: string | null;
 }
 
 export interface ShouldPrefetchInput {
-  availableBufferSec: number;
+  /** Remaining playback-adjusted seconds of the currently playing fragment */
+  currentFragmentRemainingSec: number;
+  /** Playback-adjusted seconds of consecutive READY upcoming fragments (strictly excludes current & in-flight) */
+  futureReadyAudioSec: number;
+  /** Optional combined playable seconds (defaults to currentFragmentRemainingSec + futureReadyAudioSec) */
+  availableBufferSec?: number;
   bufferedFragmentCount: number;
   memoryUsedBytes: number;
   hasMoreCandidates: boolean;
@@ -48,6 +64,8 @@ export interface ShouldPrefetchInput {
 export function normalizeBufferConfig(
   overrides?: Partial<RemoteBufferConfig>
 ): RemoteBufferConfig {
+  const autoPreparationEnabled =
+    overrides?.autoPreparationEnabled ?? DEFAULT_REMOTE_BUFFER_CONFIG.autoPreparationEnabled;
   const minBufferSec = Math.max(
     1,
     Math.min(60, overrides?.minBufferSec ?? DEFAULT_REMOTE_BUFFER_CONFIG.minBufferSec)
@@ -62,7 +80,10 @@ export function normalizeBufferConfig(
   );
   const maxPrefetchFragments = Math.max(
     0,
-    Math.min(4, Math.trunc(overrides?.maxPrefetchFragments ?? DEFAULT_REMOTE_BUFFER_CONFIG.maxPrefetchFragments))
+    Math.min(
+      4,
+      Math.trunc(overrides?.maxPrefetchFragments ?? DEFAULT_REMOTE_BUFFER_CONFIG.maxPrefetchFragments)
+    )
   );
   const maxMemoryBytes = Math.max(
     64 * 1024,
@@ -70,7 +91,10 @@ export function normalizeBufferConfig(
   );
   const minReliableSamples = Math.max(
     1,
-    Math.min(15, Math.trunc(overrides?.minReliableSamples ?? DEFAULT_REMOTE_BUFFER_CONFIG.minReliableSamples))
+    Math.min(
+      15,
+      Math.trunc(overrides?.minReliableSamples ?? DEFAULT_REMOTE_BUFFER_CONFIG.minReliableSamples)
+    )
   );
   const hysteresisMargin = Math.max(
     0.02,
@@ -78,10 +102,45 @@ export function normalizeBufferConfig(
   );
   const modeCooldownSamples = Math.max(
     0,
-    Math.min(10, Math.trunc(overrides?.modeCooldownSamples ?? DEFAULT_REMOTE_BUFFER_CONFIG.modeCooldownSamples))
+    Math.min(
+      10,
+      Math.trunc(overrides?.modeCooldownSamples ?? DEFAULT_REMOTE_BUFFER_CONFIG.modeCooldownSamples)
+    )
+  );
+  const startupAdditionalWaitMaxMs = Math.max(
+    0,
+    Math.min(
+      10_000,
+      Math.trunc(
+        overrides?.startupAdditionalWaitMaxMs ??
+          DEFAULT_REMOTE_BUFFER_CONFIG.startupAdditionalWaitMaxMs
+      )
+    )
+  );
+  const autoPrepareTargetFragments = Math.max(
+    1,
+    Math.min(
+      4,
+      Math.trunc(
+        overrides?.autoPrepareTargetFragments ??
+          DEFAULT_REMOTE_BUFFER_CONFIG.autoPrepareTargetFragments
+      )
+    )
+  );
+  const autoPrepareTargetSec = Math.max(
+    4,
+    Math.min(
+      maxBufferSec,
+      overrides?.autoPrepareTargetSec ?? DEFAULT_REMOTE_BUFFER_CONFIG.autoPrepareTargetSec
+    )
+  );
+  const statsRetentionMs = Math.max(
+    60_000,
+    Math.trunc(overrides?.statsRetentionMs ?? DEFAULT_REMOTE_BUFFER_CONFIG.statsRetentionMs)
   );
 
   return {
+    autoPreparationEnabled,
     minBufferSec,
     targetBufferSec,
     maxBufferSec,
@@ -90,16 +149,20 @@ export function normalizeBufferConfig(
     minReliableSamples,
     hysteresisMargin,
     modeCooldownSamples,
+    startupAdditionalWaitMaxMs,
+    autoPrepareTargetFragments,
+    autoPrepareTargetSec,
+    statsRetentionMs,
   };
 }
 
 /**
- * Adaptive buffer controller driven by rolling median effective RTF and network stability.
+ * Autonomous adaptive buffer controller driven by rolling median effective RTF and network stability.
  *
- * Implements 3 stabilized modes with minimum sample gating, hysteresis, and cooldown:
- * - 'fluid':   effective RTF durably < 0.8 and stable network → moderate reserve, progressive prep.
- * - 'cautious': effective RTF near 1.0 (0.8..1.05) OR unstable network → enlarged reserve, longer natural fragments.
- * - 'prepare': effective RTF durably > 1.05 → discreet user warning + optional bounded pre-buffering (never full book).
+ * Implements 3 stabilized modes & startup strategies with minimum sample gating, hysteresis, and cooldown:
+ * - 'fluid' / 'fluid':          effective RTF durably < 0.8 and stable → start immediately on 1st fragment.
+ * - 'cautious' / 'balanced':    effective RTF 0.8..1.0 or unstable → bounded startup cushion (max 2.5s extra) + enlarged reserve.
+ * - 'prepare' / 'auto-prepare': effective RTF durably > 1.0 → autonomous prep targeting 2 fragments or 10–15s (max 5s extra, never 30s wait).
  */
 export class RemoteAdaptiveController {
   private config: RemoteBufferConfig;
@@ -137,7 +200,8 @@ export class RemoteAdaptiveController {
     } = input;
 
     const unstableNetwork =
-      recentErrorCount >= 1 || (rtfStdDev !== null && Number.isFinite(rtfStdDev) && rtfStdDev >= 0.25);
+      recentErrorCount >= 1 ||
+      (rtfStdDev !== null && Number.isFinite(rtfStdDev) && rtfStdDev >= 0.25);
 
     const hasReliableSamples = validSampleCount >= this.config.minReliableSamples;
     const canSwitchMode =
@@ -192,11 +256,16 @@ export class RemoteAdaptiveController {
 
     let targetBufferSec = this.config.targetBufferSec;
     let preferredFragmentScale: 'normal' | 'longer' = 'normal';
-    let prebufferRecommended = false;
-    let slowConnectionNotice: string | null = null;
+    let startupStrategy: RemoteStartupStrategy = 'fluid';
+    let startupTargetFragments = 1;
+    let startupTargetSec = 0;
+    let startupAdditionalWaitMaxMs = 0;
 
     if (this.mode === 'fluid') {
-      // Moderate reserve when generation comfortably outpaces playback.
+      startupStrategy = 'fluid';
+      startupTargetFragments = 1;
+      startupTargetSec = 0;
+      startupAdditionalWaitMaxMs = 0;
       targetBufferSec = Math.max(
         this.config.minBufferSec,
         Math.min(this.config.targetBufferSec, this.config.maxBufferSec, 14)
@@ -209,23 +278,24 @@ export class RemoteAdaptiveController {
       }
       preferredFragmentScale = 'normal';
     } else if (this.mode === 'cautious') {
-      // Progressively enlarge the reserve up to maxBufferSec (30s default) when RTF is near 1 or unstable.
+      startupStrategy = 'balanced';
+      startupTargetFragments = Math.min(2, this.config.autoPrepareTargetFragments);
+      startupTargetSec = Math.min(10, this.config.autoPrepareTargetSec);
+      startupAdditionalWaitMaxMs = Math.min(2500, this.config.startupAdditionalWaitMaxMs);
       const base = Math.max(this.config.targetBufferSec, 22);
       const instabilityBoost = unstableNetwork ? 6 : 0;
       const rtfBoost =
         medianEffectiveRtf !== null ? Math.max(0, Math.round((medianEffectiveRtf - 0.8) * 20)) : 0;
       targetBufferSec = Math.min(this.config.maxBufferSec, base + instabilityBoost + rtfBoost);
       preferredFragmentScale = 'longer';
-      if (unstableNetwork) {
-        slowConnectionNotice = 'Connexion vocale instable : préparation renforcée en cours.';
-      }
     } else {
-      // 'prepare' mode: synthesis is durably slower than playback speed.
+      // 'prepare' mode: synthesis is durably slower than playback speed → autonomous prep.
+      startupStrategy = 'auto-prepare';
+      startupTargetFragments = Math.max(2, this.config.autoPrepareTargetFragments);
+      startupTargetSec = Math.max(10, Math.min(15, this.config.autoPrepareTargetSec));
+      startupAdditionalWaitMaxMs = this.config.startupAdditionalWaitMaxMs;
       targetBufferSec = this.config.maxBufferSec;
       preferredFragmentScale = 'longer';
-      prebufferRecommended = true;
-      slowConnectionNotice =
-        'La préparation vocale est plus lente que la lecture. Vous pouvez écouter tout de suite ou préparer quelques extraits d’avance.';
     }
 
     const resumeBufferThresholdSec = Math.max(
@@ -235,23 +305,34 @@ export class RemoteAdaptiveController {
 
     return {
       mode: this.mode,
+      startupStrategy,
+      startupTargetFragments,
+      startupTargetSec: Math.round(startupTargetSec * 100) / 100,
+      startupAdditionalWaitMaxMs,
       targetBufferSec: Math.round(targetBufferSec * 100) / 100,
       resumeBufferThresholdSec: Math.round(resumeBufferThresholdSec * 100) / 100,
       preferredFragmentScale,
       unstableNetwork,
-      prebufferRecommended,
-      slowConnectionNotice,
     };
   }
 
   /**
-   * Decides whether to start or pause lookahead synthesis based strictly on
-   * REAL available audio seconds (never in-flight estimates), fragment cap, and memory cap.
+   * Decides whether to start or pause lookahead synthesis based strictly on:
+   * - Real upcoming audio seconds (`futureReadyAudioSec`) — a long 30s active fragment
+   *   MUST NEVER block prefetching the next fragment when `futureReadyAudioSec === 0`!
+   * - Total playable buffer cap (`currentFragmentRemainingSec + futureReadyAudioSec`),
+   * - Fragment count cap (max 4), and memory cap.
    */
   public shouldPrefetchMore(input: ShouldPrefetchInput): {
     shouldFetch: boolean;
     pausedByReserve: boolean;
-    reason: 'disabled' | 'no-candidates' | 'memory-limit' | 'fragment-limit' | 'reserve-full' | 'ok';
+    reason:
+      | 'disabled'
+      | 'no-candidates'
+      | 'memory-limit'
+      | 'fragment-limit'
+      | 'reserve-full'
+      | 'ok';
   } {
     if (this.config.maxPrefetchFragments <= 0) {
       return { shouldFetch: false, pausedByReserve: false, reason: 'disabled' };
@@ -265,16 +346,32 @@ export class RemoteAdaptiveController {
     if (input.bufferedFragmentCount >= this.config.maxPrefetchFragments) {
       return { shouldFetch: false, pausedByReserve: true, reason: 'fragment-limit' };
     }
-    if (input.availableBufferSec >= this.config.maxBufferSec) {
+
+    const futureSec = Math.max(0, input.futureReadyAudioSec);
+    const totalSec =
+      input.availableBufferSec !== undefined
+        ? Math.max(0, input.availableBufferSec)
+        : Math.max(0, input.currentFragmentRemainingSec) + futureSec;
+
+    // Critical Phase 4.4.3 rule: if there are ZERO seconds of ready future audio,
+    // NEVER let a long active fragment block fetching at least the next fragment.
+    if (futureSec <= 0 || input.bufferedFragmentCount === 0) {
+      return { shouldFetch: true, pausedByReserve: false, reason: 'ok' };
+    }
+
+    // Check against future reserve ceilings as well as total playable reserve
+    if (futureSec >= this.config.maxBufferSec) {
       return { shouldFetch: false, pausedByReserve: true, reason: 'reserve-full' };
     }
+
     if (input.currentlyPausedByReserve) {
-      if (input.availableBufferSec > input.resumeBufferThresholdSec) {
+      if (futureSec > input.resumeBufferThresholdSec && totalSec > input.resumeBufferThresholdSec) {
         return { shouldFetch: false, pausedByReserve: true, reason: 'reserve-full' };
       }
-    } else if (input.availableBufferSec >= input.targetBufferSec) {
+    } else if (futureSec >= input.targetBufferSec) {
       return { shouldFetch: false, pausedByReserve: true, reason: 'reserve-full' };
     }
+
     return { shouldFetch: true, pausedByReserve: false, reason: 'ok' };
   }
 }

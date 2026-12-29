@@ -140,17 +140,15 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
   const [diagnosticsRefreshTick, setDiagnosticsRefreshTick] = useState(0);
   const [diagnosticDownloaded, setDiagnosticDownloaded] = useState(false);
   const [remoteStatusMessage, setRemoteStatusMessage] = useState('');
-  const [remoteBufferingAhead, setRemoteBufferingAhead] = useState(false);
-  const [remoteSlowNotice, setRemoteSlowNotice] = useState<string | null>(null);
-  const [remotePrebufferRecommended, setRemotePrebufferRecommended] = useState(false);
+  const [remoteIsInitialPreparing, setRemoteIsInitialPreparing] = useState(false);
+  const [remoteIsWaitingForAudio, setRemoteIsWaitingForAudio] = useState(false);
 
   useEffect(() => {
     if (!isRemoteTTSEnabled()) return;
     return getMainRemoteEngine().onStatus((snap) => {
       setRemoteStatusMessage(snap.message || '');
-      setRemoteBufferingAhead(Boolean(snap.isBufferingAhead));
-      setRemoteSlowNotice(snap.slowConnectionNotice ?? null);
-      setRemotePrebufferRecommended(Boolean(snap.prebufferRecommended));
+      setRemoteIsInitialPreparing(Boolean(snap.isInitialPreparing));
+      setRemoteIsWaitingForAudio(Boolean(snap.isWaitingForAudio));
     });
   }, []);
 
@@ -465,18 +463,14 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
                 <span className="flex items-center gap-1.5 text-red-400">
                   <span className={`w-2 h-2 rounded-full ${isPlaying ? 'bg-red-500 animate-ping' : 'bg-slate-600'}`} />
                   <span>
-                    {playbackStatus === 'loading' && remoteStatusMessage
+                    {playbackStatus === 'loading' && remoteIsWaitingForAudio
+                      ? 'Préparation de la suite…'
+                      : playbackStatus === 'loading' && (remoteIsInitialPreparing || isSlowVoiceStartup)
+                      ? 'Préparation de votre lecture…'
+                      : playbackStatus === 'loading' && remoteStatusMessage
                       ? remoteStatusMessage
-                      : playbackStatus === 'loading' && isSlowVoiceStartup
-                      ? 'Préparation de la voix…'
                       : playbackStatus === 'paused'
                       ? 'Lecture en pause.'
-                      : playbackStatus === 'playing' && remoteBufferingAhead
-                      ? 'Préparation audio…'
-                      : playbackStatus === 'playing' &&
-                        (remoteStatusMessage === 'Préparation du prochain extrait…' ||
-                          remoteStatusMessage === 'Préparation audio en avance…')
-                      ? 'Préparation audio…'
                       : `Paragraphe ${currentParagraphIndex + 1} sur ${pageContent.paragraphs.length}`}
                   </span>
                 </span>
@@ -536,30 +530,7 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
             </div>
           </div>
 
-          {/* Discreet slow connection / bounded pre-buffering notice (only when adaptive mode requests it) */}
-          {!playbackError && isRemoteTTSEnabled() && remoteSlowNotice && (
-            <div
-              role="status"
-              className="p-2.5 rounded-xl bg-amber-950/50 border border-amber-500/35 text-[11px] flex flex-wrap items-center justify-between gap-2 text-amber-100"
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <Loader2
-                  size={13}
-                  className={`text-amber-300 flex-shrink-0 ${remoteBufferingAhead ? 'animate-spin' : ''}`}
-                />
-                <span className="leading-snug">{remoteSlowNotice}</span>
-              </div>
-              {remotePrebufferRecommended && (
-                <button
-                  type="button"
-                  onClick={() => getMainRemoteEngine().startPrebuffering()}
-                  className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-semibold cursor-pointer transition-colors flex-shrink-0"
-                >
-                  Préparer d’avance
-                </button>
-              )}
-            </div>
-          )}
+          {/* Autonomous preparation runs silently in the background; no manual prebuffer controls */}
 
           {/* Discrete synthesis interruption / voice unavailability notice */}
           {playbackError && (
@@ -656,26 +627,34 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
               <span className="text-[9px] font-bold mt-0.5">Préc</span>
             </button>
 
-            {/* Big Play/Pause Button with Red Neon Halo */}
-            <button
-              onClick={togglePlayPause}
-              className="w-16 h-16 rounded-full bg-gradient-to-tr from-red-600 via-rose-600 to-red-500 flex items-center justify-center text-white shadow-[0_0_30px_rgba(239,68,68,0.5)] active:scale-95 transition-transform border border-red-400/40 cursor-pointer"
-              aria-label={
-                playbackStatus === 'loading'
-                  ? 'Chargement audio, appuyer pour mettre en pause'
-                  : isPlaying
-                  ? 'Mettre en pause'
-                  : 'Lire'
-              }
-            >
-              {playbackStatus === 'loading' ? (
-                <Loader2 size={24} className="animate-spin" />
-              ) : isPlaying ? (
-                <Pause size={28} fill="currentColor" />
-              ) : (
-                <Play size={28} fill="currentColor" className="ml-1" />
+            {/* Big Play/Pause Button with Red Neon Halo & subtle preparing ring */}
+            <div className="relative flex items-center justify-center">
+              {playbackStatus === 'loading' && (remoteIsInitialPreparing || remoteIsWaitingForAudio || isSlowVoiceStartup) && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -inset-1.5 rounded-full border-2 border-rose-400/60 animate-ping opacity-40"
+                />
               )}
-            </button>
+              <button
+                onClick={togglePlayPause}
+                className="relative w-16 h-16 rounded-full bg-gradient-to-tr from-red-600 via-rose-600 to-red-500 flex items-center justify-center text-white shadow-[0_0_30px_rgba(239,68,68,0.5)] active:scale-95 transition-transform border border-red-400/40 cursor-pointer"
+                aria-label={
+                  playbackStatus === 'loading'
+                    ? 'Préparation audio, appuyer pour mettre en pause'
+                    : isPlaying
+                    ? 'Mettre en pause'
+                    : 'Lire'
+                }
+              >
+                {playbackStatus === 'loading' ? (
+                  <Loader2 size={24} className="animate-spin" />
+                ) : isPlaying ? (
+                  <Pause size={28} fill="currentColor" />
+                ) : (
+                  <Play size={28} fill="currentColor" className="ml-1" />
+                )}
+              </button>
+            </div>
 
             <button
               onClick={handleForward10}
