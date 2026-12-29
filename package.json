@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "1.3.0",
+  "version": "1.3.1",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -20,7 +20,8 @@
     "test:continuity": "tsx --test tests/playbackContinuity.test.ts",
     "test:voices": "tsx --test tests/smartVoice.test.ts",
     "test:neural": "tsx --test tests/neuralVoice.test.ts",
-    "test:remote": "tsx --test tests/remoteTTS.test.ts"
+    "test:remote": "tsx --test tests/remoteTTS.test.ts",
+    "test:remote-perf": "tsx --test tests/remotePerformance.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.32.0",

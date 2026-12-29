@@ -247,15 +247,18 @@ export class RemoteEngine implements TTSEngine {
     this.player.setVolume(this.currentVolume);
   }
 
+  public prepareAudioFromUserGesture(): void {
+    this.player.prepareFromUserGesture?.();
+  }
+
   public play(params: TTSPlayParams, events?: TTSEngineEvents): void {
     if (this.isDisposed) return;
 
     this.playGeneration += 1;
     const myGen = this.playGeneration;
 
-    // Stop any previous audio and pending synthesis cleanly (prevents double play on rapid click)
+    // Stop previous audio playback cleanly (prevents double play on rapid click)
     this.player.stop();
-    this.prefetchQueue.cancelAll('superseded');
     this.releaseSessionLock();
 
     this.isPausedState = false;
@@ -292,8 +295,14 @@ export class RemoteEngine implements TTSEngine {
     let provider: RemoteTTSProvider;
     try {
       provider = this.registry.resolveActiveProvider();
-      this.diagnostics.setActiveProvider(provider.id, provider.version);
+      this.diagnostics.setActiveProvider(
+        provider.id,
+        provider.version,
+        provider.getCapabilities().modelName ?? null
+      );
+      this.diagnostics.setActiveVoice(params.voiceId);
     } catch (err) {
+      this.prefetchQueue.cancelAll('superseded');
       const classified = classifyRemoteError(err, { fallbackCode: 'provider-unavailable' });
       this.emitStatus('error', classified.message);
       this.emitError(classified, params, this.currentChunkIndex, events);
@@ -302,6 +311,7 @@ export class RemoteEngine implements TTSEngine {
 
     // Strict consent gate BEFORE any connection, synthesis, or prefetch
     if (!this.isConsentValid(provider, userId, documentId, params.remoteConsentGranted)) {
+      this.prefetchQueue.cancelAll('superseded');
       const consentError = createRemoteError('consent-required', {
         providerId: provider.id,
         recoverable: true,
@@ -310,6 +320,23 @@ export class RemoteEngine implements TTSEngine {
       this.emitError(consentError, params, this.currentChunkIndex, events);
       return;
     }
+
+    // Keep an already in-flight prefetch if it matches the exact fragment we are about to play!
+    const targetChunkText = this.currentChunks[this.currentChunkIndex];
+    const targetCacheKey = targetChunkText
+      ? buildRemoteCacheKey(
+          this.makeCacheKeyParts({
+            provider,
+            userId,
+            documentId,
+            voiceId: params.voiceId,
+            language: params.language || 'fr-FR',
+            text: targetChunkText,
+            speed: this.currentSpeed,
+          })
+        )
+      : null;
+    this.prefetchQueue.cancelExcept(targetCacheKey, 'superseded');
 
     this.unlockRegistrySession = this.registry.lockSession();
     void this.playChunkAt(myGen, provider, params, userId, documentId, this.currentChunkIndex);
@@ -381,32 +408,57 @@ export class RemoteEngine implements TTSEngine {
             );
           },
         });
-        if (!this.isDisposed && myGen === this.playGeneration && result) {
+        if (this.isDisposed || myGen !== this.playGeneration) {
+          if (result) {
+            this.diagnostics.record({
+              providerId: provider.id,
+              providerVersion: provider.version,
+              modelName: provider.getCapabilities().modelName ?? null,
+              voiceId: params.voiceId,
+              language: params.language || 'fr-FR',
+              fragmentChars: chunkText.length,
+              playbackSpeed: this.currentSpeed,
+              stale: true,
+            });
+          }
+          return;
+        }
+        if (result) {
           this.cache.set(keyParts, result);
         }
       } catch (err) {
-        if (this.isDisposed || myGen !== this.playGeneration) return;
         const errName = (err as { name?: string })?.name;
         if (errName === 'AbortError') {
-          this.diagnostics.record({
-            providerId: provider.id,
-            providerVersion: provider.version,
-            voiceId: params.voiceId,
-            language: params.language || 'fr-FR',
-            cancelled: true,
-          });
+          if (!this.isDisposed) {
+            this.diagnostics.record({
+              providerId: provider.id,
+              providerVersion: provider.version,
+              modelName: provider.getCapabilities().modelName ?? null,
+              voiceId: params.voiceId,
+              language: params.language || 'fr-FR',
+              fragmentChars: chunkText.length,
+              playbackSpeed: this.currentSpeed,
+              cancelled: true,
+              stale: myGen !== this.playGeneration,
+            });
+          }
           return;
         }
+        if (this.isDisposed || myGen !== this.playGeneration) return;
         const classified = isRemoteTTSError(err)
           ? err
           : classifyRemoteError(err, { providerId: provider.id });
         this.diagnostics.record({
           providerId: provider.id,
           providerVersion: provider.version,
+          modelName: provider.getCapabilities().modelName ?? null,
           voiceId: params.voiceId,
           language: params.language || 'fr-FR',
+          fragmentChars: chunkText.length,
+          playbackSpeed: this.currentSpeed,
           errorCode: classified.code,
           synthesisMs: Math.max(0, nowMs() - requestStartMs),
+          totalRequestMs: Math.max(0, nowMs() - requestStartMs),
         });
         this.releaseSessionLock();
         this.emitStatus('error', classified.message);
@@ -432,18 +484,35 @@ export class RemoteEngine implements TTSEngine {
             if (this.isDisposed || myGen !== this.playGeneration) return;
             if (!startRecorded) {
               startRecorded = true;
+              const plannedPauseMs =
+                chunkIndex === 0
+                  ? params.plannedPauseBeforeMs ?? this.diagnostics.consumePlannedPauseMs()
+                  : null;
               this.diagnostics.record({
                 providerId: provider.id,
                 providerVersion: provider.version,
+                modelName: provider.getCapabilities().modelName ?? null,
                 voiceId: result!.voiceId,
                 language: params.language || 'fr-FR',
-                connectionMs: result!.connectionMs ?? 0,
+                textPrepMs: chunkIndex === 0 ? params.prepDurationMs ?? null : 0,
+                providerInitMs: cacheHit ? 0 : result!.providerInitMs ?? null,
+                connectionMs: cacheHit ? 0 : result!.connectionMs ?? 0,
+                schemaInspectionMs: cacheHit ? 0 : result!.schemaInspectionMs ?? null,
+                queueWaitMs: cacheHit ? null : result!.queueWaitMs ?? null,
+                serverSynthesisMs: cacheHit ? null : result!.serverSynthesisMs ?? null,
+                totalRequestMs: cacheHit ? 0 : result!.totalRequestMs ?? result!.generationMs,
                 timeToFirstAudioMs: Math.max(0, nowMs() - requestStartMs),
                 synthesisMs: cacheHit ? 0 : result!.generationMs,
                 downloadMs: cacheHit ? 0 : result!.downloadMs ?? 0,
                 decodeMs,
                 audioDurationMs: durationSec !== null ? durationSec * 1000 : null,
                 interFragmentSilenceMs: silenceMs,
+                plannedPauseMs,
+                fragmentChars: result!.fragmentChars ?? chunkText.length,
+                playbackSpeed: this.currentSpeed,
+                connectionReused: cacheHit ? null : result!.connectionReused ?? null,
+                schemaReused: cacheHit ? null : result!.schemaReused ?? null,
+                reconnectCount: cacheHit ? 0 : result!.reconnectCount ?? 0,
                 cacheHit,
                 prefetched: false,
               });
@@ -591,12 +660,23 @@ export class RemoteEngine implements TTSEngine {
           this.diagnostics.record({
             providerId: provider.id,
             providerVersion: provider.version,
+            modelName: provider.getCapabilities().modelName ?? null,
             voiceId: res.voiceId,
             language: params.language || 'fr-FR',
+            providerInitMs: res.providerInitMs ?? null,
             connectionMs: res.connectionMs ?? 0,
+            schemaInspectionMs: res.schemaInspectionMs ?? null,
+            queueWaitMs: res.queueWaitMs ?? null,
+            serverSynthesisMs: res.serverSynthesisMs ?? null,
+            totalRequestMs: res.totalRequestMs ?? res.generationMs,
             synthesisMs: res.generationMs,
             downloadMs: res.downloadMs ?? 0,
             audioDurationMs: res.durationSec !== null ? res.durationSec * 1000 : null,
+            fragmentChars: res.fragmentChars ?? nextText.length,
+            playbackSpeed: this.currentSpeed,
+            connectionReused: res.connectionReused ?? null,
+            schemaReused: res.schemaReused ?? null,
+            reconnectCount: res.reconnectCount ?? 0,
             prefetched: true,
           });
           if (this.player.isPlaying()) {

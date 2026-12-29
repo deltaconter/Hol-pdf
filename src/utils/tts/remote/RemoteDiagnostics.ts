@@ -1,15 +1,28 @@
+import { APP_VERSION } from '../../../config';
 import type {
   RemoteDiagnosticEntry,
   RemoteDiagnosticReport,
+  RemotePerformanceSummary,
   RemoteProviderVoiceStats,
+  RemoteRtfClassification,
   RemoteTTSErrorCode,
 } from './RemoteTypes';
 
 const MAX_REMOTE_DIAGNOSTIC_ENTRIES = 200;
-export const REMOTE_DIAGNOSTIC_FILENAME = 'Holpdf_Remote_TTS_Diagnostic.json';
+export const RTF_ROLLING_WINDOW_SIZE = 30;
+export const REMOTE_DIAGNOSTIC_FILENAME = `HolPdf_Audio_Diagnostic_v${APP_VERSION}.json`;
 
 function round2(value: number): number {
   return Math.round(value * 100) / 100;
+}
+
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+function nonNeg(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.max(0, round2(value));
 }
 
 function avg(values: number[]): number | null {
@@ -17,22 +30,117 @@ function avg(values: number[]): number | null {
   return round2(values.reduce((sum, v) => sum + v, 0) / values.length);
 }
 
+function avg3(values: number[]): number | null {
+  if (values.length === 0) return null;
+  return round3(values.reduce((sum, v) => sum + v, 0) / values.length);
+}
+
+function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 0) {
+    return round3((sorted[mid - 1] + sorted[mid]) / 2);
+  }
+  return round3(sorted[mid]);
+}
+
+function percentile(values: number[], pct: number): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = Math.min(sorted.length - 1, Math.max(0, Math.ceil((pct / 100) * sorted.length) - 1));
+  return round3(sorted[rank]);
+}
+
+function stdDev(values: number[]): number | null {
+  if (values.length < 2) return null;
+  const mean = values.reduce((s, v) => s + v, 0) / values.length;
+  const variance = values.reduce((s, v) => s + (v - mean) ** 2, 0) / values.length;
+  return round3(Math.sqrt(variance));
+}
+
+export function classifyRtf(rtf: number | null): RemoteRtfClassification | null {
+  if (rtf === null || !Number.isFinite(rtf) || rtf < 0) return null;
+  if (rtf < 0.5) return 'excellent';
+  if (rtf < 0.8) return 'favorable';
+  if (rtf <= 1.0) return 'fragile';
+  return 'slower-than-realtime';
+}
+
+function detectGenericClientEnvironment(): { platform: string; browserFamily: string } {
+  if (typeof navigator === 'undefined') {
+    return { platform: 'node', browserFamily: 'runtime-node' };
+  }
+  const ua = (navigator.userAgent || '').toLowerCase();
+  let platform = 'autre';
+  if (/android/.test(ua)) platform = 'android';
+  else if (/iphone|ipad|ipod/.test(ua)) platform = 'ios';
+  else if (/windows/.test(ua)) platform = 'windows';
+  else if (/mac os x|macintosh/.test(ua)) platform = 'macos';
+  else if (/linux/.test(ua)) platform = 'linux';
+
+  let browserFamily = 'autre';
+  if (/edg\//.test(ua)) browserFamily = 'edge';
+  else if (/opr\/|opera/.test(ua)) browserFamily = 'opera';
+  else if (/firefox\//.test(ua)) browserFamily = 'firefox';
+  else if (/chrome\//.test(ua) && !/chromium/.test(ua)) browserFamily = 'chrome';
+  else if (/safari\//.test(ua) && !/chrome/.test(ua)) browserFamily = 'safari';
+
+  return { platform, browserFamily };
+}
+
+function isValidGenerationEntry(e: RemoteDiagnosticEntry): boolean {
+  return (
+    !e.cancelled &&
+    !e.stale &&
+    !e.cacheHit &&
+    e.errorCode === null &&
+    e.rtf !== null &&
+    e.audioDurationMs !== null &&
+    e.audioDurationMs > 0
+  );
+}
+
 /**
  * Anonymized remote TTS diagnostics collector.
  *
  * Strictly isolated from Web Speech browser voice metrics.
- * NEVER stores PDF content, text excerpts, document titles, user emails, or secrets.
+ * NEVER stores PDF content, text excerpts, document titles, user emails, tokens, or URLs.
  */
 export class RemoteDiagnosticsCollector {
   private entries: RemoteDiagnosticEntry[] = [];
   private seq = 0;
   private activeProviderId: string | null = null;
   private activeProviderVersion: string | null = null;
+  private activeModelName: string | null = null;
+  private activeVoiceId: string | null = null;
   private lastPlaybackEndAtMs: number | null = null;
+  private lastPlannedPauseMs: number | null = null;
 
-  public setActiveProvider(id: string | null, version: string | null): void {
+  public setActiveProvider(
+    id: string | null,
+    version: string | null,
+    modelName?: string | null
+  ): void {
     this.activeProviderId = id;
     this.activeProviderVersion = version;
+    if (modelName !== undefined) {
+      this.activeModelName = modelName;
+    }
+  }
+
+  public setActiveVoice(voiceId: string | null): void {
+    this.activeVoiceId = voiceId;
+  }
+
+  public recordPlannedPause(pauseMs: number | null): void {
+    this.lastPlannedPauseMs = nonNeg(pauseMs);
+  }
+
+  public consumePlannedPauseMs(): number | null {
+    const val = this.lastPlannedPauseMs;
+    this.lastPlannedPauseMs = null;
+    return val;
   }
 
   public recordPlaybackEnded(atMs?: number): void {
@@ -58,75 +166,112 @@ export class RemoteDiagnosticsCollector {
 
   public resetTimeline(): void {
     this.lastPlaybackEndAtMs = null;
+    this.lastPlannedPauseMs = null;
   }
 
   public record(input: {
     providerId: string;
     providerVersion: string;
+    modelName?: string | null;
     voiceId: string;
     language: string;
+    textPrepMs?: number | null;
+    providerInitMs?: number | null;
     connectionMs?: number | null;
+    schemaInspectionMs?: number | null;
+    queueWaitMs?: number | null;
+    serverSynthesisMs?: number | null;
+    totalRequestMs?: number | null;
     timeToFirstAudioMs?: number | null;
     synthesisMs?: number | null;
     downloadMs?: number | null;
     decodeMs?: number | null;
     audioDurationMs?: number | null;
     interFragmentSilenceMs?: number | null;
+    plannedPauseMs?: number | null;
+    fragmentChars?: number | null;
+    playbackSpeed?: number | null;
+    connectionReused?: boolean | null;
+    schemaReused?: boolean | null;
+    reconnectCount?: number;
     cacheHit?: boolean;
     prefetched?: boolean;
+    stale?: boolean;
     retryCount?: number;
     cancelled?: boolean;
     errorCode?: RemoteTTSErrorCode | null;
   }): RemoteDiagnosticEntry {
     this.seq += 1;
 
-    const synthesisMs =
-      typeof input.synthesisMs === 'number' && Number.isFinite(input.synthesisMs)
-        ? Math.max(0, round2(input.synthesisMs))
-        : null;
-    const audioDurationMs =
-      typeof input.audioDurationMs === 'number' && Number.isFinite(input.audioDurationMs)
-        ? Math.max(0, round2(input.audioDurationMs))
+    const synthesisMs = nonNeg(input.synthesisMs);
+    const totalRequestMs = nonNeg(input.totalRequestMs) ?? synthesisMs;
+    const audioDurationMs = nonNeg(input.audioDurationMs);
+    const playbackSpeed =
+      typeof input.playbackSpeed === 'number' &&
+      Number.isFinite(input.playbackSpeed) &&
+      input.playbackSpeed > 0
+        ? round2(input.playbackSpeed)
+        : 1.0;
+
+    // RTF = total audio preparation time / generated audio duration (excluded for cache hits)
+    const rtf =
+      !input.cacheHit &&
+      !input.cancelled &&
+      !input.stale &&
+      totalRequestMs !== null &&
+      audioDurationMs !== null &&
+      audioDurationMs > 0
+        ? round3(totalRequestMs / audioDurationMs)
         : null;
 
-    const rtf =
-      synthesisMs !== null && audioDurationMs !== null && audioDurationMs > 0
-        ? round2(synthesisMs / audioDurationMs)
+    const effectiveRtf =
+      rtf !== null ? round3(rtf * playbackSpeed) : null;
+
+    const interFragmentSilenceMs = nonNeg(input.interFragmentSilenceMs);
+    const plannedPauseMs = nonNeg(input.plannedPauseMs);
+    const involuntarySilenceMs =
+      interFragmentSilenceMs !== null
+        ? Math.max(0, round2(interFragmentSilenceMs - (plannedPauseMs ?? 0)))
         : null;
 
     const entry: RemoteDiagnosticEntry = {
       id: this.seq,
       providerId: input.providerId,
       providerVersion: input.providerVersion,
+      modelName: input.modelName ?? this.activeModelName,
       voiceId: input.voiceId,
       language: input.language,
-      connectionMs:
-        typeof input.connectionMs === 'number' && Number.isFinite(input.connectionMs)
-          ? Math.max(0, round2(input.connectionMs))
-          : null,
-      timeToFirstAudioMs:
-        typeof input.timeToFirstAudioMs === 'number' &&
-        Number.isFinite(input.timeToFirstAudioMs)
-          ? Math.max(0, round2(input.timeToFirstAudioMs))
-          : null,
+      textPrepMs: nonNeg(input.textPrepMs),
+      providerInitMs: nonNeg(input.providerInitMs),
+      connectionMs: nonNeg(input.connectionMs),
+      schemaInspectionMs: nonNeg(input.schemaInspectionMs),
+      // Never invent values not exposed separately by Gradio
+      queueWaitMs: nonNeg(input.queueWaitMs),
+      serverSynthesisMs: nonNeg(input.serverSynthesisMs),
+      totalRequestMs,
+      timeToFirstAudioMs: nonNeg(input.timeToFirstAudioMs),
       synthesisMs,
-      downloadMs:
-        typeof input.downloadMs === 'number' && Number.isFinite(input.downloadMs)
-          ? Math.max(0, round2(input.downloadMs))
-          : null,
-      decodeMs:
-        typeof input.decodeMs === 'number' && Number.isFinite(input.decodeMs)
-          ? Math.max(0, round2(input.decodeMs))
-          : null,
+      downloadMs: nonNeg(input.downloadMs),
+      decodeMs: nonNeg(input.decodeMs),
       audioDurationMs,
       rtf,
-      interFragmentSilenceMs:
-        typeof input.interFragmentSilenceMs === 'number' &&
-        Number.isFinite(input.interFragmentSilenceMs)
-          ? Math.max(0, round2(input.interFragmentSilenceMs))
+      playbackSpeed,
+      effectiveRtf,
+      rtfClassification: classifyRtf(rtf),
+      interFragmentSilenceMs,
+      plannedPauseMs,
+      involuntarySilenceMs,
+      fragmentChars:
+        typeof input.fragmentChars === 'number' && Number.isFinite(input.fragmentChars)
+          ? Math.max(0, Math.trunc(input.fragmentChars))
           : null,
+      connectionReused:
+        typeof input.connectionReused === 'boolean' ? input.connectionReused : null,
+      schemaReused: typeof input.schemaReused === 'boolean' ? input.schemaReused : null,
+      reconnectCount: Math.max(0, Math.trunc(input.reconnectCount ?? 0)),
       cacheHit: Boolean(input.cacheHit),
       prefetched: Boolean(input.prefetched),
+      stale: Boolean(input.stale),
       retryCount: Math.max(0, Math.trunc(input.retryCount ?? 0)),
       cancelled: Boolean(input.cancelled),
       errorCode: input.errorCode ?? null,
@@ -137,11 +282,78 @@ export class RemoteDiagnosticsCollector {
       this.entries.shift();
     }
     this.entries.push(entry);
+    this.activeVoiceId = input.voiceId;
     return entry;
   }
 
   public getEntries(): RemoteDiagnosticEntry[] {
     return this.entries.map((e) => ({ ...e }));
+  }
+
+  public getRollingWindowSummary(
+    windowSize: number = RTF_ROLLING_WINDOW_SIZE
+  ): RemotePerformanceSummary {
+    const valid = this.entries.filter(isValidGenerationEntry).slice(-windowSize);
+    const rtfValues = valid
+      .map((e) => e.rtf)
+      .filter((v): v is number => v !== null);
+    const effRtfValues = valid
+      .map((e) => e.effectiveRtf)
+      .filter((v): v is number => v !== null);
+    const ttfaValues = this.entries
+      .filter((e) => !e.cancelled && !e.stale && !e.cacheHit && e.timeToFirstAudioMs !== null)
+      .slice(-windowSize)
+      .map((e) => e.timeToFirstAudioMs as number);
+    const charValues = valid
+      .map((e) => e.fragmentChars)
+      .filter((v): v is number => v !== null);
+    const durValues = valid
+      .map((e) => e.audioDurationMs)
+      .filter((v): v is number => v !== null);
+    const silenceValues = this.entries
+      .filter((e) => !e.cancelled && !e.stale && e.interFragmentSilenceMs !== null)
+      .slice(-windowSize)
+      .map((e) => e.interFragmentSilenceMs as number);
+    const plannedValues = this.entries
+      .filter((e) => !e.cancelled && !e.stale && e.plannedPauseMs !== null)
+      .slice(-windowSize)
+      .map((e) => e.plannedPauseMs as number);
+    const involuntaryValues = this.entries
+      .filter((e) => !e.cancelled && !e.stale && e.involuntarySilenceMs !== null)
+      .slice(-windowSize)
+      .map((e) => e.involuntarySilenceMs as number);
+
+    const cacheHits = this.entries.filter((e) => e.cacheHit).length;
+    const cacheMisses = this.entries.filter(
+      (e) => !e.cacheHit && !e.prefetched && !e.cancelled && !e.stale
+    ).length;
+    const cacheTotal = cacheHits + cacheMisses;
+
+    const avgRtf = avg3(rtfValues);
+    const avgEffectiveRtf = avg3(effRtfValues);
+
+    return {
+      windowSize,
+      validSampleCount: valid.length,
+      avgRtf,
+      medianRtf: median(rtfValues),
+      p95Rtf: percentile(rtfValues, 95),
+      rtfStdDev: stdDev(rtfValues),
+      rtfClassification: classifyRtf(avgRtf),
+      avgEffectiveRtf,
+      medianEffectiveRtf: median(effRtfValues),
+      effectiveRtfClassification: classifyRtf(avgEffectiveRtf),
+      medianTimeToFirstAudioMs: median(ttfaValues),
+      p95TimeToFirstAudioMs: percentile(ttfaValues, 95),
+      avgFragmentChars: avg(charValues),
+      medianFragmentChars: median(charValues),
+      maxFragmentChars: charValues.length > 0 ? Math.max(...charValues) : null,
+      avgAudioDurationMs: avg(durValues),
+      avgInterFragmentSilenceMs: avg(silenceValues),
+      avgPlannedPauseMs: avg(plannedValues),
+      avgInvoluntarySilenceMs: avg(involuntaryValues),
+      cacheHitRatePercent: cacheTotal > 0 ? round2((cacheHits / cacheTotal) * 100) : null,
+    };
   }
 
   public getStatsByProviderAndVoice(): RemoteProviderVoiceStats[] {
@@ -156,28 +368,59 @@ export class RemoteDiagnosticsCollector {
     const stats: RemoteProviderVoiceStats[] = [];
     for (const items of groups.values()) {
       const first = items[0];
-      const nums = (picker: (e: RemoteDiagnosticEntry) => number | null) =>
-        items.map(picker).filter((v): v is number => v !== null);
+      const validGen = items.filter(isValidGenerationEntry).slice(-RTF_ROLLING_WINDOW_SIZE);
+      const nums = (
+        arr: RemoteDiagnosticEntry[],
+        picker: (e: RemoteDiagnosticEntry) => number | null
+      ) => arr.map(picker).filter((v): v is number => v !== null);
+
+      const cacheHits = items.filter((e) => e.cacheHit).length;
+      const cacheMisses = items.filter(
+        (e) => !e.cacheHit && !e.prefetched && !e.cancelled && !e.stale
+      ).length;
+      const cacheTotal = cacheHits + cacheMisses;
+      const rtfValues = nums(validGen, (e) => e.rtf);
+      const avgRtf = avg3(rtfValues);
+      const ttfaNonCached = nums(
+        items.filter((e) => !e.cancelled && !e.stale && !e.cacheHit),
+        (e) => e.timeToFirstAudioMs
+      );
 
       stats.push({
         providerId: first.providerId,
         providerVersion: first.providerVersion,
         voiceId: first.voiceId,
         totalRequests: items.length,
-        cacheHits: items.filter((e) => e.cacheHit).length,
-        cacheMisses: items.filter((e) => !e.cacheHit && !e.prefetched).length,
-        prefetchSuccesses: items.filter((e) => e.prefetched && !e.errorCode && !e.cancelled).length,
-        errorsCount: items.filter((e) => e.errorCode !== null && !e.cancelled).length,
+        cacheHits,
+        cacheMisses,
+        cacheHitRatePercent: cacheTotal > 0 ? round2((cacheHits / cacheTotal) * 100) : null,
+        prefetchSuccesses: items.filter(
+          (e) => e.prefetched && !e.errorCode && !e.cancelled && !e.stale
+        ).length,
+        errorsCount: items.filter((e) => e.errorCode !== null && !e.cancelled && !e.stale).length,
         retriesCount: items.reduce((s, e) => s + e.retryCount, 0),
+        reconnectsCount: items.reduce((s, e) => s + e.reconnectCount, 0),
         voluntaryCancellations: items.filter((e) => e.cancelled).length,
-        avgConnectionMs: avg(nums((e) => e.connectionMs)),
-        avgTimeToFirstAudioMs: avg(nums((e) => e.timeToFirstAudioMs)),
-        avgSynthesisMs: avg(nums((e) => e.synthesisMs)),
-        avgDownloadMs: avg(nums((e) => e.downloadMs)),
-        avgDecodeMs: avg(nums((e) => e.decodeMs)),
-        avgAudioDurationMs: avg(nums((e) => e.audioDurationMs)),
-        avgRtf: avg(nums((e) => e.rtf)),
-        avgInterFragmentSilenceMs: avg(nums((e) => e.interFragmentSilenceMs)),
+        avgTextPrepMs: avg(nums(items, (e) => e.textPrepMs)),
+        avgProviderInitMs: avg(nums(items, (e) => e.providerInitMs)),
+        avgConnectionMs: avg(nums(validGen, (e) => e.connectionMs)),
+        avgSchemaInspectionMs: avg(nums(items, (e) => e.schemaInspectionMs)),
+        avgTotalRequestMs: avg(nums(validGen, (e) => e.totalRequestMs)),
+        avgTimeToFirstAudioMs: avg(ttfaNonCached),
+        medianTimeToFirstAudioMs: median(ttfaNonCached),
+        avgSynthesisMs: avg(nums(validGen, (e) => e.synthesisMs)),
+        avgDownloadMs: avg(nums(validGen, (e) => e.downloadMs)),
+        avgDecodeMs: avg(nums(items, (e) => e.decodeMs)),
+        avgAudioDurationMs: avg(nums(validGen, (e) => e.audioDurationMs)),
+        avgFragmentChars: avg(nums(validGen, (e) => e.fragmentChars)),
+        avgRtf,
+        medianRtf: median(rtfValues),
+        p95Rtf: percentile(rtfValues, 95),
+        rtfClassification: classifyRtf(avgRtf),
+        avgEffectiveRtf: avg3(nums(validGen, (e) => e.effectiveRtf)),
+        avgInterFragmentSilenceMs: avg(nums(items, (e) => e.interFragmentSilenceMs)),
+        avgPlannedPauseMs: avg(nums(items, (e) => e.plannedPauseMs)),
+        avgInvoluntarySilenceMs: avg(nums(items, (e) => e.involuntarySilenceMs)),
       });
     }
 
@@ -185,27 +428,43 @@ export class RemoteDiagnosticsCollector {
   }
 
   public exportReport(): RemoteDiagnosticReport {
+    const cacheHits = this.entries.filter((e) => e.cacheHit).length;
+    const cacheMisses = this.entries.filter(
+      (e) => !e.cacheHit && !e.prefetched && !e.cancelled && !e.stale
+    ).length;
+    const cacheTotal = cacheHits + cacheMisses;
+
     const totals = {
       totalRequests: this.entries.length,
-      cacheHits: this.entries.filter((e) => e.cacheHit).length,
-      cacheMisses: this.entries.filter((e) => !e.cacheHit && !e.prefetched).length,
-      prefetchSuccesses: this.entries.filter((e) => e.prefetched && !e.errorCode && !e.cancelled)
+      cacheHits,
+      cacheMisses,
+      cacheHitRatePercent: cacheTotal > 0 ? round2((cacheHits / cacheTotal) * 100) : null,
+      prefetchSuccesses: this.entries.filter(
+        (e) => e.prefetched && !e.errorCode && !e.cancelled && !e.stale
+      ).length,
+      errorsCount: this.entries.filter((e) => e.errorCode !== null && !e.cancelled && !e.stale)
         .length,
-      errorsCount: this.entries.filter((e) => e.errorCode !== null && !e.cancelled).length,
       retriesCount: this.entries.reduce((s, e) => s + e.retryCount, 0),
+      reconnectsCount: this.entries.reduce((s, e) => s + e.reconnectCount, 0),
       voluntaryCancellations: this.entries.filter((e) => e.cancelled).length,
+      staleResultsIgnored: this.entries.filter((e) => e.stale).length,
     };
 
     return {
       format: 'holpdf-remote-tts-diagnostic-v1',
+      holpdfVersion: APP_VERSION,
       generatedAt: new Date().toISOString(),
+      clientEnvironment: detectGenericClientEnvironment(),
       activeProviderId: this.activeProviderId,
       activeProviderVersion: this.activeProviderVersion,
+      activeModelName: this.activeModelName,
+      activeVoiceId: this.activeVoiceId,
       totals,
+      rollingWindow: this.getRollingWindowSummary(RTF_ROLLING_WINDOW_SIZE),
       byProviderAndVoice: this.getStatsByProviderAndVoice(),
       recentEntries: this.getEntries(),
       privacyNote:
-        'Rapport anonymisé : aucun contenu de PDF, aucun extrait, aucun nom de document, aucun identifiant de compte et aucun secret ne sont inclus.',
+        'Rapport anonymisé : aucun contenu de PDF, aucun extrait, aucun nom de document, aucun identifiant de compte, aucune URL temporaire et aucun secret ne sont inclus.',
     };
   }
 
@@ -239,6 +498,7 @@ export class RemoteDiagnosticsCollector {
   public clear(): void {
     this.entries = [];
     this.lastPlaybackEndAtMs = null;
+    this.lastPlannedPauseMs = null;
   }
 }
 
@@ -250,6 +510,7 @@ if (typeof globalThis !== 'undefined') {
       exportReport: () => remoteDiagnostics.exportReport(),
       downloadReportJson: () => remoteDiagnostics.downloadReportJson(),
       getStats: () => remoteDiagnostics.getStatsByProviderAndVoice(),
+      getRollingWindow: () => remoteDiagnostics.getRollingWindowSummary(),
       getEntries: () => remoteDiagnostics.getEntries(),
       clear: () => remoteDiagnostics.clear(),
     };

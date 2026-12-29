@@ -23,6 +23,7 @@ import {
   ParagraphReadingPlan,
   planParagraphForReading,
 } from './reading';
+import { segmentParagraphForRemoteTTS } from './tts/remote/RemoteTextSegmenter';
 
 export type PlaybackStatus =
   | 'idle'
@@ -110,6 +111,7 @@ export class ContinuousPlaybackEngine {
   private lastTransitionPlannedPauseMs: number | null = null;
   private isAdvancing = false;
   private activeUserId: string | null = null;
+  private needsFastStartFragment = true;
 
   constructor(engine?: TTSEngine, options?: { readingConfig?: Partial<NaturalReadingConfig> }) {
     this.engine = engine || new BrowserEngine();
@@ -377,6 +379,16 @@ export class ContinuousPlaybackEngine {
     delayMs: number = 50
   ) {
     this.clearTimers();
+    if (this.engine.type === 'remote' && delayMs <= 50) {
+      // Fast start: dispatch immediately without artificial 50ms delay on remote engines
+      if (
+        expectedSessionId === this.activeSessionId &&
+        (this.status === 'loading' || this.status === 'playing')
+      ) {
+        this.speakCurrent(startFragmentIndex, expectedSessionId);
+      }
+      return;
+    }
     this.startTimer = setTimeout(() => {
       this.startTimer = null;
       if (
@@ -414,10 +426,18 @@ export class ContinuousPlaybackEngine {
     this.currentPage = Math.max(1, Math.min(page, this.totalPages));
     this.currentParagraphIndex = Math.max(0, paragraphIdx);
     this.currentFragmentIndex = 0;
+    this.needsFastStartFragment = true;
 
     this.error = null;
     this.status = 'loading';
     this.notify();
+
+    if (this.engine.type === 'remote') {
+      const maybeRemote = this.engine as TTSEngine & {
+        prepareAudioFromUserGesture?: () => void;
+      };
+      maybeRemote.prepareAudioFromUserGesture?.();
+    }
 
     this.startWatchdog();
     this.scheduleStartCurrent(newSessionId, 0, 50);
@@ -437,6 +457,7 @@ export class ContinuousPlaybackEngine {
     }
 
     this.stopWatchdog();
+    this.needsFastStartFragment = true;
     this.error = null;
     this.status = 'loading';
     this.notify();
@@ -508,6 +529,7 @@ export class ContinuousPlaybackEngine {
     this.currentPage = page;
     this.currentParagraphIndex = Math.max(0, paragraphIdx);
     this.currentFragmentIndex = 0;
+    this.needsFastStartFragment = true;
     this.error = null;
     this.onPageChangedExternal?.(page);
 
@@ -918,6 +940,32 @@ export class ContinuousPlaybackEngine {
     const playbackUnits =
       plan.utterances && plan.utterances.length > 0 ? plan.utterances : plan.segments;
 
+    let remoteChunks: string[] | null = null;
+    let remotePrepEndMs = prepEndMs;
+    if (this.engine.type === 'remote' && this.document) {
+      const useFastStart = this.needsFastStartFragment && this.currentFragmentIndex === 0;
+      this.needsFastStartFragment = false;
+      const remoteFragments = segmentParagraphForRemoteTTS(plan.spokenText, {
+        documentId: this.document.id,
+        pageIndex: Math.max(0, this.currentPage - 1),
+        paragraphIndex: this.currentParagraphIndex,
+        language: activeVoice.language || 'fr-FR',
+        speed: this.speed,
+        useFastStartFirstFragment: useFastStart,
+        alreadyNormalized: true,
+        originalSourceText: plan.originalText,
+      });
+      if (remoteFragments.length > 0) {
+        remoteChunks = remoteFragments.map((f) => f.spokenText);
+      }
+      remotePrepEndMs =
+        typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now();
+    }
+    const finalPrepDurationMs =
+      this.engine.type === 'remote' ? Math.max(0, remotePrepEndMs - prepStartMs) : prepDurationMs;
+
     this.speakRequestedAtMs =
       typeof performance !== 'undefined' && typeof performance.now === 'function'
         ? performance.now()
@@ -953,8 +1001,11 @@ export class ContinuousPlaybackEngine {
     const plannedPauseBeforeMs = this.lastTransitionPlannedPauseMs;
     this.lastTransitionPlannedPauseMs = null;
 
+    const finalChunks = remoteChunks ?? playbackUnits.map((u) => u.spokenText);
+
+    // Avoid blocking fast-start dispatch when current paragraph already has multiple chunks to prefetch!
     const prefetchTexts: string[] = [];
-    if (this.engine.type === 'remote' && this.document) {
+    if (this.engine.type === 'remote' && this.document && finalChunks.length === 1) {
       const nextTarget = this.computeNextAdvanceTarget();
       if (nextTarget) {
         const nextPlan = planParagraphForReading(
@@ -968,12 +1019,20 @@ export class ContinuousPlaybackEngine {
             config: this.readingConfigOverrides,
           }
         );
-        const nextUnits =
-          nextPlan.utterances && nextPlan.utterances.length > 0
-            ? nextPlan.utterances
-            : nextPlan.segments;
-        if (nextUnits[0]?.spokenText) {
-          prefetchTexts.push(nextUnits[0].spokenText);
+        const nextRemoteFragments = nextPlan.spokenText
+          ? segmentParagraphForRemoteTTS(nextPlan.spokenText, {
+              documentId: this.document.id,
+              pageIndex: Math.max(0, nextTarget.targetPage - 1),
+              paragraphIndex: nextTarget.targetParagraphIndex,
+              language: activeVoice.language || 'fr-FR',
+              speed: this.speed,
+              useFastStartFirstFragment: false,
+              alreadyNormalized: true,
+              originalSourceText: nextPlan.originalText,
+            })
+          : [];
+        if (nextRemoteFragments[0]?.spokenText) {
+          prefetchTexts.push(nextRemoteFragments[0].spokenText);
         }
       }
     }
@@ -989,10 +1048,13 @@ export class ContinuousPlaybackEngine {
         sessionId: expectedSessionId,
         fragmentId,
         startChunkIndex: this.currentFragmentIndex,
-        chunks: playbackUnits.map((u) => u.spokenText),
-        chunkPausesMs: playbackUnits.slice(0, -1).map((u) => u.recommendedExtraPauseMs),
+        chunks: finalChunks,
+        chunkPausesMs:
+          remoteChunks !== null
+            ? new Array(Math.max(0, remoteChunks.length - 1)).fill(0)
+            : playbackUnits.slice(0, -1).map((u) => u.recommendedExtraPauseMs),
         naturalReading: resolvedConfig.enabled,
-        prepDurationMs,
+        prepDurationMs: finalPrepDurationMs,
         experimentalNativeQueue: resolvedConfig.experimentalNativeQueue,
         playbackSource: 'main',
         plannedPauseBeforeMs,

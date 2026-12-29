@@ -100,17 +100,41 @@ export interface RemoteSynthesisResult {
   providerId: string;
   /** Provider version */
   providerVersion: string;
-  /** Total synthesis duration measured in milliseconds */
+  /** Total synthesis duration measured in milliseconds (client-observed) */
   generationMs: number;
+  /** Optional provider initialization duration in ms */
+  providerInitMs?: number | null;
   /** Optional connection duration before request dispatch in ms */
   connectionMs?: number | null;
+  /** Optional Gradio schema inspection duration in ms */
+  schemaInspectionMs?: number | null;
+  /** Optional remote queue wait time in ms (null when not exposed by provider) */
+  queueWaitMs?: number | null;
+  /** Optional server-only synthesis time in ms (null when not exposed separately by provider) */
+  serverSynthesisMs?: number | null;
+  /** Optional client-observed remote request round-trip duration in ms */
+  totalRequestMs?: number | null;
   /** Optional audio download duration in ms */
   downloadMs?: number | null;
   /** Optional audio decoding duration in ms */
   decodeMs?: number | null;
+  /** Whether an existing provider client connection was reused */
+  connectionReused?: boolean | null;
+  /** Whether a cached API schema was reused */
+  schemaReused?: boolean | null;
+  /** Number of reconnections performed during this request */
+  reconnectCount?: number;
+  /** Character length of the text sent to the provider */
+  fragmentChars?: number | null;
   /** Speed factor actually baked into the synthesized audio (1.0 when applied client-side) */
   synthesizedSpeed: number;
 }
+
+export type RemoteRtfClassification =
+  | 'excellent'
+  | 'favorable'
+  | 'fragile'
+  | 'slower-than-realtime';
 
 export interface ProviderHealth {
   ok: boolean;
@@ -188,22 +212,62 @@ export interface RemoteDiagnosticEntry {
   id: number;
   providerId: string;
   providerVersion: string;
+  modelName: string | null;
   voiceId: string;
   language: string;
+  textPrepMs: number | null;
+  providerInitMs: number | null;
   connectionMs: number | null;
+  schemaInspectionMs: number | null;
+  queueWaitMs: number | null;
+  serverSynthesisMs: number | null;
+  totalRequestMs: number | null;
   timeToFirstAudioMs: number | null;
   synthesisMs: number | null;
   downloadMs: number | null;
   decodeMs: number | null;
   audioDurationMs: number | null;
   rtf: number | null;
+  playbackSpeed: number | null;
+  effectiveRtf: number | null;
+  rtfClassification: RemoteRtfClassification | null;
   interFragmentSilenceMs: number | null;
+  plannedPauseMs: number | null;
+  involuntarySilenceMs: number | null;
+  fragmentChars: number | null;
+  connectionReused: boolean | null;
+  schemaReused: boolean | null;
+  reconnectCount: number;
   cacheHit: boolean;
   prefetched: boolean;
+  stale: boolean;
   retryCount: number;
   cancelled: boolean;
   errorCode: RemoteTTSErrorCode | null;
   recordedAt: string;
+}
+
+export interface RemotePerformanceSummary {
+  windowSize: number;
+  validSampleCount: number;
+  avgRtf: number | null;
+  medianRtf: number | null;
+  p95Rtf: number | null;
+  rtfStdDev: number | null;
+  rtfClassification: RemoteRtfClassification | null;
+  avgEffectiveRtf: number | null;
+  medianEffectiveRtf: number | null;
+  effectiveRtfClassification: RemoteRtfClassification | null;
+  medianTimeToFirstAudioMs: number | null;
+  p95TimeToFirstAudioMs: number | null;
+  avgFragmentChars: number | null;
+  medianFragmentChars: number | null;
+  maxFragmentChars: number | null;
+  avgAudioDurationMs: number | null;
+  avgInterFragmentSilenceMs: number | null;
+  avgPlannedPauseMs: number | null;
+  avgInvoluntarySilenceMs: number | null;
+  cacheHitRatePercent: number | null;
 }
 
 export interface RemoteProviderVoiceStats {
@@ -213,34 +277,59 @@ export interface RemoteProviderVoiceStats {
   totalRequests: number;
   cacheHits: number;
   cacheMisses: number;
+  cacheHitRatePercent: number | null;
   prefetchSuccesses: number;
   errorsCount: number;
   retriesCount: number;
+  reconnectsCount: number;
   voluntaryCancellations: number;
+  avgTextPrepMs: number | null;
+  avgProviderInitMs: number | null;
   avgConnectionMs: number | null;
+  avgSchemaInspectionMs: number | null;
+  avgTotalRequestMs: number | null;
   avgTimeToFirstAudioMs: number | null;
+  medianTimeToFirstAudioMs: number | null;
   avgSynthesisMs: number | null;
   avgDownloadMs: number | null;
   avgDecodeMs: number | null;
   avgAudioDurationMs: number | null;
+  avgFragmentChars: number | null;
   avgRtf: number | null;
+  medianRtf: number | null;
+  p95Rtf: number | null;
+  rtfClassification: RemoteRtfClassification | null;
+  avgEffectiveRtf: number | null;
   avgInterFragmentSilenceMs: number | null;
+  avgPlannedPauseMs: number | null;
+  avgInvoluntarySilenceMs: number | null;
 }
 
 export interface RemoteDiagnosticReport {
   format: 'holpdf-remote-tts-diagnostic-v1';
+  holpdfVersion: string;
   generatedAt: string;
+  clientEnvironment: {
+    platform: string;
+    browserFamily: string;
+  };
   activeProviderId: string | null;
   activeProviderVersion: string | null;
+  activeModelName: string | null;
+  activeVoiceId: string | null;
   totals: {
     totalRequests: number;
     cacheHits: number;
     cacheMisses: number;
+    cacheHitRatePercent: number | null;
     prefetchSuccesses: number;
     errorsCount: number;
     retriesCount: number;
+    reconnectsCount: number;
     voluntaryCancellations: number;
+    staleResultsIgnored: number;
   };
+  rollingWindow: RemotePerformanceSummary;
   byProviderAndVoice: RemoteProviderVoiceStats[];
   recentEntries: RemoteDiagnosticEntry[];
   privacyNote: string;

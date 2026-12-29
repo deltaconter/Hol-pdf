@@ -409,6 +409,10 @@ export class GradioKokoroProvider implements RemoteTTSProvider {
     this.activeRequests += 1;
     const totalStart = nowMs();
     let connectionMs = 0;
+    let schemaInspectionMs: number | null = 0;
+    let connectionReused = true;
+    let schemaReused = true;
+    let reconnectsThisRequest = 0;
 
     try {
       let retriedOnce = false;
@@ -418,9 +422,13 @@ export class GradioKokoroProvider implements RemoteTTSProvider {
         try {
           const conn = await this.connection.connect(signal);
           connectionMs += conn.connectionMs;
+          connectionReused = connectionReused && conn.connectionReused;
 
           if (!this.parsedEndpoint) {
             const schema = await this.connection.getSchema(signal);
+            const schemaMetrics = this.connection.getLastSchemaMetrics();
+            schemaInspectionMs = schemaMetrics.schemaInspectionMs;
+            schemaReused = schemaMetrics.schemaReused;
             this.parsedEndpoint = this.inspectEndpoint(schema);
           }
 
@@ -463,7 +471,8 @@ export class GradioKokoroProvider implements RemoteTTSProvider {
               (err.code === 'provider-unavailable')
             ) {
               retriedOnce = true;
-              this.connection.resetConnection();
+              reconnectsThisRequest += 1;
+              this.connection.resetConnection(true);
               this.parsedEndpoint = null;
               continue;
             }
@@ -472,7 +481,8 @@ export class GradioKokoroProvider implements RemoteTTSProvider {
           const classified = classifyRemoteError(err, { providerId: this.id });
           if (!retriedOnce && classified.code === 'provider-unavailable') {
             retriedOnce = true;
-            this.connection.resetConnection();
+            reconnectsThisRequest += 1;
+            this.connection.resetConnection(true);
             this.parsedEndpoint = null;
             continue;
           }
@@ -521,6 +531,12 @@ export class GradioKokoroProvider implements RemoteTTSProvider {
           ? Math.max(0.5, Math.min(2.0, request.speed))
           : 1.0;
 
+      const totalRequestMs = roundMs(nowMs() - totalStart);
+      const providerInitMs =
+        !connectionReused || !schemaReused
+          ? roundMs(connectionMs + (schemaInspectionMs ?? 0))
+          : 0;
+
       return {
         audioData: bytes,
         format: detected.format,
@@ -530,10 +546,20 @@ export class GradioKokoroProvider implements RemoteTTSProvider {
         voiceId: mapping.holpdfVoiceId,
         providerId: this.id,
         providerVersion: this.version,
-        generationMs: roundMs(nowMs() - totalStart),
+        generationMs: totalRequestMs,
+        providerInitMs,
         connectionMs: roundMs(connectionMs),
+        schemaInspectionMs,
+        // Gradio does not expose queue wait or pure server inference separately
+        queueWaitMs: null,
+        serverSynthesisMs: null,
+        totalRequestMs,
         downloadMs,
         decodeMs: null,
+        connectionReused,
+        schemaReused,
+        reconnectCount: reconnectsThisRequest,
+        fragmentChars: cleanText.length,
         synthesizedSpeed,
       };
     } finally {

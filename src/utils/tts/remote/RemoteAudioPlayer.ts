@@ -20,6 +20,7 @@ export interface RemoteAudioPlayerLike {
   setVolume(volume: number): void;
   isPlaying(): boolean;
   isPaused(): boolean;
+  prepareFromUserGesture?(): void;
   dispose(): void;
 }
 
@@ -234,6 +235,24 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
 
   public isPaused(): boolean {
     return this.paused;
+  }
+
+  public prepareFromUserGesture(): void {
+    // Safely prime HTMLAudioElement autoplay permission synchronously from a user tap
+    // without starting audible playback or reporting a fake 'playing' state.
+    if (typeof Audio === 'undefined') return;
+    try {
+      const primer = new Audio();
+      primer.preload = 'none';
+      primer.muted = true;
+      const maybePromise = primer.play();
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        void maybePromise.catch(() => {});
+      }
+      primer.pause();
+    } catch {
+      // Ignore browser gesture unlock errors
+    }
   }
 
   public dispose(): void {

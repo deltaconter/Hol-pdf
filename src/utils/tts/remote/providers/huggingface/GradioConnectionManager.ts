@@ -119,6 +119,9 @@ export class GradioConnectionManager {
   private connectPromise: Promise<GradioClientLike> | null = null;
   private disposed = false;
   private lastConnectionMs: number | null = null;
+  private lastSchemaInspectionMs: number | null = null;
+  private lastSchemaReused = false;
+  private reconnectCount = 0;
   private connectionGeneration = 0;
 
   constructor(options: GradioConnectionOptions) {
@@ -137,6 +140,18 @@ export class GradioConnectionManager {
     return this.lastConnectionMs;
   }
 
+  public getLastSchemaMetrics(): {
+    schemaInspectionMs: number | null;
+    schemaReused: boolean;
+    reconnectCount: number;
+  } {
+    return {
+      schemaInspectionMs: this.lastSchemaInspectionMs,
+      schemaReused: this.lastSchemaReused,
+      reconnectCount: this.reconnectCount,
+    };
+  }
+
   public isConnected(): boolean {
     return this.client !== null && !this.disposed;
   }
@@ -145,7 +160,9 @@ export class GradioConnectionManager {
     return this.cachedSchema;
   }
 
-  public async connect(signal?: AbortSignal): Promise<{ client: GradioClientLike; connectionMs: number }> {
+  public async connect(
+    signal?: AbortSignal
+  ): Promise<{ client: GradioClientLike; connectionMs: number; connectionReused: boolean }> {
     if (this.disposed) {
       throw createRemoteError('provider-unavailable', {
         providerId: this.providerId,
@@ -158,7 +175,7 @@ export class GradioConnectionManager {
     }
 
     if (this.client) {
-      return { client: this.client, connectionMs: 0 };
+      return { client: this.client, connectionMs: 0, connectionReused: true };
     }
 
     const startMs =
@@ -215,7 +232,7 @@ export class GradioConnectionManager {
           ? performance.now()
           : Date.now();
       this.lastConnectionMs = Math.max(0, Math.round((endMs - startMs) * 100) / 100);
-      return { client, connectionMs: this.lastConnectionMs };
+      return { client, connectionMs: this.lastConnectionMs, connectionReused: false };
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') {
         throw err;
@@ -228,8 +245,16 @@ export class GradioConnectionManager {
   }
 
   public async getSchema(signal?: AbortSignal): Promise<GradioApiSchema> {
-    if (this.cachedSchema) return this.cachedSchema;
+    if (this.cachedSchema) {
+      this.lastSchemaInspectionMs = 0;
+      this.lastSchemaReused = true;
+      return this.cachedSchema;
+    }
     const { client } = await this.connect(signal);
+    const schemaStartMs =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
     try {
       const schema = await withTimeoutAndAbort(
         client.view_api({ all_endpoints: true }),
@@ -237,6 +262,15 @@ export class GradioConnectionManager {
         this.providerId,
         signal
       );
+      const schemaEndMs =
+        typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now();
+      this.lastSchemaInspectionMs = Math.max(
+        0,
+        Math.round((schemaEndMs - schemaStartMs) * 100) / 100
+      );
+      this.lastSchemaReused = false;
       this.cachedSchema = schema;
       return schema;
     } catch (err) {
@@ -253,8 +287,11 @@ export class GradioConnectionManager {
   /**
    * Resets the current connection so a single controlled reconnect can be attempted.
    */
-  public resetConnection(): void {
+  public resetConnection(isReconnect: boolean = true): void {
     this.connectionGeneration += 1;
+    if (isReconnect && !this.disposed) {
+      this.reconnectCount += 1;
+    }
     const prev = this.client;
     this.client = null;
     this.cachedSchema = null;
@@ -270,6 +307,6 @@ export class GradioConnectionManager {
 
   public dispose(): void {
     this.disposed = true;
-    this.resetConnection();
+    this.resetConnection(false);
   }
 }

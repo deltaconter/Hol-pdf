@@ -24,6 +24,8 @@ import {
   MessageSquare,
   AlertCircle,
   Loader2,
+  Download,
+  Check,
 } from 'lucide-react';
 import {
   continuousPlayback,
@@ -41,6 +43,7 @@ import {
   getMainRemoteEngine,
   grantRemoteTTSConsent,
   isRemoteTTSEnabled,
+  remoteDiagnostics,
 } from '../utils/tts/remote';
 import { getProfileStorageUserId } from '../utils/profileStorage';
 import { DocumentItem, VoiceOption, AppScreen } from '../types';
@@ -135,6 +138,7 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
   const [showSoundscapeModal, setShowSoundscapeModal] = useState(false);
   const [soundscapeType, setSoundscapeType] = useState<SoundscapeType>(soundscapeEngine.getCurrentType());
   const [diagnosticsRefreshTick, setDiagnosticsRefreshTick] = useState(0);
+  const [diagnosticDownloaded, setDiagnosticDownloaded] = useState(false);
   const [remoteStatusMessage, setRemoteStatusMessage] = useState('');
 
   useEffect(() => {
@@ -719,6 +723,34 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
                 className="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-red-500"
               />
             </div>
+
+            {/* Discreet audio diagnostic export (always usable during playback, loading, or error) */}
+            {isRemoteTTSEnabled() && (
+              <div className="flex justify-end pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ok = remoteDiagnostics.downloadReportJson();
+                    if (ok) {
+                      setDiagnosticDownloaded(true);
+                      setTimeout(() => setDiagnosticDownloaded(false), 2400);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-slate-400 hover:text-slate-200 hover:bg-[#0e1322] border border-transparent hover:border-slate-800 transition-colors cursor-pointer"
+                >
+                  {diagnosticDownloaded ? (
+                    <Check size={12} className="text-emerald-400" />
+                  ) : (
+                    <Download size={12} />
+                  )}
+                  <span>
+                    {diagnosticDownloaded
+                      ? 'Diagnostic téléchargé'
+                      : 'Télécharger le diagnostic audio'}
+                  </span>
+                </button>
+              </div>
+            )}
 
             {/* AdSense Native Banner: Audio player compact (automatically hidden for Premium) */}
             <AdSenseBanner slot="audio-player" format="compact" className="my-1" />

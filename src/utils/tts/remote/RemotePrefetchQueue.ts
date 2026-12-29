@@ -224,6 +224,37 @@ export class RemotePrefetchQueue {
     }
   }
 
+  /**
+   * Cancels all queued and in-flight requests EXCEPT the one matching `keepCacheKey`,
+   * allowing a paragraph transition to adopt an already-running prefetch without wasting a request.
+   */
+  public cancelExcept(keepCacheKey: string | null, _reason: string = 'cancel'): void {
+    const keep: QueuedTask[] = [];
+    for (const task of this.pendingQueue) {
+      if (keepCacheKey && task.descriptor.cacheKey === keepCacheKey) {
+        task.descriptor.priority = 'current';
+        keep.push(task);
+      } else {
+        this.inFlightByKey.delete(task.descriptor.cacheKey);
+        task.controller.abort();
+        const err = new Error('Synthèse annulée.');
+        err.name = 'AbortError';
+        task.reject(err);
+      }
+    }
+    this.pendingQueue = keep;
+
+    if (
+      this.activeTask &&
+      (!keepCacheKey || this.activeTask.descriptor.cacheKey !== keepCacheKey)
+    ) {
+      this.inFlightByKey.delete(this.activeTask.descriptor.cacheKey);
+      this.activeTask.controller.abort();
+    } else if (this.activeTask && keepCacheKey && this.activeTask.descriptor.cacheKey === keepCacheKey) {
+      this.activeTask.descriptor.priority = 'current';
+    }
+  }
+
   public cancelAll(_reason: string = 'cancel'): void {
     for (const task of this.pendingQueue) {
       this.inFlightByKey.delete(task.descriptor.cacheKey);

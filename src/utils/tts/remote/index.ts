@@ -7,6 +7,7 @@ export * from './RemoteAudioCache';
 export * from './RemotePrefetchQueue';
 export * from './RemoteDiagnostics';
 export * from './RemoteAudioPlayer';
+export * from './RemoteTextSegmenter';
 export * from './RemoteEngine';
 export * from './providers/RemoteTTSProvider';
 export * from './providers/huggingface/GradioKokoroProvider';
