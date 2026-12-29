@@ -177,6 +177,8 @@ export class RemoteEngine implements TTSEngine {
   private lastFragmentEndedAtMs: number | null = null;
   private prefetchedKeysInReserve = new Set<string>();
   private promotedPhysicalIds = new Set<string>();
+  private failedPrefetchKeys = new Set<string>();
+  private prefetchHaltedByQuota = false;
   private lastFragmentBytes = 0;
   private lastPrefetchError: ReturnType<typeof createRemoteError> | null = null;
   private unlockRegistrySession: (() => void) | null = null;
@@ -184,12 +186,14 @@ export class RemoteEngine implements TTSEngine {
   private unsubQueueAvailable: (() => void) | null = null;
 
   // Autonomous startup state (Phase 4.4.3)
+  private activeSessionKey: string | null = null;
   private isInitialPreparing = false;
   private isWaitingForAudio = false;
   private isNewSessionStart = true;
   private sessionStartAtMs = 0;
   private startupWaitTimer: ReturnType<typeof setTimeout> | null = null;
   private startupWaitResolve: (() => void) | null = null;
+  private startupWaitCheck: (() => void) | null = null;
   private reserveMonitorTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: RemoteEngineOptions = {}) {
@@ -289,6 +293,9 @@ export class RemoteEngine implements TTSEngine {
       this.extraPrefetchTexts = [];
       this.pausedByReserve = false;
       this.lastPrefetchError = null;
+      this.failedPrefetchKeys.clear();
+      this.prefetchHaltedByQuota = false;
+      this.activeSessionKey = null;
       this.isNewSessionStart = true;
       this.prefetchQueue.setContext({ documentId: nextDoc, userId: nextUser });
       this.activeUserId = nextUser;
@@ -353,6 +360,7 @@ export class RemoteEngine implements TTSEngine {
   }
 
   private clearStartupWait(): void {
+    this.startupWaitCheck = null;
     if (this.startupWaitTimer !== null) {
       clearTimeout(this.startupWaitTimer);
       this.startupWaitTimer = null;
@@ -760,26 +768,43 @@ export class RemoteEngine implements TTSEngine {
       this.player.clearPreparedNext?.();
     }
 
+    const userId = params.userId ?? this.activeUserId;
+    const documentId = params.documentId ?? this.activeDocumentId ?? 'session';
+    this.setContext({ userId, documentId });
+
+    const nextSessionKey = `${userId || 'anon'}::${documentId}::${params.voiceId}::${String(params.sessionId)}`;
+    const isSameActiveSession =
+      this.activeSessionKey !== null &&
+      this.activeSessionKey === nextSessionKey &&
+      !voiceChanged;
+
     this.isPausedState = false;
     this.hasStartedCurrentFragment = false;
     this.activeResult = null;
     this.pausedByReserve = false;
-    this.lastPrefetchError = null;
     this.lastFragmentEndedAtMs = null;
-    this.isInitialPreparing = true;
     this.isWaitingForAudio = false;
-    this.isNewSessionStart = true;
-    this.sessionStartAtMs = nowMs();
+
+    if (isSameActiveSession) {
+      // Continuing the same playback session (e.g. next paragraph from ContinuousPlaybackEngine):
+      // never repeat initial startup wait and keep session-level prefetch error/quota guards intact.
+      this.isInitialPreparing = false;
+      this.isNewSessionStart = false;
+    } else {
+      this.activeSessionKey = nextSessionKey;
+      this.lastPrefetchError = null;
+      this.failedPrefetchKeys.clear();
+      this.prefetchHaltedByQuota = false;
+      this.isInitialPreparing = true;
+      this.isNewSessionStart = true;
+      this.sessionStartAtMs = nowMs();
+    }
 
     this.currentParams = params;
     this.currentEvents = events;
     this.activeVoiceId = params.voiceId;
     this.currentSpeed = Math.max(0.5, Math.min(2.0, params.speed || 1.0));
     this.currentVolume = Math.max(0, Math.min(1, params.volume ?? 0.9));
-
-    const userId = params.userId ?? this.activeUserId;
-    const documentId = params.documentId ?? this.activeDocumentId ?? 'session';
-    this.setContext({ userId, documentId });
     this.extraPrefetchTexts = (params.prefetchTexts ?? [])
       .map((t) => t.trim())
       .filter(Boolean)
@@ -939,6 +964,7 @@ export class RemoteEngine implements TTSEngine {
       const done = () => {
         if (settled) return;
         settled = true;
+        this.startupWaitCheck = null;
         if (this.startupWaitTimer !== null) {
           clearTimeout(this.startupWaitTimer);
           this.startupWaitTimer = null;
@@ -961,6 +987,7 @@ export class RemoteEngine implements TTSEngine {
         if (
           readyFrags >= evaluation.startupTargetFragments ||
           readySec >= evaluation.startupTargetSec ||
+          this.prefetchHaltedByQuota ||
           (!this.prefetchQueue.hasAnyActiveTask() && !snapNow.hasMoreToPrefetch)
         ) {
           done();
@@ -968,8 +995,13 @@ export class RemoteEngine implements TTSEngine {
       };
 
       const unsub = this.prefetchQueue.onAvailable(checkReady);
+      this.startupWaitCheck = checkReady;
       this.startupWaitResolve = done;
-      this.startupWaitTimer = setTimeout(done, evaluation.startupAdditionalWaitMaxMs);
+      const waitTimer = setTimeout(done, evaluation.startupAdditionalWaitMaxMs);
+      if (typeof (waitTimer as unknown as { unref?: () => void }).unref === 'function') {
+        (waitTimer as unknown as { unref: () => void }).unref();
+      }
+      this.startupWaitTimer = waitTimer;
       // Immediate check in case prefetch resolved synchronously
       checkReady();
     });
@@ -1173,6 +1205,7 @@ export class RemoteEngine implements TTSEngine {
           synthesisMs: Math.max(0, nowMs() - requestStartMs),
           totalRequestMs: Math.max(0, nowMs() - requestStartMs),
         });
+        this.activeSessionKey = null;
         this.releaseSessionLock();
         this.emitStatus('error', classified.message);
         this.emitError(classified, params, chunkIndex, this.currentEvents);
@@ -1405,6 +1438,13 @@ export class RemoteEngine implements TTSEngine {
       }
     }
 
+    if (this.prefetchHaltedByQuota) {
+      if (this.player.isPlaying()) {
+        this.emitStatus('playing', MSG_PLAYING);
+      }
+      return;
+    }
+
     // Find first uncached candidate in order (current paragraph -> next paragraph -> next page)
     let nextTarget: {
       text: string;
@@ -1422,7 +1462,11 @@ export class RemoteEngine implements TTSEngine {
         speed: this.currentSpeed,
       });
       const cacheKey = buildRemoteCacheKey(keyParts);
-      if (!this.cache.has(cacheKey) && !this.prefetchQueue.hasInFlightOrQueued(cacheKey)) {
+      if (
+        !this.cache.has(cacheKey) &&
+        !this.prefetchQueue.hasInFlightOrQueued(cacheKey) &&
+        !this.failedPrefetchKeys.has(cacheKey)
+      ) {
         nextTarget = { text: txt, keyParts, cacheKey };
         break;
       }
@@ -1481,6 +1525,7 @@ export class RemoteEngine implements TTSEngine {
         priority: 'prefetch',
         estimatedDurationSec: estimateTextDurationSec(target.text, this.currentSpeed),
         onPromoted: (_k, physId) => {
+          if (this.isDisposed || myGen !== this.playGeneration) return;
           if (!this.promotedPhysicalIds.has(physId)) {
             this.promotedPhysicalIds.add(physId);
             this.diagnostics.recordPromotedPrefetch(1);
@@ -1561,6 +1606,10 @@ export class RemoteEngine implements TTSEngine {
             });
           }
 
+          // CRITICAL: Release autonomous startup wait immediately once the target reserve is reached,
+          // even before pumpAdaptiveBuffer starts preparing a 3rd fragment!
+          this.startupWaitCheck?.();
+
           if (this.player.isPlaying()) {
             this.emitStatus('playing', MSG_PLAYING);
           }
@@ -1587,10 +1636,16 @@ export class RemoteEngine implements TTSEngine {
       .catch((err) => {
         const errName = (err as { name?: string })?.name;
         if (errName === 'AbortError') return;
+        // CRITICAL: Stale rejection from a previous generation must never affect the active session.
+        if (this.isDisposed || myGen !== this.playGeneration) return;
         const classified = isRemoteTTSError(err)
           ? err
           : classifyRemoteError(err, { providerId: provider.id });
         this.lastPrefetchError = classified;
+        this.failedPrefetchKeys.add(target.cacheKey);
+        if (classified.code === 'provider-quota-exceeded') {
+          this.prefetchHaltedByQuota = true;
+        }
         this.diagnostics.record({
           providerId: provider.id,
           providerVersion: provider.version,
@@ -1602,6 +1657,7 @@ export class RemoteEngine implements TTSEngine {
           errorCode: classified.code,
           prefetched: true,
         });
+        this.startupWaitCheck?.();
         // Never interrupt already-playing buffered audio on a prefetch failure!
         if (this.player.isPlaying() && myGen === this.playGeneration) {
           this.emitStatus('playing', MSG_PLAYING);
@@ -1704,6 +1760,9 @@ export class RemoteEngine implements TTSEngine {
     this.activeResult = null;
     this.pausedByReserve = false;
     this.lastPrefetchError = null;
+    this.failedPrefetchKeys.clear();
+    this.prefetchHaltedByQuota = false;
+    this.activeSessionKey = null;
     this.lastFragmentEndedAtMs = null;
     if (
       reason === 'navigation' ||

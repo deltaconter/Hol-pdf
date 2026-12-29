@@ -1373,3 +1373,344 @@ test('31. Changement de voix abandonne les anciennes anticipations sans mélange
   assert.ok(diag.getBufferSummary().prefetchAbandonedCount >= 1);
   engine.dispose();
 });
+
+// 32. Persistent 429 on prefetch does not loop; ready audio stays playable; stale rejection never affects active session
+test('32. Erreur 429 persistante en anticipation : zéro boucle, audio prêt lisible et réponse obsolète ignorée', async () => {
+  let staleReject!: (err: unknown) => void;
+  let quotaCalls = 0;
+
+  const { registry, calls } = makeRegistry(async ({ text, voiceId }) => {
+    await wait(5);
+    if (text === 'P1-429') {
+      quotaCalls += 1;
+      throw createRemoteError('provider-quota-exceeded');
+    }
+    if (text === 'STALE-429') {
+      return new Promise<RemoteSynthesisResult>((_resolve, reject) => {
+        staleReject = reject;
+      });
+    }
+    return fakeAudio(voiceId, 6, 9000);
+  });
+
+  const diag = new RemoteDiagnosticsCollector();
+  const player = new MockPlayer();
+  const errors: string[] = [];
+  const engine = new RemoteEngine({
+    registry,
+    cache: new RemoteAudioCache(),
+    player,
+    diagnostics: diag,
+    performanceStore: new RemotePerformanceStore({ persistToStorage: false }),
+    prefetchCount: 4,
+    bufferConfig: { maxPrefetchFragments: 4, targetBufferSec: 25 },
+    checkConsent: () => true,
+  });
+
+  try {
+    // Part A: P0 ready & playing, P1 fails persistently with HTTP 429 -> must NOT loop on P1 or hammer P2
+    engine.play(
+      {
+        text: 'P0',
+        chunks: ['P0', 'P1-429', 'P2'],
+        voiceId: 'holpdf-fr-lucie',
+        language: 'fr-FR',
+        speed: 1.0,
+        volume: 1.0,
+        sessionId: 1,
+        fragmentId: 'f429',
+        documentId: 'doc-429',
+      },
+      { onError: (e) => errors.push(e.code) }
+    );
+
+    await wait(120);
+    assert.equal(quotaCalls, 1, `P1-429 ne doit être tenté qu'une seule fois en anticipation (reçu ${quotaCalls})`);
+    assert.equal(
+      calls.filter((c) => c.text === 'P2').length,
+      0,
+      'Après un 429, l’anticipation ne doit pas enchaîner sur P2'
+    );
+    assert.equal(player.played.length, 1, 'L’audio déjà prêt (P0) doit rester en lecture');
+    assert.equal(player.isPlaying(), true);
+    assert.equal(errors.length, 0, 'Une erreur 429 en anticipation ne doit pas interrompre P0');
+    assert.equal(engine.getLastPrefetchError()?.code, 'provider-quota-exceeded');
+
+    // Part B: Stale 429 rejection from an earlier generation must NEVER taint a newly started session
+    engine.play({
+      text: 'S0',
+      chunks: ['S0', 'STALE-429'],
+      voiceId: 'holpdf-fr-lucie',
+      language: 'fr-FR',
+      speed: 1.0,
+      volume: 1.0,
+      sessionId: 2,
+      fragmentId: 'old-sess',
+      documentId: 'doc-429',
+    });
+    await wait(40);
+    assert.equal(typeof staleReject, 'function', 'STALE-429 doit être en vol');
+
+    // Switch to a brand new active session (sessionId: 3)
+    const activeErrors: string[] = [];
+    engine.play(
+      {
+        text: 'N0',
+        chunks: ['N0', 'N1'],
+        voiceId: 'holpdf-fr-lucie',
+        language: 'fr-FR',
+        speed: 1.0,
+        volume: 1.0,
+        sessionId: 3,
+        fragmentId: 'new-sess',
+        documentId: 'doc-429',
+      },
+      { onError: (e) => activeErrors.push(e.code) }
+    );
+    await wait(40);
+
+    // Late stale 429 rejection arrives from sessionId 2
+    staleReject(createRemoteError('provider-quota-exceeded'));
+    await wait(30);
+
+    assert.equal(activeErrors.length, 0);
+    assert.equal(engine.getLastPrefetchError(), null, 'Une erreur 429 obsolète ne doit jamais affecter la session active');
+    assert.equal(player.isPlaying(), true);
+    assert.equal(engine.getBufferSnapshot().futureReadyAudioSec, 6, 'La réserve active N1 doit rester intacte');
+  } finally {
+    engine.dispose();
+  }
+});
+
+// 33. Launch playback immediately once target reserve is reached even while fragment 3 is still generating
+test('33. Démarrage immédiat dès réserve atteinte même avec un 3e extrait encore en vol (limite, Pause et Arrêt respectés)', async () => {
+  const store = new RemotePerformanceStore({ persistToStorage: false });
+  const bucket = {
+    providerId: 'hf-public-kokoro',
+    providerVersion: '1.0.0',
+    modelName: 'Kokoro-82M',
+    voiceId: 'holpdf-en-us-kore',
+    environment: 'win-edge',
+  };
+  for (let i = 0; i < 4; i += 1) {
+    store.record(bucket, { rtf: 1.8, effectiveRtf: 1.8, totalRequestMs: 12600, audioDurationMs: 7000 });
+  }
+
+  let resolveThird!: (r: RemoteSynthesisResult) => void;
+  let thirdStarted = false;
+  const { registry } = makeRegistry(async ({ text, voiceId }) => {
+    if (text === 'F3-SLOW') {
+      thirdStarted = true;
+      return new Promise<RemoteSynthesisResult>((resolve) => {
+        resolveThird = resolve;
+      });
+    }
+    await wait(text === 'F2' ? 25 : 5);
+    return fakeAudio(voiceId, 6, 10800);
+  });
+
+  const diag = new RemoteDiagnosticsCollector();
+  const player = new MockPlayer();
+  const engine = new RemoteEngine({
+    registry,
+    cache: new RemoteAudioCache(),
+    player,
+    diagnostics: diag,
+    performanceStore: store,
+    environmentBucket: 'win-edge',
+    prefetchCount: 4,
+    bufferConfig: {
+      startupAdditionalWaitMaxMs: 3000,
+      autoPrepareTargetFragments: 2,
+      autoPrepareTargetSec: 12,
+      targetBufferSec: 25,
+    },
+    checkConsent: () => true,
+  });
+
+  try {
+    const startMs = Date.now();
+    engine.play({
+      text: 'F1',
+      chunks: ['F1', 'F2', 'F3-SLOW', 'F4'],
+      voiceId: 'holpdf-en-us-kore',
+      language: 'en-US',
+      speed: 1.0,
+      volume: 1.0,
+      sessionId: 1,
+      fragmentId: 'f3flight',
+      documentId: 'doc-f3flight',
+    });
+
+    await wait(120);
+    const elapsedMs = Date.now() - startMs;
+
+    assert.equal(player.played.length, 1, 'La lecture doit démarrer dès que F2 est prêt');
+    assert.equal(thirdStarted, true, 'F3-SLOW doit avoir été lancé en arrière-plan');
+    assert.ok(elapsedMs < 1500, `Ne doit pas attendre F3-SLOW ni les 3000ms (écoulé: ${elapsedMs}ms)`);
+    assert.ok(
+      (diag.getBufferSummary().startupAdditionalWaitMs ?? 9999) < 1500,
+      'startupAdditionalWaitMs doit refléter la libération immédiate dès F2'
+    );
+
+    // Finish F3-SLOW cleanly and verify Pause & Stop are respected during a new startup wait
+    resolveThird(fakeAudio('holpdf-en-us-kore', 6, 10800));
+    await wait(25);
+
+    // Stop resets cleanly and a stopped startup wait never starts playback
+    engine.play({
+      text: 'G1',
+      chunks: ['G1', 'F3-SLOW'],
+      voiceId: 'holpdf-en-us-kore',
+      language: 'en-US',
+      speed: 1.0,
+      volume: 1.0,
+      sessionId: 2,
+      fragmentId: 'stop-during-wait',
+      documentId: 'doc-f3flight',
+    });
+    await wait(25);
+    const playedBeforeStop = player.played.length;
+    engine.stop('user-stop');
+    await wait(80);
+    assert.equal(player.played.length, playedBeforeStop, 'stop() doit bloquer tout démarrage différé');
+    assert.equal(engine.getStatus().stage, 'stopped');
+    resolveThird(fakeAudio('holpdf-en-us-kore', 6, 10800));
+    await wait(20);
+    assert.equal(player.played.length, playedBeforeStop);
+  } finally {
+    engine.dispose();
+  }
+});
+
+// 34. Chaining paragraphs in the same session does NOT repeat startup delay; a real new session restores it
+test('34. Enchaînement de paragraphes de la même session sans répéter le délai de démarrage ; nouvelle session rétablit la logique initiale', async () => {
+  const store = new RemotePerformanceStore({ persistToStorage: false });
+  const bucket = {
+    providerId: 'hf-public-kokoro',
+    providerVersion: '1.0.0',
+    modelName: 'Kokoro-82M',
+    voiceId: 'holpdf-en-us-kore',
+    environment: 'win-edge',
+  };
+  for (let i = 0; i < 4; i += 1) {
+    store.record(bucket, { rtf: 1.85, effectiveRtf: 1.85, totalRequestMs: 12950, audioDurationMs: 7000 });
+  }
+
+  const { registry } = makeRegistry(async ({ text, voiceId, signal }) => {
+    const delayMs = text === 'P2-B' || text === 'NEW-B' ? 120 : 10;
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        const abortErr = new Error('Aborted');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+        return;
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, delayMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        const abortErr = new Error('Aborted');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    return fakeAudio(voiceId, 6, 11100);
+  });
+
+  const diag = new RemoteDiagnosticsCollector();
+  const player = new MockPlayer();
+  const seenMessages: string[] = [];
+  const engine = new RemoteEngine({
+    registry,
+    cache: new RemoteAudioCache(),
+    player,
+    diagnostics: diag,
+    performanceStore: store,
+    environmentBucket: 'win-edge',
+    prefetchCount: 2,
+    bufferConfig: {
+      startupAdditionalWaitMaxMs: 250,
+      autoPrepareTargetFragments: 2,
+      autoPrepareTargetSec: 12,
+    },
+    checkConsent: () => true,
+  });
+  engine.onStatus((s) => seenMessages.push(s.message));
+
+  try {
+    // 1. Real initial session (sessionId: 1, paragraph 1) -> MUST wait for startup cushion
+    engine.play({
+      text: 'P1-A',
+      chunks: ['P1-A', 'P1-B'],
+      voiceId: 'holpdf-en-us-kore',
+      language: 'en-US',
+      speed: 1.0,
+      volume: 1.0,
+      sessionId: 1,
+      fragmentId: 'para-1',
+      documentId: 'doc-chain-sess',
+    });
+    await wait(60);
+    assert.equal(player.played.length, 1);
+    const firstSessionWaitMs = diag.getBufferSummary().startupAdditionalWaitMs ?? 0;
+    assert.ok(firstSessionWaitMs >= 5, 'La première session doit exécuter la préparation initiale');
+
+    // 2. Paragraph 2 chained inside the SAME session (same sessionId: 1, no stop())
+    seenMessages.length = 0;
+    const para2Start = Date.now();
+    engine.play({
+      text: 'P2-A',
+      chunks: ['P2-A', 'P2-B'],
+      voiceId: 'holpdf-en-us-kore',
+      language: 'en-US',
+      speed: 1.0,
+      volume: 1.0,
+      sessionId: 1,
+      fragmentId: 'para-2',
+      documentId: 'doc-chain-sess',
+    });
+    await wait(45);
+    const para2Elapsed = Date.now() - para2Start;
+    assert.equal(player.played.length, 2, 'Paragraphe 2 doit démarrer immédiatement sans attendre P2-B (120ms)');
+    assert.ok(para2Elapsed < 110, `Délai de démarrage répété à tort sur la même session: ${para2Elapsed}ms`);
+    assert.equal(
+      seenMessages.includes('Préparation de votre lecture…'),
+      false,
+      'Un enchaînement de la même session ne doit pas réafficher « Préparation de votre lecture… »'
+    );
+
+    // 3. Real new session (after stop() or new sessionId: 2) -> MUST restore initial startup wait logic
+    engine.stop('navigation');
+    seenMessages.length = 0;
+    const newSessStart = Date.now();
+    engine.play({
+      text: 'NEW-A',
+      chunks: ['NEW-A', 'NEW-B'],
+      voiceId: 'holpdf-en-us-kore',
+      language: 'en-US',
+      speed: 1.0,
+      volume: 1.0,
+      sessionId: 2,
+      fragmentId: 'para-new',
+      documentId: 'doc-chain-sess',
+    });
+    await wait(40);
+    // Because NEW-B takes 120ms and startup wait is active, playback must NOT have started at 40ms
+    assert.equal(player.played.length, 2, 'Une vraie nouvelle session doit attendre la réserve initiale');
+    assert.equal(
+      seenMessages.includes('Préparation de votre lecture…'),
+      true,
+      'Une vraie nouvelle session doit réafficher « Préparation de votre lecture… »'
+    );
+    await wait(130);
+    const newSessElapsed = Date.now() - newSessStart;
+    assert.equal(player.played.length, 3, 'La nouvelle session doit démarrer dès que NEW-B est prêt');
+    assert.ok(newSessElapsed >= 110);
+  } finally {
+    engine.dispose();
+  }
+});
