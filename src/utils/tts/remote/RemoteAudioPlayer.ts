@@ -21,18 +21,41 @@ export interface RemoteAudioPlayerLike {
   isPlaying(): boolean;
   isPaused(): boolean;
   prepareFromUserGesture?(): void;
+  /** Pre-decodes the next fragment before the current one ends without interrupting playback */
+  prepareNext?(
+    result: RemoteSynthesisResult,
+    options: { speed: number; volume: number }
+  ): void;
+  clearPreparedNext?(): void;
+  /** Returns remaining playback-adjusted seconds for the active fragment when known */
+  getRemainingDurationSec?(): number;
   dispose(): void;
+}
+
+interface PreparedAudioSlot {
+  audioDataRef: ArrayBuffer;
+  objectUrl: string;
+  el: HTMLAudioElement;
+  result: RemoteSynthesisResult;
 }
 
 /**
  * Plays synthesized remote audio cleanly via HTMLAudioElement + Blob URL
- * (supporting instant pause, resume without regeneration, volume, and playbackRate).
+ * (supporting instant pause, resume without regeneration, volume, playbackRate,
+ * reusable AudioContext priming, and next-fragment pre-decoding).
  *
- * Always revokes previous ObjectURLs immediately on stop or replacement to avoid leaks.
+ * Guarantees:
+ * - Zero voice overlap (previous element is always paused & cleaned up before next plays).
+ * - Never closes the shared AudioContext repeatedly between fragments.
+ * - Never aggressively strips natural breaths or silences inside generated audio.
+ * - Always revokes ObjectURLs immediately on replacement, stop, or dispose.
  */
 export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
   private audioEl: HTMLAudioElement | null = null;
   private activeObjectUrl: string | null = null;
+  private activeResultDurationSec: number | null = null;
+  private preparedNext: PreparedAudioSlot | null = null;
+  private sharedAudioContext: AudioContext | null = null;
   private playing = false;
   private paused = false;
   private playbackGeneration = 0;
@@ -40,9 +63,42 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
   private currentSpeed = 1.0;
   private currentVolume = 0.9;
 
+  private revokeUrl(url: string | null): void {
+    if (
+      url &&
+      typeof URL !== 'undefined' &&
+      typeof URL.revokeObjectURL === 'function'
+    ) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors
+      }
+    }
+  }
+
+  private getOrCreateAudioContext(): AudioContext | null {
+    if (this.sharedAudioContext && this.sharedAudioContext.state !== 'closed') {
+      return this.sharedAudioContext;
+    }
+    if (typeof window === 'undefined') return null;
+    const AudioCtx =
+      (window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext })
+        .AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      this.sharedAudioContext = new AudioCtx();
+      return this.sharedAudioContext;
+    } catch {
+      return null;
+    }
+  }
+
   private cleanupAudio(): void {
     const el = this.audioEl;
     this.audioEl = null;
+    this.activeResultDurationSec = null;
     if (el) {
       el.onended = null;
       el.onerror = null;
@@ -59,20 +115,85 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
         // Ignore cleanup errors
       }
     }
-    if (
-      this.activeObjectUrl &&
-      typeof URL !== 'undefined' &&
-      typeof URL.revokeObjectURL === 'function'
-    ) {
-      try {
-        URL.revokeObjectURL(this.activeObjectUrl);
-      } catch {
-        // Ignore revoke errors
-      }
-    }
+    this.revokeUrl(this.activeObjectUrl);
     this.activeObjectUrl = null;
     this.playing = false;
     this.paused = false;
+  }
+
+  public clearPreparedNext(): void {
+    const slot = this.preparedNext;
+    this.preparedNext = null;
+    if (!slot) return;
+    slot.el.onended = null;
+    slot.el.onerror = null;
+    slot.el.onplay = null;
+    try {
+      slot.el.pause();
+      slot.el.removeAttribute('src');
+      slot.el.load();
+    } catch {
+      // Ignore cleanup errors
+    }
+    this.revokeUrl(slot.objectUrl);
+  }
+
+  public prepareNext(
+    result: RemoteSynthesisResult,
+    options: { speed: number; volume: number }
+  ): void {
+    if (this.preparedNext?.audioDataRef === result.audioData) {
+      // Already pre-decoded; only sync speed/volume
+      const synthesized = result.synthesizedSpeed || 1.0;
+      try {
+        this.preparedNext.el.volume = Math.max(0, Math.min(1, options.volume ?? 0.9));
+        this.preparedNext.el.playbackRate = Math.max(
+          0.5,
+          Math.min(2.5, (options.speed || 1.0) / synthesized)
+        );
+      } catch {
+        // Ignore element sync errors
+      }
+      return;
+    }
+
+    this.clearPreparedNext();
+    if (typeof Audio === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
+      return;
+    }
+
+    try {
+      const copy = result.audioData.slice(0);
+      const blob = new Blob([copy], { type: result.mimeType || 'audio/wav' });
+      const objectUrl = URL.createObjectURL(blob);
+      const el = new Audio(objectUrl);
+      el.preload = 'auto';
+      el.volume = Math.max(0, Math.min(1, options.volume ?? 0.9));
+      const synthesized = result.synthesizedSpeed || 1.0;
+      el.playbackRate = Math.max(0.5, Math.min(2.5, (options.speed || 1.0) / synthesized));
+      el.load();
+      this.preparedNext = {
+        audioDataRef: result.audioData,
+        objectUrl,
+        el,
+        result,
+      };
+    } catch {
+      // Pre-decoding is opportunistic; failure must never interrupt current playback.
+    }
+  }
+
+  public getRemainingDurationSec(): number {
+    if (!this.audioEl) return 0;
+    const rawDuration =
+      Number.isFinite(this.audioEl.duration) && this.audioEl.duration > 0
+        ? this.audioEl.duration
+        : this.activeResultDurationSec ?? 0;
+    if (rawDuration <= 0) return 0;
+    const currentTime = Number.isFinite(this.audioEl.currentTime) ? this.audioEl.currentTime : 0;
+    const rawRemaining = Math.max(0, rawDuration - currentTime);
+    const rate = this.audioEl.playbackRate > 0 ? this.audioEl.playbackRate : this.currentSpeed;
+    return rate > 0 ? rawRemaining / rate : rawRemaining;
   }
 
   public async play(
@@ -82,6 +203,7 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
   ): Promise<void> {
     this.playbackGeneration += 1;
     const myGen = this.playbackGeneration;
+    // Always stop previous element first so two voices never overlap
     this.cleanupAudio();
     this.callbacks = callbacks;
     this.currentSpeed = Math.max(0.5, Math.min(2.0, options.speed || 1.0));
@@ -98,15 +220,27 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
         ? performance.now()
         : Date.now();
 
-    const copy = result.audioData.slice(0);
-    const blob = new Blob([copy], { type: result.mimeType || 'audio/wav' });
-    const objectUrl = URL.createObjectURL(blob);
-    this.activeObjectUrl = objectUrl;
-
-    const el = new Audio(objectUrl);
-    el.preload = 'auto';
-    el.volume = this.currentVolume;
+    let el: HTMLAudioElement;
+    let objectUrl: string;
     const synthesized = result.synthesizedSpeed || 1.0;
+
+    if (this.preparedNext && this.preparedNext.audioDataRef === result.audioData) {
+      // Adopt already pre-decoded element for near-zero transition gap
+      el = this.preparedNext.el;
+      objectUrl = this.preparedNext.objectUrl;
+      this.preparedNext = null;
+    } else {
+      this.clearPreparedNext();
+      const copy = result.audioData.slice(0);
+      const blob = new Blob([copy], { type: result.mimeType || 'audio/wav' });
+      objectUrl = URL.createObjectURL(blob);
+      el = new Audio(objectUrl);
+      el.preload = 'auto';
+    }
+
+    this.activeObjectUrl = objectUrl;
+    this.activeResultDurationSec = result.durationSec;
+    el.volume = this.currentVolume;
     el.playbackRate = Math.max(0.5, Math.min(2.5, this.currentSpeed / synthesized));
     this.audioEl = el;
 
@@ -126,6 +260,7 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
       );
       const durationSec =
         Number.isFinite(el.duration) && el.duration > 0 ? el.duration : result.durationSec;
+      this.activeResultDurationSec = durationSec;
       this.playing = true;
       this.paused = false;
       callbacks?.onStart?.({ decodeMs, durationSec });
@@ -152,6 +287,10 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
     };
 
     try {
+      const ctx = this.sharedAudioContext;
+      if (ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
       await el.play();
       if (myGen !== this.playbackGeneration) {
         this.cleanupAudio();
@@ -187,6 +326,10 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
     if (!this.audioEl || !this.paused) return false;
     const myGen = this.playbackGeneration;
     try {
+      const ctx = this.sharedAudioContext;
+      if (ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
       await this.audioEl.play();
       if (myGen !== this.playbackGeneration) return false;
       this.playing = true;
@@ -204,6 +347,7 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
   public stop(): void {
     this.playbackGeneration += 1;
     this.cleanupAudio();
+    this.clearPreparedNext();
     this.callbacks = undefined;
   }
 
@@ -216,6 +360,17 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
         // Ignore unsupported playbackRate errors
       }
     }
+    if (this.preparedNext) {
+      const synthesized = this.preparedNext.result.synthesizedSpeed || 1.0;
+      try {
+        this.preparedNext.el.playbackRate = Math.max(
+          0.5,
+          Math.min(2.5, this.currentSpeed / synthesized)
+        );
+      } catch {
+        // Ignore error
+      }
+    }
   }
 
   public setVolume(volume: number): void {
@@ -223,6 +378,13 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
     if (this.audioEl) {
       try {
         this.audioEl.volume = this.currentVolume;
+      } catch {
+        // Ignore volume errors
+      }
+    }
+    if (this.preparedNext) {
+      try {
+        this.preparedNext.el.volume = this.currentVolume;
       } catch {
         // Ignore volume errors
       }
@@ -238,8 +400,11 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
   }
 
   public prepareFromUserGesture(): void {
-    // Safely prime HTMLAudioElement autoplay permission synchronously from a user tap
-    // without starting audible playback or reporting a fake 'playing' state.
+    // Reuse a single AudioContext across the session instead of creating/closing repeatedly.
+    const ctx = this.getOrCreateAudioContext();
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
     if (typeof Audio === 'undefined') return;
     try {
       const primer = new Audio();
@@ -257,5 +422,9 @@ export class RemoteAudioPlayer implements RemoteAudioPlayerLike {
 
   public dispose(): void {
     this.stop();
+    if (this.sharedAudioContext && this.sharedAudioContext.state !== 'closed') {
+      void this.sharedAudioContext.close().catch(() => {});
+    }
+    this.sharedAudioContext = null;
   }
 }

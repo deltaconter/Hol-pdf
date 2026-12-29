@@ -4,6 +4,7 @@ export * from './RemoteProviderConfig';
 export * from './RemoteConsent';
 export * from './RemoteProviderRegistry';
 export * from './RemoteAudioCache';
+export * from './RemoteAdaptiveBuffer';
 export * from './RemotePrefetchQueue';
 export * from './RemoteDiagnostics';
 export * from './RemoteAudioPlayer';

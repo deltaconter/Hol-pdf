@@ -148,6 +148,13 @@ export class RemoteAudioCache {
     return entry;
   }
 
+  /**
+   * Non-mutating lookup for buffer reserve calculations (does not alter hit/miss counters or LRU order).
+   */
+  public peek(key: string): RemoteAudioCacheEntry | null {
+    return this.entries.get(key) ?? null;
+  }
+
   public has(key: string): boolean {
     return this.entries.has(key);
   }

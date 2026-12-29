@@ -1,5 +1,7 @@
 import { APP_VERSION } from '../../../config';
 import type {
+  RemoteAdaptiveMode,
+  RemoteBufferSummary,
   RemoteDiagnosticEntry,
   RemoteDiagnosticReport,
   RemotePerformanceSummary,
@@ -117,6 +119,19 @@ export class RemoteDiagnosticsCollector {
   private lastPlaybackEndAtMs: number | null = null;
   private lastPlannedPauseMs: number | null = null;
 
+  // Phase 4.4.2 adaptive buffer telemetry
+  private activeAdaptiveMode: RemoteAdaptiveMode = 'fluid';
+  private currentAvailableBufferSec = 0;
+  private minObservedBufferSec: number | null = null;
+  private maxObservedBufferSec: number | null = null;
+  private bufferUnderrunCount = 0;
+  private seamlessTransitionsCount = 0;
+  private prefetchedFragmentsUsed = 0;
+  private prefetchedFragmentsAbandoned = 0;
+  private totalAudioBytesDownloaded = 0;
+  private cumulativeInvoluntaryWaitMs = 0;
+  private interruptionDurationsMs: number[] = [];
+
   public setActiveProvider(
     id: string | null,
     version: string | null,
@@ -131,6 +146,40 @@ export class RemoteDiagnosticsCollector {
 
   public setActiveVoice(voiceId: string | null): void {
     this.activeVoiceId = voiceId;
+  }
+
+  public recordBufferState(availableSec: number, adaptiveMode: RemoteAdaptiveMode): void {
+    const clean = Math.max(0, round2(Number.isFinite(availableSec) ? availableSec : 0));
+    this.currentAvailableBufferSec = clean;
+    this.activeAdaptiveMode = adaptiveMode;
+    if (this.minObservedBufferSec === null || clean < this.minObservedBufferSec) {
+      this.minObservedBufferSec = clean;
+    }
+    if (this.maxObservedBufferSec === null || clean > this.maxObservedBufferSec) {
+      this.maxObservedBufferSec = clean;
+    }
+  }
+
+  public recordBufferUnderrun(): void {
+    this.bufferUnderrunCount += 1;
+  }
+
+  public recordSeamlessTransition(): void {
+    this.seamlessTransitionsCount += 1;
+  }
+
+  public recordPrefetchedUsed(count: number = 1): void {
+    this.prefetchedFragmentsUsed += Math.max(0, Math.trunc(count));
+  }
+
+  public recordPrefetchedAbandoned(count: number = 1): void {
+    this.prefetchedFragmentsAbandoned += Math.max(0, Math.trunc(count));
+  }
+
+  public recordAudioBytesDownloaded(bytes: number): void {
+    if (typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0) {
+      this.totalAudioBytesDownloaded += Math.trunc(bytes);
+    }
   }
 
   public recordPlannedPause(pauseMs: number | null): void {
@@ -187,6 +236,9 @@ export class RemoteDiagnosticsCollector {
     downloadMs?: number | null;
     decodeMs?: number | null;
     audioDurationMs?: number | null;
+    audioBytes?: number | null;
+    bufferAvailableSec?: number | null;
+    adaptiveMode?: RemoteAdaptiveMode | null;
     interFragmentSilenceMs?: number | null;
     plannedPauseMs?: number | null;
     fragmentChars?: number | null;
@@ -196,6 +248,9 @@ export class RemoteDiagnosticsCollector {
     reconnectCount?: number;
     cacheHit?: boolean;
     prefetched?: boolean;
+    prefetchedUsed?: boolean;
+    bufferUnderrun?: boolean;
+    seamlessTransition?: boolean;
     stale?: boolean;
     retryCount?: number;
     cancelled?: boolean;
@@ -206,6 +261,10 @@ export class RemoteDiagnosticsCollector {
     const synthesisMs = nonNeg(input.synthesisMs);
     const totalRequestMs = nonNeg(input.totalRequestMs) ?? synthesisMs;
     const audioDurationMs = nonNeg(input.audioDurationMs);
+    const audioBytes =
+      typeof input.audioBytes === 'number' && Number.isFinite(input.audioBytes) && input.audioBytes >= 0
+        ? Math.trunc(input.audioBytes)
+        : null;
     const playbackSpeed =
       typeof input.playbackSpeed === 'number' &&
       Number.isFinite(input.playbackSpeed) &&
@@ -234,6 +293,23 @@ export class RemoteDiagnosticsCollector {
         ? Math.max(0, round2(interFragmentSilenceMs - (plannedPauseMs ?? 0)))
         : null;
 
+    if (involuntarySilenceMs !== null && involuntarySilenceMs > 0 && !input.cancelled && !input.stale) {
+      this.cumulativeInvoluntaryWaitMs = round2(this.cumulativeInvoluntaryWaitMs + involuntarySilenceMs);
+      if (this.interruptionDurationsMs.length >= MAX_REMOTE_DIAGNOSTIC_ENTRIES) {
+        this.interruptionDurationsMs.shift();
+      }
+      this.interruptionDurationsMs.push(involuntarySilenceMs);
+    }
+
+    if (typeof input.bufferAvailableSec === 'number' && Number.isFinite(input.bufferAvailableSec)) {
+      const mode = input.adaptiveMode ?? this.activeAdaptiveMode;
+      this.recordBufferState(input.bufferAvailableSec, mode);
+    }
+
+    if (input.adaptiveMode) {
+      this.activeAdaptiveMode = input.adaptiveMode;
+    }
+
     const entry: RemoteDiagnosticEntry = {
       id: this.seq,
       providerId: input.providerId,
@@ -254,6 +330,9 @@ export class RemoteDiagnosticsCollector {
       downloadMs: nonNeg(input.downloadMs),
       decodeMs: nonNeg(input.decodeMs),
       audioDurationMs,
+      audioBytes,
+      bufferAvailableSec: nonNeg(input.bufferAvailableSec),
+      adaptiveMode: input.adaptiveMode ?? this.activeAdaptiveMode,
       rtf,
       playbackSpeed,
       effectiveRtf,
@@ -271,6 +350,9 @@ export class RemoteDiagnosticsCollector {
       reconnectCount: Math.max(0, Math.trunc(input.reconnectCount ?? 0)),
       cacheHit: Boolean(input.cacheHit),
       prefetched: Boolean(input.prefetched),
+      prefetchedUsed: Boolean(input.prefetchedUsed),
+      bufferUnderrun: Boolean(input.bufferUnderrun),
+      seamlessTransition: Boolean(input.seamlessTransition),
       stale: Boolean(input.stale),
       retryCount: Math.max(0, Math.trunc(input.retryCount ?? 0)),
       cancelled: Boolean(input.cancelled),
@@ -288,6 +370,18 @@ export class RemoteDiagnosticsCollector {
 
   public getEntries(): RemoteDiagnosticEntry[] {
     return this.entries.map((e) => ({ ...e }));
+  }
+
+  public getRecentErrorCount(windowSize: number = 10): number {
+    return this.entries
+      .slice(-windowSize)
+      .filter(
+        (e) =>
+          !e.cancelled &&
+          !e.stale &&
+          e.errorCode !== null &&
+          e.errorCode !== 'consent-required'
+      ).length;
   }
 
   public getRollingWindowSummary(
@@ -353,6 +447,28 @@ export class RemoteDiagnosticsCollector {
       avgPlannedPauseMs: avg(plannedValues),
       avgInvoluntarySilenceMs: avg(involuntaryValues),
       cacheHitRatePercent: cacheTotal > 0 ? round2((cacheHits / cacheTotal) * 100) : null,
+    };
+  }
+
+  public getBufferSummary(): RemoteBufferSummary {
+    const rolling = this.getRollingWindowSummary(RTF_ROLLING_WINDOW_SIZE);
+    const cacheHits = this.entries.filter((e) => e.cacheHit).length;
+
+    return {
+      currentAvailableBufferSec: this.currentAvailableBufferSec,
+      minObservedBufferSec: this.minObservedBufferSec,
+      maxObservedBufferSec: this.maxObservedBufferSec,
+      bufferUnderrunCount: this.bufferUnderrunCount,
+      seamlessTransitionsCount: this.seamlessTransitionsCount,
+      cumulativeInvoluntaryWaitMs: this.cumulativeInvoluntaryWaitMs,
+      medianInterruptionMs: median(this.interruptionDurationsMs),
+      p95InterruptionMs: percentile(this.interruptionDurationsMs, 95),
+      prefetchedFragmentsUsed: this.prefetchedFragmentsUsed,
+      prefetchedFragmentsAbandoned: this.prefetchedFragmentsAbandoned,
+      requestsAvoidedByCache: cacheHits,
+      totalAudioBytesDownloaded: this.totalAudioBytesDownloaded,
+      effectiveRtf: rolling.medianEffectiveRtf ?? rolling.avgEffectiveRtf,
+      activeAdaptiveMode: this.activeAdaptiveMode,
     };
   }
 
@@ -460,6 +576,7 @@ export class RemoteDiagnosticsCollector {
       activeModelName: this.activeModelName,
       activeVoiceId: this.activeVoiceId,
       totals,
+      bufferSummary: this.getBufferSummary(),
       rollingWindow: this.getRollingWindowSummary(RTF_ROLLING_WINDOW_SIZE),
       byProviderAndVoice: this.getStatsByProviderAndVoice(),
       recentEntries: this.getEntries(),
@@ -499,6 +616,17 @@ export class RemoteDiagnosticsCollector {
     this.entries = [];
     this.lastPlaybackEndAtMs = null;
     this.lastPlannedPauseMs = null;
+    this.activeAdaptiveMode = 'fluid';
+    this.currentAvailableBufferSec = 0;
+    this.minObservedBufferSec = null;
+    this.maxObservedBufferSec = null;
+    this.bufferUnderrunCount = 0;
+    this.seamlessTransitionsCount = 0;
+    this.prefetchedFragmentsUsed = 0;
+    this.prefetchedFragmentsAbandoned = 0;
+    this.totalAudioBytesDownloaded = 0;
+    this.cumulativeInvoluntaryWaitMs = 0;
+    this.interruptionDurationsMs = [];
   }
 }
 
@@ -511,6 +639,7 @@ if (typeof globalThis !== 'undefined') {
       downloadReportJson: () => remoteDiagnostics.downloadReportJson(),
       getStats: () => remoteDiagnostics.getStatsByProviderAndVoice(),
       getRollingWindow: () => remoteDiagnostics.getRollingWindowSummary(),
+      getBufferSummary: () => remoteDiagnostics.getBufferSummary(),
       getEntries: () => remoteDiagnostics.getEntries(),
       clear: () => remoteDiagnostics.clear(),
     };

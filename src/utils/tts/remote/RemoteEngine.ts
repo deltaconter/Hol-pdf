@@ -6,6 +6,7 @@ import type {
   TTSPlayParams,
 } from '../engine';
 import type { CancellationReason } from '../playbackDiagnostics';
+import { RemoteAdaptiveController, normalizeBufferConfig } from './RemoteAdaptiveBuffer';
 import {
   buildRemoteCacheKey,
   hashTextForCacheKey,
@@ -29,6 +30,9 @@ import { RemotePrefetchQueue } from './RemotePrefetchQueue';
 import { getRemoteTTSConfig } from './RemoteProviderConfig';
 import { remoteProviderRegistry, type RemoteProviderRegistry } from './RemoteProviderRegistry';
 import type {
+  RemoteAdaptiveMode,
+  RemoteBufferConfig,
+  RemoteBufferSnapshot,
   RemotePlaybackStage,
   RemoteProviderDescriptor,
   RemoteSynthesisResult,
@@ -40,6 +44,12 @@ export interface RemoteEngineStatusSnapshot {
   message: string;
   providerId: string | null;
   providerName: string | null;
+  adaptiveMode: RemoteAdaptiveMode;
+  bufferAvailableSec: number;
+  targetBufferSec: number;
+  isBufferingAhead: boolean;
+  prebufferRecommended: boolean;
+  slowConnectionNotice: string | null;
 }
 
 export interface RemoteEngineOptions {
@@ -48,6 +58,7 @@ export interface RemoteEngineOptions {
   player?: RemoteAudioPlayerLike;
   diagnostics?: RemoteDiagnosticsCollector;
   prefetchCount?: number;
+  bufferConfig?: Partial<RemoteBufferConfig>;
   checkConsent?: (params: {
     userId?: string | null;
     documentId: string;
@@ -59,7 +70,7 @@ const STAGE_MESSAGES: Record<RemotePlaybackStage, string> = {
   idle: '',
   connecting: 'Connexion au service vocal…',
   preparing: 'Préparation de la voix…',
-  prefetching: 'Préparation du prochain extrait…',
+  prefetching: 'Préparation audio en avance…',
   playing: 'Lecture en cours.',
   paused: 'Lecture en pause.',
   error: 'Service vocal temporairement indisponible.',
@@ -73,15 +84,26 @@ function nowMs(): number {
   return Date.now();
 }
 
+function estimateTextDurationSec(text: string, speed: number): number {
+  const words = text.trim().split(/\s+/).filter(Boolean).length;
+  const rawSec = Math.max(0.8, (words / 145) * 60);
+  const safeSpeed = speed > 0 ? speed : 1.0;
+  return Math.round((rawSec / safeSpeed) * 100) / 100;
+}
+
 /**
  * RemoteEngine implements HolPdf's existing TTSEngine contract using any
  * registered RemoteTTSProvider via RemoteProviderRegistry.
  *
- * Strictly guarantees:
+ * Phase 4.4.2 guarantees:
  * - Zero dependency on Hugging Face, Gradio, or Kokoro specifics.
  * - Zero silent fallback to Web Speech or local model downloads.
  * - Zero network transmission (including prefetch) before explicit consent.
- * - Seamless pause/resume and speed adjustment without regenerating audio.
+ * - Adaptive buffer controller driven strictly by REAL audio seconds (never in-flight estimates).
+ * - Strictly 1 simultaneous remote synthesis request per player.
+ * - Bounded reserve (default: 8s min / 20s target / 30s max, max 4 fragments, configurable memory cap).
+ * - Pre-decoding of the next fragment before current fragment finishes without overlapping voices.
+ * - Graceful continuation from already-buffered audio on network loss / 429 / 503.
  * - Late-response rejection via monotonically increasing generation IDs.
  */
 export class RemoteEngine implements TTSEngine {
@@ -92,6 +114,7 @@ export class RemoteEngine implements TTSEngine {
   private readonly player: RemoteAudioPlayerLike;
   private readonly diagnostics: RemoteDiagnosticsCollector;
   private readonly prefetchQueue: RemotePrefetchQueue;
+  private readonly adaptiveController: RemoteAdaptiveController;
   private readonly customConsentCheck?: RemoteEngineOptions['checkConsent'];
 
   private statusListeners = new Set<(snapshot: RemoteEngineStatusSnapshot) => void>();
@@ -100,12 +123,20 @@ export class RemoteEngine implements TTSEngine {
     message: '',
     providerId: null,
     providerName: null,
+    adaptiveMode: 'fluid',
+    bufferAvailableSec: 0,
+    targetBufferSec: 20,
+    isBufferingAhead: false,
+    prebufferRecommended: false,
+    slowConnectionNotice: null,
   };
 
   private activeUserId: string | null = null;
   private activeDocumentId: string | null = null;
+  private activeVoiceId: string | null = null;
   private currentChunks: string[] = [];
   private currentChunkIndex = 0;
+  private extraPrefetchTexts: string[] = [];
   private currentParams: TTSPlayParams | null = null;
   private currentEvents: TTSEngineEvents | undefined = undefined;
   private activeResult: RemoteSynthesisResult | null = null;
@@ -116,6 +147,10 @@ export class RemoteEngine implements TTSEngine {
   private isDisposed = false;
   private isPausedState = false;
   private hasStartedCurrentFragment = false;
+  private pausedByReserve = false;
+  private lastFragmentEndedAtMs: number | null = null;
+  private prefetchedKeysInReserve = new Set<string>();
+  private lastPrefetchError: ReturnType<typeof createRemoteError> | null = null;
   private unlockRegistrySession: (() => void) | null = null;
   private unsubRegistryStatus: (() => void) | null = null;
 
@@ -127,11 +162,31 @@ export class RemoteEngine implements TTSEngine {
     this.customConsentCheck = options.checkConsent;
 
     const cfg = getRemoteTTSConfig();
-    this.prefetchQueue = new RemotePrefetchQueue({
-      maxPrefetchCount: options.prefetchCount ?? cfg.prefetchCount,
-      maxConcurrent: 1,
+    const resolvedMaxPrefetch =
+      options.prefetchCount !== undefined
+        ? options.prefetchCount
+        : options.bufferConfig?.maxPrefetchFragments !== undefined
+        ? options.bufferConfig.maxPrefetchFragments
+        : cfg.prefetchCount;
+
+    const normalizedBuffer = normalizeBufferConfig({
+      ...options.bufferConfig,
+      maxPrefetchFragments: resolvedMaxPrefetch,
+      maxMemoryBytes: options.bufferConfig?.maxMemoryBytes ?? cfg.cacheMaxBytes,
     });
-    this.cache.setLimits({ maxItems: cfg.cacheMaxItems, maxBytes: cfg.cacheMaxBytes });
+
+    this.adaptiveController = new RemoteAdaptiveController(normalizedBuffer);
+    this.prefetchQueue = new RemotePrefetchQueue({
+      maxPrefetchCount: normalizedBuffer.maxPrefetchFragments,
+      maxConcurrent: 1,
+      bufferConfig: normalizedBuffer,
+    });
+    this.cache.setLimits({
+      maxItems: Math.max(cfg.cacheMaxItems, normalizedBuffer.maxPrefetchFragments + 2),
+      maxBytes: normalizedBuffer.maxMemoryBytes,
+    });
+
+    this.statusSnapshot.targetBufferSec = normalizedBuffer.targetBufferSec;
 
     this.unsubRegistryStatus = this.registry.onStatus((message) => {
       if (this.statusSnapshot.stage === 'connecting' || this.statusSnapshot.stage === 'preparing') {
@@ -140,13 +195,70 @@ export class RemoteEngine implements TTSEngine {
     });
   }
 
+  public getBufferConfig(): RemoteBufferConfig {
+    return this.adaptiveController.getConfig();
+  }
+
+  public setBufferConfig(overrides?: Partial<RemoteBufferConfig>): void {
+    this.adaptiveController.setConfig(overrides);
+    const updated = this.adaptiveController.getConfig();
+    this.prefetchQueue.setBufferConfig(updated);
+    this.cache.setLimits({ maxBytes: updated.maxMemoryBytes });
+    this.refreshStatusBufferMetrics();
+  }
+
   public setContext(context: { userId?: string | null; documentId?: string | null }): void {
     const nextUser = context.userId ?? null;
     const nextDoc = context.documentId ?? null;
     if (this.activeUserId !== nextUser || this.activeDocumentId !== nextDoc) {
+      this.abandonUnusedPrefetches();
+      this.player.clearPreparedNext?.();
+      this.extraPrefetchTexts = [];
+      this.pausedByReserve = false;
+      this.lastPrefetchError = null;
       this.prefetchQueue.setContext({ documentId: nextDoc, userId: nextUser });
       this.activeUserId = nextUser;
       this.activeDocumentId = nextDoc;
+    }
+  }
+
+  /**
+   * Supplies upcoming fragment texts across paragraph and page boundaries without blocking startup.
+   * Strictly bounded to a small lookahead window for the current document only.
+   */
+  public setUpcomingPrefetchTexts(texts: string[], sessionId?: number | string): void {
+    if (this.isDisposed) return;
+    if (
+      sessionId !== undefined &&
+      this.currentParams &&
+      String(this.currentParams.sessionId) !== String(sessionId)
+    ) {
+      return;
+    }
+    this.extraPrefetchTexts = texts
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .slice(0, 6);
+
+    if (
+      !this.isPausedState &&
+      this.activeResult &&
+      this.currentParams &&
+      this.activeDocumentId
+    ) {
+      try {
+        const provider = this.registry.resolveActiveProvider();
+        this.pumpAdaptiveBuffer(
+          this.playGeneration,
+          provider,
+          this.currentParams,
+          this.activeUserId,
+          this.activeDocumentId,
+          this.currentChunkIndex
+        );
+      } catch {
+        // Ignore if provider not currently active
+      }
     }
   }
 
@@ -168,11 +280,18 @@ export class RemoteEngine implements TTSEngine {
 
   private emitStatus(stage: RemotePlaybackStage, customMessage?: string): void {
     const active = this.registry.getActiveProvider();
+    const buf = this.computeBufferSnapshot();
     this.statusSnapshot = {
       stage,
       message: customMessage ?? STAGE_MESSAGES[stage],
       providerId: active?.id ?? this.statusSnapshot.providerId,
       providerName: active?.name ?? this.statusSnapshot.providerName,
+      adaptiveMode: buf.adaptiveMode,
+      bufferAvailableSec: buf.availableBufferSec,
+      targetBufferSec: buf.targetBufferSec,
+      isBufferingAhead: buf.isBufferingAhead,
+      prebufferRecommended: buf.prebufferRecommended,
+      slowConnectionNotice: buf.slowConnectionNotice,
     };
     this.statusListeners.forEach((cb) => {
       try {
@@ -181,6 +300,17 @@ export class RemoteEngine implements TTSEngine {
         // Ignore listener errors
       }
     });
+  }
+
+  private refreshStatusBufferMetrics(): void {
+    this.emitStatus(this.statusSnapshot.stage, this.statusSnapshot.message);
+  }
+
+  private abandonUnusedPrefetches(): void {
+    if (this.prefetchedKeysInReserve.size > 0) {
+      this.diagnostics.recordPrefetchedAbandoned(this.prefetchedKeysInReserve.size);
+      this.prefetchedKeysInReserve.clear();
+    }
   }
 
   private releaseSessionLock(): void {
@@ -237,9 +367,142 @@ export class RemoteEngine implements TTSEngine {
     };
   }
 
+  private getUpcomingCandidateTexts(currentIndex: number): string[] {
+    const seen = new Set<string>();
+    const list: string[] = [];
+
+    for (let i = currentIndex + 1; i < this.currentChunks.length; i += 1) {
+      const txt = this.currentChunks[i]?.trim();
+      if (txt && !seen.has(txt)) {
+        seen.add(txt);
+        list.push(txt);
+      }
+    }
+
+    const extraSources =
+      this.extraPrefetchTexts.length > 0
+        ? this.extraPrefetchTexts
+        : this.currentParams?.prefetchTexts ?? [];
+
+    for (const raw of extraSources) {
+      const txt = raw?.trim();
+      if (txt && !seen.has(txt)) {
+        seen.add(txt);
+        list.push(txt);
+      }
+    }
+
+    return list;
+  }
+
+  /**
+   * Computes strictly REAL ready audio seconds available ahead (never in-flight estimates).
+   */
+  public computeBufferSnapshot(): RemoteBufferSnapshot {
+    const rolling = this.diagnostics.getRollingWindowSummary();
+    const recentErrorCount = this.diagnostics.getRecentErrorCount(8);
+    const evaluation = this.adaptiveController.evaluate({
+      validSampleCount: rolling.validSampleCount,
+      medianEffectiveRtf: rolling.medianEffectiveRtf,
+      rtfStdDev: rolling.rtfStdDev,
+      recentErrorCount,
+      observationCount: rolling.validSampleCount + recentErrorCount,
+    });
+    const cfg = this.adaptiveController.getConfig();
+    const safeSpeed = this.currentSpeed > 0 ? this.currentSpeed : 1.0;
+
+    let rawAvailableAudioSec = 0;
+    let availableBufferSec = 0;
+    let bufferedFragmentCount = 0;
+    let hasMoreToPrefetch = false;
+
+    if (this.activeResult && typeof this.activeResult.durationSec === 'number' && this.activeResult.durationSec > 0) {
+      const remainingAdjusted =
+        typeof this.player.getRemainingDurationSec === 'function'
+          ? this.player.getRemainingDurationSec()
+          : this.activeResult.durationSec / safeSpeed;
+      availableBufferSec += Math.max(0, remainingAdjusted);
+      rawAvailableAudioSec += Math.max(0, remainingAdjusted * safeSpeed);
+    }
+
+    const provider = this.registry.getActiveProvider();
+    if (provider && this.currentParams && this.activeDocumentId) {
+      const candidates = this.getUpcomingCandidateTexts(this.currentChunkIndex);
+      for (const candidateText of candidates) {
+        const keyParts = this.makeCacheKeyParts({
+          provider,
+          userId: this.activeUserId,
+          documentId: this.activeDocumentId,
+          voiceId: this.currentParams.voiceId,
+          language: this.currentParams.language || 'fr-FR',
+          text: candidateText,
+          speed: safeSpeed,
+        });
+        const key = buildRemoteCacheKey(keyParts);
+        const cached = this.cache.peek(key);
+        if (!cached) {
+          hasMoreToPrefetch = true;
+          break;
+        }
+        const dur = cached.result.durationSec;
+        if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
+          rawAvailableAudioSec += dur;
+          availableBufferSec += dur / safeSpeed;
+        }
+        bufferedFragmentCount += 1;
+      }
+    }
+
+    const cacheStats = this.cache.getStats();
+
+    return {
+      availableBufferSec: Math.round(availableBufferSec * 100) / 100,
+      rawAvailableAudioSec: Math.round(rawAvailableAudioSec * 100) / 100,
+      bufferedFragmentCount,
+      // Kept STRICTLY separate — NEVER added into availableBufferSec
+      inFlightEstimatedSec: this.prefetchQueue.getInFlightEstimatedSec(),
+      targetBufferSec: evaluation.targetBufferSec,
+      minBufferSec: cfg.minBufferSec,
+      maxBufferSec: cfg.maxBufferSec,
+      maxPrefetchFragments: cfg.maxPrefetchFragments,
+      memoryUsedBytes: cacheStats.currentBytes,
+      memoryLimitBytes: cfg.maxMemoryBytes,
+      adaptiveMode: evaluation.mode,
+      medianEffectiveRtf: rolling.medianEffectiveRtf,
+      rtfStdDev: rolling.rtfStdDev,
+      unstableNetwork: evaluation.unstableNetwork,
+      isBufferingAhead: this.prefetchQueue.hasActivePrefetch(),
+      pausedByReserve: this.pausedByReserve,
+      prebufferRecommended: evaluation.prebufferRecommended,
+      slowConnectionNotice: evaluation.slowConnectionNotice,
+      hasMoreToPrefetch,
+    };
+  }
+
+  public getBufferSnapshot(): RemoteBufferSnapshot {
+    return this.computeBufferSnapshot();
+  }
+
   public setSpeed(speed: number): void {
     this.currentSpeed = Math.max(0.5, Math.min(2.0, speed || 1.0));
     this.player.setPlaybackRate(this.currentSpeed);
+    if (!this.isPausedState && this.activeResult && this.currentParams && this.activeDocumentId) {
+      try {
+        const provider = this.registry.resolveActiveProvider();
+        this.pumpAdaptiveBuffer(
+          this.playGeneration,
+          provider,
+          this.currentParams,
+          this.activeUserId,
+          this.activeDocumentId,
+          this.currentChunkIndex
+        );
+      } catch {
+        // Ignore if provider unavailable
+      }
+    } else {
+      this.refreshStatusBufferMetrics();
+    }
   }
 
   public setVolume(volume: number): void {
@@ -251,27 +514,73 @@ export class RemoteEngine implements TTSEngine {
     this.player.prepareFromUserGesture?.();
   }
 
+  /**
+   * Optional bounded pre-buffering (recommended when adaptive mode is 'prepare').
+   * Strictly respects consent, maxBufferSec, maxPrefetchFragments (4), and maxMemoryBytes.
+   */
+  public startPrebuffering(): void {
+    if (this.isDisposed || !this.currentParams || !this.activeDocumentId) return;
+    try {
+      const provider = this.registry.resolveActiveProvider();
+      if (
+        !this.isConsentValid(
+          provider,
+          this.activeUserId,
+          this.activeDocumentId,
+          this.currentParams.remoteConsentGranted
+        )
+      ) {
+        return;
+      }
+      this.pausedByReserve = false;
+      this.pumpAdaptiveBuffer(
+        this.playGeneration,
+        provider,
+        this.currentParams,
+        this.activeUserId,
+        this.activeDocumentId,
+        this.currentChunkIndex
+      );
+    } catch {
+      // Ignore if provider unavailable
+    }
+  }
+
   public play(params: TTSPlayParams, events?: TTSEngineEvents): void {
     if (this.isDisposed) return;
 
     this.playGeneration += 1;
     const myGen = this.playGeneration;
 
-    // Stop previous audio playback cleanly (prevents double play on rapid click)
+    // Stop previous audio playback cleanly (prevents double play / voice overlap on rapid click)
     this.player.stop();
     this.releaseSessionLock();
+
+    const voiceChanged = Boolean(this.activeVoiceId && this.activeVoiceId !== params.voiceId);
+    if (voiceChanged) {
+      this.abandonUnusedPrefetches();
+      this.player.clearPreparedNext?.();
+    }
 
     this.isPausedState = false;
     this.hasStartedCurrentFragment = false;
     this.activeResult = null;
+    this.pausedByReserve = false;
+    this.lastPrefetchError = null;
+    this.lastFragmentEndedAtMs = null;
     this.currentParams = params;
     this.currentEvents = events;
+    this.activeVoiceId = params.voiceId;
     this.currentSpeed = Math.max(0.5, Math.min(2.0, params.speed || 1.0));
     this.currentVolume = Math.max(0, Math.min(1, params.volume ?? 0.9));
 
     const userId = params.userId ?? this.activeUserId;
     const documentId = params.documentId ?? this.activeDocumentId ?? 'session';
     this.setContext({ userId, documentId });
+    this.extraPrefetchTexts = (params.prefetchTexts ?? [])
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .slice(0, 6);
 
     const chunks =
       Array.isArray(params.chunks) && params.chunks.length > 0
@@ -311,6 +620,7 @@ export class RemoteEngine implements TTSEngine {
 
     // Strict consent gate BEFORE any connection, synthesis, or prefetch
     if (!this.isConsentValid(provider, userId, documentId, params.remoteConsentGranted)) {
+      this.abandonUnusedPrefetches();
       this.prefetchQueue.cancelAll('superseded');
       const consentError = createRemoteError('consent-required', {
         providerId: provider.id,
@@ -377,12 +687,30 @@ export class RemoteEngine implements TTSEngine {
 
     let result: RemoteSynthesisResult | null = null;
     let cacheHit = false;
+    let wasPrefetchedUsed = false;
+    let hadUnderrun = false;
+    let wasSeamless = false;
 
     const cached = this.cache.get(cacheKey);
     if (cached) {
       result = cached.result;
       cacheHit = true;
+      if (this.prefetchedKeysInReserve.has(cacheKey)) {
+        wasPrefetchedUsed = true;
+        this.prefetchedKeysInReserve.delete(cacheKey);
+        this.diagnostics.recordPrefetchedUsed(1);
+      }
+      if (this.lastFragmentEndedAtMs !== null) {
+        wasSeamless = true;
+        this.diagnostics.recordSeamlessTransition();
+      }
     } else {
+      if (this.lastFragmentEndedAtMs !== null) {
+        hadUnderrun = true;
+        this.diagnostics.recordBufferUnderrun();
+      }
+      // If a previous prefetch hit a network/429/503 error and reserve is now empty,
+      // surface a clean recoverable error at the exact interrupted fragment after verifying retry/current failure.
       this.emitStatus('preparing', 'Préparation de la voix…');
       try {
         result = await this.prefetchQueue.enqueue({
@@ -391,6 +719,7 @@ export class RemoteEngine implements TTSEngine {
           userId: userId || 'anon',
           providerId: provider.id,
           priority: 'current',
+          estimatedDurationSec: estimateTextDurationSec(chunkText, this.currentSpeed),
           run: async (signal) => {
             // Re-verify consent right before dispatch
             if (!this.isConsentValid(provider, userId, documentId, params.remoteConsentGranted)) {
@@ -406,6 +735,9 @@ export class RemoteEngine implements TTSEngine {
               },
               signal
             );
+          },
+          onPrefetchAbandoned: () => {
+            this.diagnostics.recordPrefetchedAbandoned(1);
           },
         });
         if (this.isDisposed || myGen !== this.playGeneration) {
@@ -424,6 +756,8 @@ export class RemoteEngine implements TTSEngine {
           return;
         }
         if (result) {
+          this.lastPrefetchError = null;
+          this.diagnostics.recordAudioBytesDownloaded(result.audioData.byteLength);
           this.cache.set(keyParts, result);
         }
       } catch (err) {
@@ -457,6 +791,7 @@ export class RemoteEngine implements TTSEngine {
           fragmentChars: chunkText.length,
           playbackSpeed: this.currentSpeed,
           errorCode: classified.code,
+          bufferUnderrun: hadUnderrun,
           synthesisMs: Math.max(0, nowMs() - requestStartMs),
           totalRequestMs: Math.max(0, nowMs() - requestStartMs),
         });
@@ -471,6 +806,7 @@ export class RemoteEngine implements TTSEngine {
 
     this.activeResult = result;
     this.currentChunkIndex = chunkIndex;
+    this.lastFragmentEndedAtMs = null;
 
     const silenceMs = this.diagnostics.consumeInterFragmentSilenceMs(nowMs());
     let startRecorded = false;
@@ -488,6 +824,7 @@ export class RemoteEngine implements TTSEngine {
                 chunkIndex === 0
                   ? params.plannedPauseBeforeMs ?? this.diagnostics.consumePlannedPauseMs()
                   : null;
+              const snap = this.computeBufferSnapshot();
               this.diagnostics.record({
                 providerId: provider.id,
                 providerVersion: provider.version,
@@ -506,6 +843,9 @@ export class RemoteEngine implements TTSEngine {
                 downloadMs: cacheHit ? 0 : result!.downloadMs ?? 0,
                 decodeMs,
                 audioDurationMs: durationSec !== null ? durationSec * 1000 : null,
+                audioBytes: cacheHit ? 0 : result!.audioData.byteLength,
+                bufferAvailableSec: snap.availableBufferSec,
+                adaptiveMode: snap.adaptiveMode,
                 interFragmentSilenceMs: silenceMs,
                 plannedPauseMs,
                 fragmentChars: result!.fragmentChars ?? chunkText.length,
@@ -515,6 +855,9 @@ export class RemoteEngine implements TTSEngine {
                 reconnectCount: cacheHit ? 0 : result!.reconnectCount ?? 0,
                 cacheHit,
                 prefetched: false,
+                prefetchedUsed: wasPrefetchedUsed,
+                bufferUnderrun: hadUnderrun,
+                seamlessTransition: wasSeamless,
               });
             }
 
@@ -538,12 +881,13 @@ export class RemoteEngine implements TTSEngine {
               chunkText,
             });
 
-            // Trigger bounded lookahead prefetch for the next chunk or next paragraph excerpt
-            this.schedulePrefetch(myGen, provider, params, userId, documentId, chunkIndex);
+            // Trigger adaptive reserve fill & opportunistic next-fragment pre-decoding
+            this.pumpAdaptiveBuffer(myGen, provider, params, userId, documentId, chunkIndex);
           },
           onEnd: () => {
             if (this.isDisposed || myGen !== this.playGeneration) return;
-            this.diagnostics.recordPlaybackEnded();
+            this.lastFragmentEndedAtMs = nowMs();
+            this.diagnostics.recordPlaybackEnded(this.lastFragmentEndedAtMs);
             this.activeResult = null;
             if (chunkIndex + 1 < this.currentChunks.length) {
               void this.playChunkAt(myGen, provider, params, userId, documentId, chunkIndex + 1);
@@ -598,7 +942,14 @@ export class RemoteEngine implements TTSEngine {
     }
   }
 
-  private schedulePrefetch(
+  /**
+   * Adaptive buffer refill loop:
+   * - Pre-decodes the immediately next cached fragment before current finishes.
+   * - Fetches strictly ONE uncached upcoming fragment at a time while real available audio < target.
+   * - Automatically pauses fetching once reserve target, maxBufferSec, fragment cap, or memory cap is reached.
+   * - Resumes progressively as the reserve drains.
+   */
+  private pumpAdaptiveBuffer(
     myGen: number,
     provider: RemoteTTSProvider,
     params: TTSPlayParams,
@@ -610,53 +961,120 @@ export class RemoteEngine implements TTSEngine {
     if (this.prefetchQueue.getMaxPrefetchCount() <= 0) return;
     if (!this.isConsentValid(provider, userId, documentId, params.remoteConsentGranted)) return;
 
-    const nextText =
-      currentIndex + 1 < this.currentChunks.length
-        ? this.currentChunks[currentIndex + 1]
-        : params.prefetchTexts?.[0]?.trim() || '';
+    const candidates = this.getUpcomingCandidateTexts(currentIndex);
 
-    if (!nextText) return;
+    // Pre-decode the immediately next fragment if it is already in cache
+    if (candidates.length > 0) {
+      const nextKeyParts = this.makeCacheKeyParts({
+        provider,
+        userId,
+        documentId,
+        voiceId: params.voiceId,
+        language: params.language || 'fr-FR',
+        text: candidates[0],
+        speed: this.currentSpeed,
+      });
+      const nextCached = this.cache.peek(buildRemoteCacheKey(nextKeyParts));
+      if (nextCached) {
+        this.player.prepareNext?.(nextCached.result, {
+          speed: this.currentSpeed,
+          volume: this.currentVolume,
+        });
+      }
+    }
 
-    const keyParts = this.makeCacheKeyParts({
-      provider,
-      userId,
-      documentId,
-      voiceId: params.voiceId,
-      language: params.language || 'fr-FR',
-      text: nextText,
-      speed: this.currentSpeed,
+    // Find first uncached candidate in order (current paragraph -> next paragraph -> next page)
+    let nextTarget: { text: string; keyParts: ReturnType<RemoteEngine['makeCacheKeyParts']>; cacheKey: string } | null =
+      null;
+    for (const txt of candidates) {
+      const keyParts = this.makeCacheKeyParts({
+        provider,
+        userId,
+        documentId,
+        voiceId: params.voiceId,
+        language: params.language || 'fr-FR',
+        text: txt,
+        speed: this.currentSpeed,
+      });
+      const cacheKey = buildRemoteCacheKey(keyParts);
+      if (!this.cache.has(cacheKey) && !this.prefetchQueue.hasInFlightOrQueued(cacheKey)) {
+        nextTarget = { text: txt, keyParts, cacheKey };
+        break;
+      }
+    }
+
+    const snap = this.computeBufferSnapshot();
+    const rolling = this.diagnostics.getRollingWindowSummary();
+    const evalRes = this.adaptiveController.evaluate({
+      validSampleCount: rolling.validSampleCount,
+      medianEffectiveRtf: rolling.medianEffectiveRtf,
+      rtfStdDev: rolling.rtfStdDev,
+      recentErrorCount: this.diagnostics.getRecentErrorCount(8),
+      observationCount: rolling.validSampleCount + this.diagnostics.getRecentErrorCount(8),
     });
-    const cacheKey = buildRemoteCacheKey(keyParts);
 
-    if (this.cache.has(cacheKey)) return;
+    this.diagnostics.recordBufferState(snap.availableBufferSec, snap.adaptiveMode);
 
-    this.emitStatus('prefetching', 'Préparation du prochain extrait…');
+    const decision = this.adaptiveController.shouldPrefetchMore({
+      availableBufferSec: snap.availableBufferSec,
+      bufferedFragmentCount: snap.bufferedFragmentCount,
+      memoryUsedBytes: snap.memoryUsedBytes,
+      hasMoreCandidates: Boolean(nextTarget),
+      currentlyPausedByReserve: this.pausedByReserve,
+      targetBufferSec: evalRes.targetBufferSec,
+      resumeBufferThresholdSec: evalRes.resumeBufferThresholdSec,
+    });
+
+    this.pausedByReserve = decision.pausedByReserve;
+
+    if (!decision.shouldFetch || !nextTarget) {
+      if (this.player.isPlaying()) {
+        this.emitStatus('playing', 'Lecture en cours.');
+      }
+      return;
+    }
+
+    if (this.prefetchQueue.hasActivePrefetch()) {
+      return;
+    }
+
+    const target = nextTarget;
+    this.emitStatus('prefetching', 'Préparation audio en avance…');
 
     void this.prefetchQueue
       .enqueue({
-        cacheKey,
+        cacheKey: target.cacheKey,
         documentId,
         userId: userId || 'anon',
         providerId: provider.id,
         priority: 'prefetch',
+        estimatedDurationSec: estimateTextDurationSec(target.text, this.currentSpeed),
         run: async (signal) => {
           if (!this.isConsentValid(provider, userId, documentId, params.remoteConsentGranted)) {
             throw createRemoteError('consent-required', { providerId: provider.id });
           }
           return provider.synthesize(
             {
-              text: nextText,
+              text: target.text,
               voiceId: params.voiceId,
               language: params.language || 'fr-FR',
               speed: provider.getCapabilities().supportsSpeedControl ? this.currentSpeed : 1.0,
-              requestId: `prefetch-${params.sessionId}-${currentIndex + 1}`,
+              requestId: `prefetch-${params.sessionId}-${currentIndex + 1}-${Date.now()}`,
             },
             signal
           );
         },
+        onPrefetchAbandoned: () => {
+          this.diagnostics.recordPrefetchedAbandoned(1);
+        },
         onPrefetchSuccess: (res) => {
           if (this.isDisposed || myGen !== this.playGeneration) return;
-          this.cache.set(keyParts, res);
+          this.lastPrefetchError = null;
+          this.diagnostics.recordAudioBytesDownloaded(res.audioData.byteLength);
+          this.cache.set(target.keyParts, res);
+          this.prefetchedKeysInReserve.add(target.cacheKey);
+
+          const afterSnap = this.computeBufferSnapshot();
           this.diagnostics.record({
             providerId: provider.id,
             providerVersion: provider.version,
@@ -672,21 +1090,54 @@ export class RemoteEngine implements TTSEngine {
             synthesisMs: res.generationMs,
             downloadMs: res.downloadMs ?? 0,
             audioDurationMs: res.durationSec !== null ? res.durationSec * 1000 : null,
-            fragmentChars: res.fragmentChars ?? nextText.length,
+            audioBytes: res.audioData.byteLength,
+            bufferAvailableSec: afterSnap.availableBufferSec,
+            adaptiveMode: afterSnap.adaptiveMode,
+            fragmentChars: res.fragmentChars ?? target.text.length,
             playbackSpeed: this.currentSpeed,
             connectionReused: res.connectionReused ?? null,
             schemaReused: res.schemaReused ?? null,
             reconnectCount: res.reconnectCount ?? 0,
             prefetched: true,
           });
+
+          // Opportunistically pre-decode the immediately next fragment right away
+          if (target.text === candidates[0]) {
+            this.player.prepareNext?.(res, {
+              speed: this.currentSpeed,
+              volume: this.currentVolume,
+            });
+          }
+
           if (this.player.isPlaying()) {
             this.emitStatus('playing', 'Lecture en cours.');
           }
+
+          // Continue adaptive refill until target reserve, fragment cap, or memory cap is reached
+          if (!this.isPausedState && myGen === this.playGeneration) {
+            this.pumpAdaptiveBuffer(myGen, provider, params, userId, documentId, this.currentChunkIndex);
+          }
         },
       })
-      .catch(() => {
-        // Prefetch errors are silent and never interrupt active audio playback.
-        // If needed when playback advances, the real synthesis error will surface cleanly.
+      .catch((err) => {
+        const errName = (err as { name?: string })?.name;
+        if (errName === 'AbortError') return;
+        const classified = isRemoteTTSError(err)
+          ? err
+          : classifyRemoteError(err, { providerId: provider.id });
+        this.lastPrefetchError = classified;
+        this.diagnostics.record({
+          providerId: provider.id,
+          providerVersion: provider.version,
+          modelName: provider.getCapabilities().modelName ?? null,
+          voiceId: params.voiceId,
+          language: params.language || 'fr-FR',
+          fragmentChars: target.text.length,
+          playbackSpeed: this.currentSpeed,
+          errorCode: classified.code,
+          prefetched: true,
+        });
+        // Never interrupt already-playing buffered audio on a prefetch failure!
         if (this.player.isPlaying() && myGen === this.playGeneration) {
           this.emitStatus('playing', 'Lecture en cours.');
         }
@@ -738,6 +1189,21 @@ export class RemoteEngine implements TTSEngine {
       void this.player.resume().then((ok) => {
         if (ok) {
           this.emitStatus('playing', 'Lecture en cours.');
+          if (this.currentParams && this.activeDocumentId) {
+            try {
+              const provider = this.registry.resolveActiveProvider();
+              this.pumpAdaptiveBuffer(
+                this.playGeneration,
+                provider,
+                this.currentParams,
+                this.activeUserId,
+                this.activeDocumentId,
+                this.currentChunkIndex
+              );
+            } catch {
+              // Ignore if provider unavailable
+            }
+          }
         }
       });
       return;
@@ -762,6 +1228,12 @@ export class RemoteEngine implements TTSEngine {
     this.isPausedState = false;
     this.hasStartedCurrentFragment = false;
     this.activeResult = null;
+    this.pausedByReserve = false;
+    this.lastPrefetchError = null;
+    this.lastFragmentEndedAtMs = null;
+    if (reason === 'navigation' || reason === 'document-change' || reason === 'voice-change' || reason === 'user-stop') {
+      this.abandonUnusedPrefetches();
+    }
     this.player.stop();
     this.prefetchQueue.cancelAll(reason);
     this.releaseSessionLock();
@@ -771,6 +1243,8 @@ export class RemoteEngine implements TTSEngine {
 
   public clearDocumentData(documentId: string): void {
     this.cache.clearForDocument(documentId);
+    this.abandonUnusedPrefetches();
+    this.player.clearPreparedNext?.();
     revokeRemoteTTSConsentForDocument({ userId: this.activeUserId, documentId });
   }
 
@@ -778,6 +1252,10 @@ export class RemoteEngine implements TTSEngine {
     this.stop('document-change');
     this.cache.clearForUser(userId);
     clearRemoteTTSConsentsForUser(userId);
+  }
+
+  public getLastPrefetchError(): ReturnType<typeof createRemoteError> | null {
+    return this.lastPrefetchError;
   }
 
   public dispose(): void {

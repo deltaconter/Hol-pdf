@@ -1,4 +1,5 @@
-import type { RemoteSynthesisResult } from './RemoteTypes';
+import { normalizeBufferConfig } from './RemoteAdaptiveBuffer';
+import type { RemoteBufferConfig, RemoteSynthesisResult } from './RemoteTypes';
 
 export interface PrefetchTaskDescriptor {
   cacheKey: string;
@@ -6,8 +7,11 @@ export interface PrefetchTaskDescriptor {
   userId: string;
   providerId: string;
   priority: 'current' | 'prefetch';
+  /** Optional estimated duration in seconds (observability ONLY — never counted as available audio) */
+  estimatedDurationSec?: number | null;
   run: (signal: AbortSignal) => Promise<RemoteSynthesisResult>;
   onPrefetchSuccess?: (result: RemoteSynthesisResult) => void;
+  onPrefetchAbandoned?: (cacheKey: string, reason: string) => void;
 }
 
 interface QueuedTask {
@@ -19,16 +23,19 @@ interface QueuedTask {
 }
 
 /**
- * Concurrency-1 synthesis queue with bounded lookahead prefetching.
+ * Concurrency-1 synthesis queue with bounded adaptive lookahead prefetching.
  *
  * Guarantees:
  * - Strictly 1 remote synthesis request in flight per player.
  * - Deduplicates identical cacheKey requests automatically.
  * - Suspends starting new prefetch jobs when paused.
+ * - Tracks abandoned prefetches cleanly for diagnostics.
+ * - Never counts estimated in-flight durations as ready audio.
  * - Cancels obsolete prefetches on navigation, stop, or document change.
  * - Never sends massive book-wide batches to public Spaces.
  */
 export class RemotePrefetchQueue {
+  private bufferConfig: RemoteBufferConfig;
   private maxPrefetchCount: number;
   private maxConcurrent: number;
   private paused = false;
@@ -39,18 +46,79 @@ export class RemotePrefetchQueue {
   private activeCount = 0;
   private pendingQueue: QueuedTask[] = [];
   private inFlightByKey = new Map<string, Promise<RemoteSynthesisResult>>();
+  private abandonedCount = 0;
 
-  constructor(options?: { maxPrefetchCount?: number; maxConcurrent?: number }) {
-    this.maxPrefetchCount = Math.max(0, options?.maxPrefetchCount ?? 1);
-    this.maxConcurrent = Math.max(1, options?.maxConcurrent ?? 1);
+  constructor(options?: {
+    maxPrefetchCount?: number;
+    maxConcurrent?: number;
+    bufferConfig?: Partial<RemoteBufferConfig>;
+  }) {
+    this.bufferConfig = normalizeBufferConfig({
+      ...options?.bufferConfig,
+      maxPrefetchFragments:
+        options?.maxPrefetchCount ?? options?.bufferConfig?.maxPrefetchFragments ?? 1,
+    });
+    // Preserve explicit 0..4 cap from options; default remains safe and bounded.
+    this.maxPrefetchCount = Math.max(
+      0,
+      Math.min(4, Math.trunc(options?.maxPrefetchCount ?? this.bufferConfig.maxPrefetchFragments))
+    );
+    // Strict Phase 4.4.2 rule: strictly 1 simultaneous remote synthesis per player.
+    this.maxConcurrent = Math.max(1, Math.min(1, options?.maxConcurrent ?? 1));
+  }
+
+  public setBufferConfig(overrides?: Partial<RemoteBufferConfig>): void {
+    this.bufferConfig = normalizeBufferConfig({ ...this.bufferConfig, ...overrides });
+    this.maxPrefetchCount = Math.max(0, Math.min(4, this.bufferConfig.maxPrefetchFragments));
+  }
+
+  public getBufferConfig(): RemoteBufferConfig {
+    return { ...this.bufferConfig };
   }
 
   public setMaxPrefetchCount(count: number): void {
-    this.maxPrefetchCount = Math.max(0, Math.trunc(count));
+    const bounded = Math.max(0, Math.min(4, Math.trunc(count)));
+    this.maxPrefetchCount = bounded;
+    this.bufferConfig = normalizeBufferConfig({
+      ...this.bufferConfig,
+      maxPrefetchFragments: bounded,
+    });
   }
 
   public getMaxPrefetchCount(): number {
     return this.maxPrefetchCount;
+  }
+
+  public getAbandonedCount(): number {
+    return this.abandonedCount;
+  }
+
+  public resetAbandonedCount(): void {
+    this.abandonedCount = 0;
+  }
+
+  public hasActivePrefetch(): boolean {
+    return this.activeTask?.descriptor.priority === 'prefetch';
+  }
+
+  public getInFlightCacheKey(): string | null {
+    return this.activeTask?.descriptor.cacheKey ?? null;
+  }
+
+  public hasInFlightOrQueued(cacheKey: string): boolean {
+    return this.inFlightByKey.has(cacheKey);
+  }
+
+  /**
+   * Estimated duration of the currently executing prefetch task, if any.
+   * STRICTLY for observability — MUST NEVER be added to real availableBufferSec.
+   */
+  public getInFlightEstimatedSec(): number | null {
+    if (!this.activeTask || this.activeTask.descriptor.priority !== 'prefetch') {
+      return null;
+    }
+    const est = this.activeTask.descriptor.estimatedDurationSec;
+    return typeof est === 'number' && Number.isFinite(est) && est > 0 ? est : null;
   }
 
   public setContext(context: { documentId: string | null; userId: string | null }): void {
@@ -82,12 +150,27 @@ export class RemotePrefetchQueue {
     activeCount: number;
     pendingPrefetchCount: number;
     pendingCurrentCount: number;
+    inFlightEstimatedSec: number | null;
+    abandonedCount: number;
   } {
     return {
       activeCount: this.activeCount,
       pendingPrefetchCount: this.pendingQueue.filter((t) => t.descriptor.priority === 'prefetch').length,
       pendingCurrentCount: this.pendingQueue.filter((t) => t.descriptor.priority === 'current').length,
+      inFlightEstimatedSec: this.getInFlightEstimatedSec(),
+      abandonedCount: this.abandonedCount,
     };
+  }
+
+  private markAbandoned(task: QueuedTask, reason: string): void {
+    if (task.descriptor.priority === 'prefetch') {
+      this.abandonedCount += 1;
+      try {
+        task.descriptor.onPrefetchAbandoned?.(task.descriptor.cacheKey, reason);
+      } catch {
+        // Ignore callback errors
+      }
+    }
   }
 
   public enqueue(descriptor: PrefetchTaskDescriptor): Promise<RemoteSynthesisResult> {
@@ -109,6 +192,7 @@ export class RemotePrefetchQueue {
         if (dropped) {
           this.pendingQueue = this.pendingQueue.filter((t) => t !== dropped);
           this.inFlightByKey.delete(dropped.descriptor.cacheKey);
+          this.markAbandoned(dropped, 'replaced');
           dropped.controller.abort();
           const abortErr = new Error('Anticipation remplacée.');
           abortErr.name = 'AbortError';
@@ -202,11 +286,12 @@ export class RemotePrefetchQueue {
       });
   }
 
-  public invalidatePrefetches(_reason: string): void {
+  public invalidatePrefetches(reason: string): void {
     const keep: QueuedTask[] = [];
     for (const task of this.pendingQueue) {
       if (task.descriptor.priority === 'prefetch') {
         this.inFlightByKey.delete(task.descriptor.cacheKey);
+        this.markAbandoned(task, reason);
         task.controller.abort();
         const err = new Error('Anticipation annulée.');
         err.name = 'AbortError';
@@ -220,6 +305,7 @@ export class RemotePrefetchQueue {
     if (this.activeTask?.descriptor.priority === 'prefetch') {
       const target = this.activeTask;
       this.inFlightByKey.delete(target.descriptor.cacheKey);
+      this.markAbandoned(target, reason);
       target.controller.abort();
     }
   }
@@ -228,7 +314,7 @@ export class RemotePrefetchQueue {
    * Cancels all queued and in-flight requests EXCEPT the one matching `keepCacheKey`,
    * allowing a paragraph transition to adopt an already-running prefetch without wasting a request.
    */
-  public cancelExcept(keepCacheKey: string | null, _reason: string = 'cancel'): void {
+  public cancelExcept(keepCacheKey: string | null, reason: string = 'cancel'): void {
     const keep: QueuedTask[] = [];
     for (const task of this.pendingQueue) {
       if (keepCacheKey && task.descriptor.cacheKey === keepCacheKey) {
@@ -236,6 +322,7 @@ export class RemotePrefetchQueue {
         keep.push(task);
       } else {
         this.inFlightByKey.delete(task.descriptor.cacheKey);
+        this.markAbandoned(task, reason);
         task.controller.abort();
         const err = new Error('Synthèse annulée.');
         err.name = 'AbortError';
@@ -249,15 +336,17 @@ export class RemotePrefetchQueue {
       (!keepCacheKey || this.activeTask.descriptor.cacheKey !== keepCacheKey)
     ) {
       this.inFlightByKey.delete(this.activeTask.descriptor.cacheKey);
+      this.markAbandoned(this.activeTask, reason);
       this.activeTask.controller.abort();
     } else if (this.activeTask && keepCacheKey && this.activeTask.descriptor.cacheKey === keepCacheKey) {
       this.activeTask.descriptor.priority = 'current';
     }
   }
 
-  public cancelAll(_reason: string = 'cancel'): void {
+  public cancelAll(reason: string = 'cancel'): void {
     for (const task of this.pendingQueue) {
       this.inFlightByKey.delete(task.descriptor.cacheKey);
+      this.markAbandoned(task, reason);
       task.controller.abort();
       const err = new Error('Synthèse annulée.');
       err.name = 'AbortError';
@@ -267,6 +356,7 @@ export class RemotePrefetchQueue {
 
     if (this.activeTask) {
       this.inFlightByKey.delete(this.activeTask.descriptor.cacheKey);
+      this.markAbandoned(this.activeTask, reason);
       this.activeTask.controller.abort();
     }
   }

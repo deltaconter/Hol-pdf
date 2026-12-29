@@ -17,7 +17,7 @@ export const DEFAULT_REMOTE_TTS_CONFIG: RemoteTTSConfig = {
   remoteEnabled: true,
   localEnabled: false,
   browserEnabled: false,
-  prefetchCount: 1,
+  prefetchCount: 4,
   cacheMaxItems: 8,
   cacheMaxBytes: 24 * 1024 * 1024,
   timeoutMs: 120000,
@@ -223,9 +223,9 @@ export function validateRemoteTTSConfig(
   if (
     !Number.isInteger(config.prefetchCount) ||
     config.prefetchCount < 0 ||
-    config.prefetchCount > 3
+    config.prefetchCount > 4
   ) {
-    errors.push('VITE_TTS_PREFETCH_COUNT doit être un entier compris entre 0 et 3.');
+    errors.push('VITE_TTS_PREFETCH_COUNT doit être un entier compris entre 0 et 4.');
   }
 
   if (

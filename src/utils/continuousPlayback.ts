@@ -1003,39 +1003,9 @@ export class ContinuousPlaybackEngine {
 
     const finalChunks = remoteChunks ?? playbackUnits.map((u) => u.spokenText);
 
-    // Avoid blocking fast-start dispatch when current paragraph already has multiple chunks to prefetch!
+    // Dispatch current paragraph immediately; supply cross-paragraph/cross-page remote lookahead
+    // asynchronously in a microtask so Play latency stays minimal while enabling smooth buffering.
     const prefetchTexts: string[] = [];
-    if (this.engine.type === 'remote' && this.document && finalChunks.length === 1) {
-      const nextTarget = this.computeNextAdvanceTarget();
-      if (nextTarget) {
-        const nextPlan = planParagraphForReading(
-          this.document,
-          nextTarget.targetPage,
-          nextTarget.targetParagraphIndex,
-          {
-            language: activeVoice.language || 'fr-FR',
-            engineProfile: this.engine.type,
-            speed: this.speed,
-            config: this.readingConfigOverrides,
-          }
-        );
-        const nextRemoteFragments = nextPlan.spokenText
-          ? segmentParagraphForRemoteTTS(nextPlan.spokenText, {
-              documentId: this.document.id,
-              pageIndex: Math.max(0, nextTarget.targetPage - 1),
-              paragraphIndex: nextTarget.targetParagraphIndex,
-              language: activeVoice.language || 'fr-FR',
-              speed: this.speed,
-              useFastStartFirstFragment: false,
-              alreadyNormalized: true,
-              originalSourceText: nextPlan.originalText,
-            })
-          : [];
-        if (nextRemoteFragments[0]?.spokenText) {
-          prefetchTexts.push(nextRemoteFragments[0].spokenText);
-        }
-      }
-    }
 
     this.engine.play(
       {
@@ -1089,6 +1059,9 @@ export class ContinuousPlaybackEngine {
 
           if (resolvedConfig.enableTextLookahead) {
             this.scheduleLookaheadPreparation(expectedSessionId);
+          }
+          if (this.engine.type === 'remote') {
+            this.scheduleRemoteUpcomingCandidates(expectedSessionId);
           }
         },
         onProgress: (info) => {
@@ -1208,6 +1181,96 @@ export class ContinuousPlaybackEngine {
         speed,
         config: configOverrides,
       });
+    });
+  }
+
+  /**
+   * Collects up to 6 upcoming remote TTS fragments across paragraph and page boundaries
+   * for the active document ONLY (never generates a whole book, never blocks startup).
+   */
+  private scheduleRemoteUpcomingCandidates(expectedSessionId: number) {
+    const doc = this.document;
+    if (!doc || this.engine.type !== 'remote') return;
+
+    const activeVoice = this.voice || getDefaultVoiceOption();
+    const speed = this.speed;
+    const configOverrides = this.readingConfigOverrides;
+    const resolvedConfig = this.getResolvedReadingConfig();
+    const startPage = this.currentPage;
+    const startParagraph = this.currentParagraphIndex;
+    const totalPages = this.totalPages;
+
+    queueMicrotask(() => {
+      if (
+        expectedSessionId !== this.activeSessionId ||
+        this.document !== doc ||
+        (this.status !== 'playing' && this.status !== 'loading')
+      ) {
+        return;
+      }
+
+      const collected: string[] = [];
+      let page = startPage;
+      let paragraphIdx = startParagraph + 1;
+      let paragraphsVisited = 0;
+
+      while (
+        collected.length < 6 &&
+        paragraphsVisited < 4 &&
+        page <= totalPages
+      ) {
+        const content = getDocumentPageContent(doc, page);
+        if (!content || content.hasNoText || content.paragraphs.length === 0) {
+          page += 1;
+          paragraphIdx = 0;
+          continue;
+        }
+        if (paragraphIdx >= content.paragraphs.length) {
+          page += 1;
+          paragraphIdx = 0;
+          continue;
+        }
+
+        if (detectMarginSkipReason(doc, page, paragraphIdx, content, resolvedConfig)) {
+          paragraphIdx += 1;
+          continue;
+        }
+
+        const nextPlan = planParagraphForReading(doc, page, paragraphIdx, {
+          language: activeVoice.language || 'fr-FR',
+          engineProfile: 'remote',
+          speed,
+          config: configOverrides,
+        });
+        paragraphsVisited += 1;
+        paragraphIdx += 1;
+
+        if (!nextPlan.skipForSpeech && nextPlan.spokenText) {
+          const fragments = segmentParagraphForRemoteTTS(nextPlan.spokenText, {
+            documentId: doc.id,
+            pageIndex: Math.max(0, page - 1),
+            paragraphIndex: paragraphIdx - 1,
+            language: activeVoice.language || 'fr-FR',
+            speed,
+            useFastStartFirstFragment: false,
+            alreadyNormalized: true,
+            originalSourceText: nextPlan.originalText,
+          });
+          for (const frag of fragments) {
+            if (collected.length >= 6) break;
+            if (frag.spokenText) {
+              collected.push(frag.spokenText);
+            }
+          }
+        }
+      }
+
+      if (collected.length > 0) {
+        const maybeRemote = this.engine as TTSEngine & {
+          setUpcomingPrefetchTexts?: (texts: string[], sessionId?: number | string) => void;
+        };
+        maybeRemote.setUpcomingPrefetchTexts?.(collected, expectedSessionId);
+      }
     });
   }
 

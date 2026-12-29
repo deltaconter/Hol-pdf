@@ -140,11 +140,17 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
   const [diagnosticsRefreshTick, setDiagnosticsRefreshTick] = useState(0);
   const [diagnosticDownloaded, setDiagnosticDownloaded] = useState(false);
   const [remoteStatusMessage, setRemoteStatusMessage] = useState('');
+  const [remoteBufferingAhead, setRemoteBufferingAhead] = useState(false);
+  const [remoteSlowNotice, setRemoteSlowNotice] = useState<string | null>(null);
+  const [remotePrebufferRecommended, setRemotePrebufferRecommended] = useState(false);
 
   useEffect(() => {
     if (!isRemoteTTSEnabled()) return;
     return getMainRemoteEngine().onStatus((snap) => {
       setRemoteStatusMessage(snap.message || '');
+      setRemoteBufferingAhead(Boolean(snap.isBufferingAhead));
+      setRemoteSlowNotice(snap.slowConnectionNotice ?? null);
+      setRemotePrebufferRecommended(Boolean(snap.prebufferRecommended));
     });
   }, []);
 
@@ -465,9 +471,12 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
                       ? 'Préparation de la voix…'
                       : playbackStatus === 'paused'
                       ? 'Lecture en pause.'
+                      : playbackStatus === 'playing' && remoteBufferingAhead
+                      ? 'Préparation audio…'
                       : playbackStatus === 'playing' &&
-                        remoteStatusMessage === 'Préparation du prochain extrait…'
-                      ? remoteStatusMessage
+                        (remoteStatusMessage === 'Préparation du prochain extrait…' ||
+                          remoteStatusMessage === 'Préparation audio en avance…')
+                      ? 'Préparation audio…'
                       : `Paragraphe ${currentParagraphIndex + 1} sur ${pageContent.paragraphs.length}`}
                   </span>
                 </span>
@@ -526,6 +535,31 @@ export const AudioPlayerScreen: React.FC<AudioPlayerScreenProps> = ({
               />
             </div>
           </div>
+
+          {/* Discreet slow connection / bounded pre-buffering notice (only when adaptive mode requests it) */}
+          {!playbackError && isRemoteTTSEnabled() && remoteSlowNotice && (
+            <div
+              role="status"
+              className="p-2.5 rounded-xl bg-amber-950/50 border border-amber-500/35 text-[11px] flex flex-wrap items-center justify-between gap-2 text-amber-100"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Loader2
+                  size={13}
+                  className={`text-amber-300 flex-shrink-0 ${remoteBufferingAhead ? 'animate-spin' : ''}`}
+                />
+                <span className="leading-snug">{remoteSlowNotice}</span>
+              </div>
+              {remotePrebufferRecommended && (
+                <button
+                  type="button"
+                  onClick={() => getMainRemoteEngine().startPrebuffering()}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-semibold cursor-pointer transition-colors flex-shrink-0"
+                >
+                  Préparer d’avance
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Discrete synthesis interruption / voice unavailability notice */}
           {playbackError && (

@@ -136,6 +136,70 @@ export type RemoteRtfClassification =
   | 'fragile'
   | 'slower-than-realtime';
 
+export type RemoteAdaptiveMode = 'fluid' | 'cautious' | 'prepare';
+
+export interface RemoteBufferConfig {
+  /** Minimum desired ready audio reserve in playback-adjusted seconds (default: 8s) */
+  minBufferSec: number;
+  /** Target ready audio reserve in playback-adjusted seconds (default: 20s) */
+  targetBufferSec: number;
+  /** Hard ceiling for ready audio reserve in playback-adjusted seconds (default: 30s) */
+  maxBufferSec: number;
+  /** Hard ceiling for prefetched fragments ahead (default: 4) */
+  maxPrefetchFragments: number;
+  /** Configurable memory ceiling in bytes for buffered remote audio (default: 24 MB) */
+  maxMemoryBytes: number;
+  /** Minimum valid generation samples before shifting away from default behavior (default: 3) */
+  minReliableSamples: number;
+  /** Hysteresis margin on effective RTF to avoid mode oscillation (default: 0.08) */
+  hysteresisMargin: number;
+  /** Minimum additional valid samples before allowing another mode transition (default: 2) */
+  modeCooldownSamples: number;
+}
+
+export interface RemoteBufferSnapshot {
+  /** Real ready audio reserve remaining (current fragment remaining + consecutive cached), adjusted by playback speed */
+  availableBufferSec: number;
+  /** Unadjusted real ready audio duration in seconds */
+  rawAvailableAudioSec: number;
+  /** Number of ready prefetched fragments ahead of the current fragment */
+  bufferedFragmentCount: number;
+  /** Estimated duration of an active in-flight synthesis (NEVER counted in availableBufferSec) */
+  inFlightEstimatedSec: number | null;
+  targetBufferSec: number;
+  minBufferSec: number;
+  maxBufferSec: number;
+  maxPrefetchFragments: number;
+  memoryUsedBytes: number;
+  memoryLimitBytes: number;
+  adaptiveMode: RemoteAdaptiveMode;
+  medianEffectiveRtf: number | null;
+  rtfStdDev: number | null;
+  unstableNetwork: boolean;
+  isBufferingAhead: boolean;
+  pausedByReserve: boolean;
+  prebufferRecommended: boolean;
+  slowConnectionNotice: string | null;
+  hasMoreToPrefetch: boolean;
+}
+
+export interface RemoteBufferSummary {
+  currentAvailableBufferSec: number;
+  minObservedBufferSec: number | null;
+  maxObservedBufferSec: number | null;
+  bufferUnderrunCount: number;
+  seamlessTransitionsCount: number;
+  cumulativeInvoluntaryWaitMs: number;
+  medianInterruptionMs: number | null;
+  p95InterruptionMs: number | null;
+  prefetchedFragmentsUsed: number;
+  prefetchedFragmentsAbandoned: number;
+  requestsAvoidedByCache: number;
+  totalAudioBytesDownloaded: number;
+  effectiveRtf: number | null;
+  activeAdaptiveMode: RemoteAdaptiveMode;
+}
+
 export interface ProviderHealth {
   ok: boolean;
   status: 'ready' | 'sleeping' | 'degraded' | 'unavailable' | 'disabled';
@@ -198,7 +262,7 @@ export interface RemoteAudioCacheEntry {
 
 /**
  * Storage backend abstraction prepared for a future IndexedDB cache
- * without activating persistent remote audio caching in Phase 4.3.1.
+ * without activating persistent remote audio caching in Phase 4.4.2.
  */
 export interface RemoteAudioCacheBackend {
   readonly kind: 'memory' | 'indexeddb';
@@ -227,6 +291,9 @@ export interface RemoteDiagnosticEntry {
   downloadMs: number | null;
   decodeMs: number | null;
   audioDurationMs: number | null;
+  audioBytes: number | null;
+  bufferAvailableSec: number | null;
+  adaptiveMode: RemoteAdaptiveMode | null;
   rtf: number | null;
   playbackSpeed: number | null;
   effectiveRtf: number | null;
@@ -240,6 +307,9 @@ export interface RemoteDiagnosticEntry {
   reconnectCount: number;
   cacheHit: boolean;
   prefetched: boolean;
+  prefetchedUsed: boolean;
+  bufferUnderrun: boolean;
+  seamlessTransition: boolean;
   stale: boolean;
   retryCount: number;
   cancelled: boolean;
@@ -329,6 +399,7 @@ export interface RemoteDiagnosticReport {
     voluntaryCancellations: number;
     staleResultsIgnored: number;
   };
+  bufferSummary: RemoteBufferSummary;
   rollingWindow: RemotePerformanceSummary;
   byProviderAndVoice: RemoteProviderVoiceStats[];
   recentEntries: RemoteDiagnosticEntry[];
